@@ -191,7 +191,8 @@ impl OAuthProvider for GitHubProvider {
         )
         .await?;
 
-        let (email, verified) = resolve_github_email(user.email.as_deref(), &emails);
+        let (raw_email, verified) = resolve_github_email(user.email.as_deref(), &emails);
+        let email = (!raw_email.trim().is_empty()).then_some(raw_email);
 
         let name = user
             .name
@@ -453,7 +454,7 @@ mod tests {
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_id, "github");
         assert_eq!(user.provider_user_id, "583231");
-        assert_eq!(user.email, "hidden-primary@example.com");
+        assert_eq!(user.email.as_deref(), Some("hidden-primary@example.com"));
         assert!(user.email_verified);
         assert_eq!(user.name.as_deref(), Some("The Octocat"));
         assert_eq!(
@@ -510,7 +511,7 @@ mod tests {
 
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.name.as_deref(), Some("monalisa"));
-        assert_eq!(user.email, "");
+        assert_eq!(user.email, None);
         assert!(!user.email_verified);
     }
 

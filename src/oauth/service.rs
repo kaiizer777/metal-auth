@@ -474,17 +474,23 @@ impl OAuthService {
         ctx: &CallbackContext<'_>,
         mut user_info: UserInfo,
     ) -> Result<UserInfo, AppError> {
+        let Some(ref raw_email) = user_info.email else {
+            self.log_callback_failure(ctx.provider_id, "email_required");
+            return Err(AppError::OAuthEmailRequired);
+        };
+
+        let normalized = raw_email.trim().to_lowercase();
+        if normalized.is_empty() {
+            self.log_callback_failure(ctx.provider_id, "email_required");
+            return Err(AppError::OAuthEmailRequired);
+        }
+
         if !user_info.email_verified {
             self.log_callback_failure(ctx.provider_id, "email_unverified");
             return Err(AppError::OAuthEmailUnverified);
         }
 
-        user_info.email = user_info.email.trim().to_lowercase();
-
-        if user_info.email.is_empty() {
-            self.log_callback_failure(ctx.provider_id, "email_empty");
-            return Err(AppError::OAuthProviderError);
-        }
+        user_info.email = Some(normalized);
 
         Ok(user_info)
     }
@@ -524,11 +530,16 @@ impl OAuthService {
 
         let redirect_url = payload.redirect_url.unwrap_or_else(|| "/".to_string());
 
+        let email = user_info
+            .email
+            .as_deref()
+            .ok_or(AppError::OAuthEmailRequired)?;
+
         let write = match Self::link_identity_in_tx(
             &mut tx,
             link_user_id,
             provider_id,
-            &user_info.email,
+            email,
             &user_info.provider_user_id,
         )
         .await
@@ -574,11 +585,16 @@ impl OAuthService {
         user_info: &UserInfo,
         clear_cookie_header: String,
     ) -> Result<OAuthCallbackOutcome, AppError> {
+        let email = user_info
+            .email
+            .as_deref()
+            .ok_or(AppError::OAuthEmailRequired)?;
+
         let link = self
             .converge_link(
                 None,
                 ctx.provider_id,
-                &user_info.email,
+                email,
                 &user_info.provider_user_id,
             )
             .await?;
@@ -980,13 +996,17 @@ impl OAuthService {
         provider_id: &str,
         user_info: &UserInfo,
     ) -> Result<OAuthAccount, AppError> {
-        if !user_info.email_verified {
-            return Err(AppError::OAuthEmailUnverified);
+        let Some(ref raw_email) = user_info.email else {
+            return Err(AppError::OAuthEmailRequired);
+        };
+
+        let email = raw_email.trim().to_lowercase();
+        if email.is_empty() {
+            return Err(AppError::OAuthEmailRequired);
         }
 
-        let email = user_info.email.trim().to_lowercase();
-        if email.is_empty() {
-            return Err(AppError::OAuthProviderError);
+        if !user_info.email_verified {
+            return Err(AppError::OAuthEmailUnverified);
         }
 
         let link = self
@@ -1385,7 +1405,7 @@ mod tests {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_123".to_string(),
-            email: "alice@example.com".to_string(),
+            email: Some("alice@example.com".to_string()),
             email_verified: true,
             name: Some("Alice".to_string()),
             avatar_url: None,
@@ -1482,7 +1502,7 @@ mod tests {
         let unverified_user_info = UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_unverified".to_string(),
-            email: "victim@example.com".to_string(),
+            email: Some("victim@example.com".to_string()),
             email_verified: false,
             name: None,
             avatar_url: None,
@@ -1520,7 +1540,7 @@ mod tests {
         let empty_email_user_info = UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_empty".to_string(),
-            email: "   ".to_string(),
+            email: Some("   ".to_string()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1549,7 +1569,7 @@ mod tests {
                 None,
             )
             .await;
-        assert!(matches!(res, Err(AppError::OAuthProviderError)));
+        assert!(matches!(res, Err(AppError::OAuthEmailRequired)));
     }
 
     #[tokio::test]
@@ -1641,7 +1661,7 @@ mod tests {
             UserInfo {
                 provider_id: "google".to_string(),
                 provider_user_id: format!("goog_{}", Uuid::new_v4().simple()),
-                email,
+                email: Some(email),
                 email_verified: true,
                 name: None,
                 avatar_url: None,

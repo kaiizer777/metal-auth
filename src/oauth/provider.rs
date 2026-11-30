@@ -18,7 +18,7 @@ pub const USER_AGENT: &str = "metal-auth";
 pub struct UserInfo {
     pub provider_id: String,
     pub provider_user_id: String,
-    pub email: String,
+    pub email: Option<String>,
     pub email_verified: bool,
     pub name: Option<String>,
     pub avatar_url: Option<String>,

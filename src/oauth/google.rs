@@ -138,8 +138,8 @@ impl OAuthProvider for GoogleProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let email = profile.email.unwrap_or_default();
-        let verified = profile.email_verified.unwrap_or(false) && !email.trim().is_empty();
+        let email = profile.email.filter(|e| !e.trim().is_empty());
+        let verified = profile.email_verified.unwrap_or(false) && email.is_some();
 
         Ok(UserInfo {
             provider_id: ID.to_string(),
@@ -267,7 +267,7 @@ mod tests {
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_id, "google");
         assert_eq!(user.provider_user_id, "10492837491823749");
-        assert_eq!(user.email, "user@example.com");
+        assert_eq!(user.email.as_deref(), Some("user@example.com"));
         assert!(user.email_verified);
         assert_eq!(user.name.as_deref(), Some("Jane Doe"));
         assert_eq!(
@@ -457,7 +457,7 @@ mod tests {
 
         let user = p_unverified.fetch_user_info(&dummy_tok).await.unwrap();
         assert_eq!(user.provider_user_id, "123");
-        assert_eq!(user.email, "u@example.com");
+        assert_eq!(user.email.as_deref(), Some("u@example.com"));
         assert!(!user.email_verified);
 
         // 7. Empty or missing email surfaces email_verified: false even if claim is true
@@ -481,7 +481,7 @@ mod tests {
         .unwrap();
 
         let user_empty = p_empty_email.fetch_user_info(&dummy_tok).await.unwrap();
-        assert_eq!(user_empty.email, "");
+        assert_eq!(user_empty.email, None);
         assert!(!user_empty.email_verified);
     }
 }

@@ -346,9 +346,12 @@ impl OAuthProvider for AppleProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let email = token_data.claims.email.unwrap_or_default();
+        let email = token_data
+            .claims
+            .email
+            .filter(|e| !e.trim().is_empty());
         let verified = normalize_email_verified(token_data.claims.email_verified.as_ref())
-            && !email.trim().is_empty();
+            && email.is_some();
 
         Ok(UserInfo {
             provider_id: ID.to_string(),
@@ -605,7 +608,7 @@ mod tests {
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_id, "apple");
         assert_eq!(user.provider_user_id, "apple-sub-123");
-        assert_eq!(user.email, "user@privaterelay.appleid.com");
+        assert_eq!(user.email.as_deref(), Some("user@privaterelay.appleid.com"));
         assert!(user.email_verified);
     }
 
@@ -743,7 +746,7 @@ mod tests {
 
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_user_id, "sub-rotated");
-        assert_eq!(user.email, "rotated@example.com");
+        assert_eq!(user.email.as_deref(), Some("rotated@example.com"));
 
         // Immediately attempt with unknown kid-3: should fail fast under cooldown without flooding endpoint
         let claims_flood = MockClaims {

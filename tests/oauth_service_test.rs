@@ -120,7 +120,7 @@ async fn test_oauth_pre_hijacking_rejected_on_unverified_provider_email() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_unverified_1".to_string(),
-            email: victim_email.clone(),
+            email: Some(victim_email.clone()),
             email_verified: false, // Provider reports unverified email!
             name: None,
             avatar_url: None,
@@ -192,7 +192,7 @@ async fn test_oauth_pre_hijacking_collision_rejected_on_unverified_local_account
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_victim_sub".to_string(),
-            email: victim_email.clone(),
+            email: Some(victim_email.clone()),
             email_verified: true,
             name: Some("Victim".to_string()),
             avatar_url: None,
@@ -257,7 +257,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_existing_sub".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: Some("Existing User".to_string()),
             avatar_url: None,
@@ -358,7 +358,7 @@ async fn test_oauth_auto_provisions_new_verified_user() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_new_user_sub".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: Some("Newbie".to_string()),
             avatar_url: None,
@@ -420,7 +420,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: format!("goog_totp_{}", Uuid::new_v4().simple()),
-            email: dynamic_email(),
+            email: Some(dynamic_email()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -582,7 +582,7 @@ async fn oauth_login_cannot_issue_a_session_while_an_activation_is_in_flight() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: format!("goog_race_{}", Uuid::new_v4().simple()),
-            email: dynamic_email(),
+            email: Some(dynamic_email()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -708,7 +708,7 @@ async fn test_oauth_link_and_unlink_account_lifecycle() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_uid_1".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -719,7 +719,7 @@ async fn test_oauth_link_and_unlink_account_lifecycle() {
         UserInfo {
             provider_id: "github".to_string(),
             provider_user_id: "gh_uid_2".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -869,7 +869,7 @@ async fn test_oauth_email_normalization_on_provisioning() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_mixed_sub".to_string(),
-            email: mixed_email.clone(),
+            email: Some(mixed_email.clone()),
             email_verified: true,
             name: Some("Mixed Case".to_string()),
             avatar_url: None,
@@ -952,7 +952,7 @@ async fn test_oauth_link_intent_in_callback_attaches_identity_without_session() 
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_link_sub_99".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: Some("Linked User".to_string()),
             avatar_url: None,
@@ -1049,7 +1049,7 @@ async fn link_callback_succeeds_without_500_after_commit() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog_link_sub_500".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1123,7 +1123,7 @@ async fn link_callback_for_unknown_initiator_rejects_before_commit() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: format!("goog-missing-user-{}", Uuid::new_v4()),
-            email: dynamic_email(),
+            email: Some(dynamic_email()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1191,7 +1191,7 @@ async fn link_callback_revoked_session_rejected_before_commit() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: format!("goog-revoked-session-{}", Uuid::new_v4()),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1275,7 +1275,7 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: format!("goog-revoke-race-{}", Uuid::new_v4()),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1371,7 +1371,7 @@ async fn link_callback_rejects_deleted_initiating_user() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: format!("goog-deleted-user-{}", Uuid::new_v4()),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1456,7 +1456,7 @@ async fn link_callback_race_with_revoke_stays_legal() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1590,7 +1590,7 @@ async fn test_unlink_disabled_provider_lockout_prevention() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog-sub-1".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1650,7 +1650,7 @@ async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog-sub-1".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1772,7 +1772,7 @@ async fn unlink_unknown_provider_returns_not_found() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: "goog-unlinked".to_string(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1801,7 +1801,7 @@ async fn link_intent_without_session_hash_is_rejected() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1847,7 +1847,7 @@ async fn link_race_same_user_converges() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1875,7 +1875,7 @@ async fn link_race_same_user_converges() {
     let info = UserInfo {
         provider_id: "google".to_string(),
         provider_user_id: provider_sub.clone(),
-        email: email.clone(),
+        email: Some(email.clone()),
         email_verified: true,
         name: None,
         avatar_url: None,
@@ -1924,7 +1924,7 @@ async fn link_race_other_user_conflicts() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email_a.clone(),
+            email: Some(email_a.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -1950,7 +1950,7 @@ async fn link_race_other_user_conflicts() {
     let info = UserInfo {
         provider_id: "google".to_string(),
         provider_user_id: provider_sub.clone(),
-        email: email_a.clone(),
+        email: Some(email_a.clone()),
         email_verified: true,
         name: None,
         avatar_url: None,
@@ -2008,7 +2008,7 @@ async fn link_callback_rival_identity_race_conflicts() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email_a.clone(),
+            email: Some(email_a.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -2149,7 +2149,7 @@ async fn login_with_linked_identity_returns_owner_not_conflict() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: other_email.clone(),
+            email: Some(other_email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -2201,7 +2201,7 @@ async fn concurrent_link_same_identity_exactly_one_wins() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email_a.clone(),
+            email: Some(email_a.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -2212,7 +2212,7 @@ async fn concurrent_link_same_identity_exactly_one_wins() {
     let info_a = UserInfo {
         provider_id: "google".to_string(),
         provider_user_id: provider_sub.clone(),
-        email: email_a.clone(),
+        email: Some(email_a.clone()),
         email_verified: true,
         name: None,
         avatar_url: None,
@@ -2220,7 +2220,7 @@ async fn concurrent_link_same_identity_exactly_one_wins() {
     let info_b = UserInfo {
         provider_id: "google".to_string(),
         provider_user_id: provider_sub.clone(),
-        email: email_b.clone(),
+        email: Some(email_b.clone()),
         email_verified: true,
         name: None,
         avatar_url: None,
@@ -2271,7 +2271,7 @@ async fn login_adopts_identity_won_by_concurrent_insert() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: resolved_email.clone(),
+            email: Some(resolved_email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,
@@ -2375,7 +2375,7 @@ async fn login_adopts_user_won_by_concurrent_insert() {
         UserInfo {
             provider_id: "google".to_string(),
             provider_user_id: provider_sub.clone(),
-            email: email.clone(),
+            email: Some(email.clone()),
             email_verified: true,
             name: None,
             avatar_url: None,

@@ -60,6 +60,16 @@ pub enum ErrorCode {
     OAuthAccountLinkConflict,
     #[serde(rename = "OAUTH_PROVIDER_NOT_FOUND")]
     OAuthProviderNotFound,
+    #[serde(rename = "OAUTH_EMAIL_REQUIRED")]
+    OAuthEmailRequired,
+    #[serde(rename = "OAUTH_RATE_LIMIT_EXCEEDED")]
+    OAuthRateLimitExceeded,
+    #[serde(rename = "OAUTH_TOKEN_EXCHANGE_FAILED")]
+    OAuthTokenExchangeFailed,
+    #[serde(rename = "OAUTH_ID_TOKEN_INVALID")]
+    OAuthIDTokenInvalid,
+    #[serde(rename = "OAUTH_TENANT_INVALID")]
+    OAuthTenantInvalid,
     // Phase 7 — TOTP two-factor authentication
     #[serde(rename = "TOTP_NOT_ENROLLED")]
     TotpNotEnrolled,
@@ -330,6 +340,21 @@ pub enum AppError {
     #[error("oauth provider not found")]
     OAuthProviderNotFound,
 
+    #[error("oauth email is required")]
+    OAuthEmailRequired,
+
+    #[error("oauth rate limit exceeded")]
+    OAuthRateLimitExceeded,
+
+    #[error("oauth token exchange failed")]
+    OAuthTokenExchangeFailed,
+
+    #[error("oauth id token is invalid")]
+    OAuthIDTokenInvalid,
+
+    #[error("oauth tenant is invalid")]
+    OAuthTenantInvalid,
+
     // Phase 7 — TOTP two-factor authentication
     #[error("totp not enrolled for this user")]
     TotpNotEnrolled,
@@ -417,6 +442,11 @@ impl AppError {
             Self::OAuthProviderError => ErrorCode::OAuthProviderError,
             Self::OAuthAccountLinkConflict => ErrorCode::OAuthAccountLinkConflict,
             Self::OAuthProviderNotFound => ErrorCode::OAuthProviderNotFound,
+            Self::OAuthEmailRequired => ErrorCode::OAuthEmailRequired,
+            Self::OAuthRateLimitExceeded => ErrorCode::OAuthRateLimitExceeded,
+            Self::OAuthTokenExchangeFailed => ErrorCode::OAuthTokenExchangeFailed,
+            Self::OAuthIDTokenInvalid => ErrorCode::OAuthIDTokenInvalid,
+            Self::OAuthTenantInvalid => ErrorCode::OAuthTenantInvalid,
             // Phase 7
             Self::TotpNotEnrolled => ErrorCode::TotpNotEnrolled,
             Self::TotpAlreadyEnabled => ErrorCode::TotpAlreadyEnabled,
@@ -461,20 +491,24 @@ impl AppError {
             | Self::Unauthenticated
             | Self::SessionNotFound
             | Self::SessionExpired
-            | Self::SessionInvalid => StatusCode::UNAUTHORIZED,
+            | Self::SessionInvalid
+            | Self::OAuthIDTokenInvalid => StatusCode::UNAUTHORIZED,
             // 403
             Self::EmailNotVerified
             | Self::CsrfTokenMissing
             | Self::CsrfTokenInvalid
-            | Self::OAuthStateInvalid => StatusCode::FORBIDDEN,
+            | Self::OAuthStateInvalid
+            | Self::OAuthTenantInvalid => StatusCode::FORBIDDEN,
             // 404
             Self::OAuthProviderNotFound => StatusCode::NOT_FOUND,
             // 409
             Self::OAuthAccountLinkConflict => StatusCode::CONFLICT,
             // 502
-            Self::OAuthProviderError => StatusCode::BAD_GATEWAY,
+            Self::OAuthProviderError | Self::OAuthTokenExchangeFailed => StatusCode::BAD_GATEWAY,
             // 429
-            Self::RateLimitExceeded | Self::TotpRateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            Self::RateLimitExceeded
+            | Self::TotpRateLimitExceeded
+            | Self::OAuthRateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
             // 200 — sentinel, not a failure
             Self::TwoFactorRequired => StatusCode::OK,
             // 401 — challenge token
@@ -495,6 +529,7 @@ impl AppError {
             | Self::TokenExpired
             | Self::OAuthCodeInvalid
             | Self::OAuthEmailUnverified
+            | Self::OAuthEmailRequired
             | Self::TotpNotEnrolled
             | Self::TotpCodeInvalid
             | Self::TotpCodeExpired
@@ -555,6 +590,11 @@ impl AppError {
                 "cannot link oauth identity to unverified local account".to_owned()
             }
             Self::OAuthProviderError => "oauth provider error".to_owned(),
+            Self::OAuthEmailRequired => "oauth email is required".to_owned(),
+            Self::OAuthRateLimitExceeded => "oauth rate limit exceeded".to_owned(),
+            Self::OAuthTokenExchangeFailed => "oauth token exchange failed".to_owned(),
+            Self::OAuthIDTokenInvalid => "oauth id token is invalid".to_owned(),
+            Self::OAuthTenantInvalid => "oauth tenant is invalid".to_owned(),
             // Phase 7
             Self::TotpNotEnrolled => "totp not enrolled for this user".to_owned(),
             Self::TotpAlreadyEnabled => "totp already enabled for this user".to_owned(),
@@ -632,6 +672,11 @@ impl AppError {
             ErrorCode::OAuthProviderError => Self::OAuthProviderError,
             ErrorCode::OAuthAccountLinkConflict => Self::OAuthAccountLinkConflict,
             ErrorCode::OAuthProviderNotFound => Self::OAuthProviderNotFound,
+            ErrorCode::OAuthEmailRequired => Self::OAuthEmailRequired,
+            ErrorCode::OAuthRateLimitExceeded => Self::OAuthRateLimitExceeded,
+            ErrorCode::OAuthTokenExchangeFailed => Self::OAuthTokenExchangeFailed,
+            ErrorCode::OAuthIDTokenInvalid => Self::OAuthIDTokenInvalid,
+            ErrorCode::OAuthTenantInvalid => Self::OAuthTenantInvalid,
             // Phase 7
             ErrorCode::TotpNotEnrolled => Self::TotpNotEnrolled,
             ErrorCode::TotpAlreadyEnabled => Self::TotpAlreadyEnabled,
@@ -710,6 +755,11 @@ impl IntoResponse for AppError {
             Self::OAuthProviderError => tracing::error!("oauth provider error"),
             Self::OAuthAccountLinkConflict => tracing::warn!("oauth account link conflict"),
             Self::OAuthProviderNotFound => tracing::debug!("oauth provider not found"),
+            Self::OAuthEmailRequired => tracing::warn!("oauth email required"),
+            Self::OAuthRateLimitExceeded => tracing::warn!("oauth rate limit exceeded"),
+            Self::OAuthTokenExchangeFailed => tracing::error!("oauth token exchange failed"),
+            Self::OAuthIDTokenInvalid => tracing::warn!("oauth id token invalid"),
+            Self::OAuthTenantInvalid => tracing::warn!("oauth tenant invalid"),
             // Phase 7
             Self::TotpNotEnrolled => tracing::debug!("totp not enrolled"),
             Self::TotpAlreadyEnabled => tracing::debug!("totp already enabled"),
@@ -838,6 +888,26 @@ mod tests {
             (
                 ErrorCode::OAuthProviderNotFound,
                 "\"OAUTH_PROVIDER_NOT_FOUND\"",
+            ),
+            (
+                ErrorCode::OAuthEmailRequired,
+                "\"OAUTH_EMAIL_REQUIRED\"",
+            ),
+            (
+                ErrorCode::OAuthRateLimitExceeded,
+                "\"OAUTH_RATE_LIMIT_EXCEEDED\"",
+            ),
+            (
+                ErrorCode::OAuthTokenExchangeFailed,
+                "\"OAUTH_TOKEN_EXCHANGE_FAILED\"",
+            ),
+            (
+                ErrorCode::OAuthIDTokenInvalid,
+                "\"OAUTH_ID_TOKEN_INVALID\"",
+            ),
+            (
+                ErrorCode::OAuthTenantInvalid,
+                "\"OAUTH_TENANT_INVALID\"",
             ),
             // Phase 7
             (ErrorCode::TotpNotEnrolled, "\"TOTP_NOT_ENROLLED\""),
@@ -1136,6 +1206,36 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
                 ErrorCode::OAuthProviderError,
                 "oauth provider error",
+            ),
+            (
+                AppError::OAuthEmailRequired,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::OAuthEmailRequired,
+                "oauth email is required",
+            ),
+            (
+                AppError::OAuthRateLimitExceeded,
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::OAuthRateLimitExceeded,
+                "oauth rate limit exceeded",
+            ),
+            (
+                AppError::OAuthTokenExchangeFailed,
+                StatusCode::BAD_GATEWAY,
+                ErrorCode::OAuthTokenExchangeFailed,
+                "oauth token exchange failed",
+            ),
+            (
+                AppError::OAuthIDTokenInvalid,
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::OAuthIDTokenInvalid,
+                "oauth id token is invalid",
+            ),
+            (
+                AppError::OAuthTenantInvalid,
+                StatusCode::FORBIDDEN,
+                ErrorCode::OAuthTenantInvalid,
+                "oauth tenant is invalid",
             ),
             // Phase 7 — TOTP
             (

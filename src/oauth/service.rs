@@ -1573,6 +1573,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_handle_callback_rejects_missing_email() {
+        let missing_email_user_info = UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: "goog_missing".to_string(),
+            email: None,
+            email_verified: true,
+            name: None,
+            avatar_url: None,
+        };
+        let svc = test_service_with_mock(missing_email_user_info, false);
+
+        let (auth_url, set_cookie) = svc
+            .get_authorization_url("google", None)
+            .expect("init flow");
+        let state_token = auth_url
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+
+        let res = svc
+            .handle_callback_extended(
+                "google",
+                "valid_code",
+                state_token,
+                Some(&set_cookie),
+                "cookie",
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(res, Err(AppError::OAuthEmailRequired)));
+    }
+
+    #[tokio::test]
+    async fn test_link_identity_to_user_rejects_missing_email() {
+        let svc = test_service_with_mock(alice_user_info(), false);
+        let info = UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: "goog_missing".to_string(),
+            email: None,
+            email_verified: true,
+            name: None,
+            avatar_url: None,
+        };
+        let res = svc
+            .link_identity_to_user(Uuid::new_v4(), "google", &info)
+            .await;
+        assert!(matches!(res, Err(AppError::OAuthEmailRequired)));
+    }
+
+    #[tokio::test]
+    async fn test_link_identity_to_user_rejects_empty_email() {
+        let svc = test_service_with_mock(alice_user_info(), false);
+        let info = UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: "goog_empty".to_string(),
+            email: Some("   ".to_string()),
+            email_verified: true,
+            name: None,
+            avatar_url: None,
+        };
+        let res = svc
+            .link_identity_to_user(Uuid::new_v4(), "google", &info)
+            .await;
+        assert!(matches!(res, Err(AppError::OAuthEmailRequired)));
+    }
+
+    #[tokio::test]
+    async fn test_link_identity_to_user_rejects_unverified_email() {
+        let svc = test_service_with_mock(alice_user_info(), false);
+        let info = UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: "goog_unverified".to_string(),
+            email: Some("valid@example.com".to_string()),
+            email_verified: false,
+            name: None,
+            avatar_url: None,
+        };
+        let res = svc
+            .link_identity_to_user(Uuid::new_v4(), "google", &info)
+            .await;
+        assert!(matches!(res, Err(AppError::OAuthEmailUnverified)));
+    }
+
+    #[tokio::test]
     async fn test_clear_state_cookie_and_state_mgr_accessors() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let clear_cookie = svc.clear_state_cookie();

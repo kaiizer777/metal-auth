@@ -268,8 +268,9 @@ pub fn token_from_raw(raw: HashMap<String, serde_json::Value>) -> TokenResponse 
     }
 }
 
-/// Instantiates a concrete OAuth provider strictly matching the locked Big 3.
-/// Deferred (e.g. "microsoft", "discord") or unknown providers return AppError::OAuthProviderNotFound.
+/// Instantiates a concrete OAuth provider for the Big 3; the four deferred slugs are
+/// registry-accepted but have no adapter yet, so they report NotFound until it lands.
+/// Unknown providers return AppError::OAuthProviderNotFound.
 pub fn create_provider(
     id: &str,
     cfg: &ProviderConfig,
@@ -288,6 +289,8 @@ pub fn create_provider(
         "apple" => Ok(Arc::new(crate::oauth::apple::AppleProvider::new(
             cfg, client,
         )?)),
+        // Registry-accepted, adapter pending: reject loudly rather than falling through.
+        "microsoft" | "discord" | "facebook" | "x" => Err(AppError::OAuthProviderNotFound),
         _ => Err(AppError::OAuthProviderNotFound),
     }
 }
@@ -311,7 +314,18 @@ mod tests {
 
     #[test]
     fn test_supported_providers_constant() {
-        assert_eq!(SUPPORTED_PROVIDERS, &["google", "github", "apple"]);
+        assert_eq!(
+            SUPPORTED_PROVIDERS,
+            &[
+                "google",
+                "github",
+                "apple",
+                "microsoft",
+                "discord",
+                "facebook",
+                "x"
+            ]
+        );
     }
 
     #[test]
@@ -343,7 +357,7 @@ mod tests {
         let client = reqwest::Client::new();
         let cfg = test_provider_cfg(true);
 
-        for unknown in &["microsoft", "discord", "facebook", "unknown", ""] {
+        for unknown in &["unknown", "", "GOOGLE", " google"] {
             let err = create_provider(unknown, &cfg, client.clone()).unwrap_err();
             assert!(matches!(err, AppError::OAuthProviderNotFound));
         }
@@ -368,9 +382,18 @@ mod tests {
                 config.oauth.providers.contains_key(*slug),
                 "config env parsing has no provider entry for {slug}"
             );
-            let provider = create_provider(slug, &provider_cfg, client.clone())
-                .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
-            assert_eq!(provider.id(), *slug);
+            match *slug {
+                "google" | "github" | "apple" => {
+                    let provider = create_provider(slug, &provider_cfg, client.clone())
+                        .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
+                    assert_eq!(provider.id(), *slug);
+                }
+                _ => {
+                    let err = create_provider(slug, &provider_cfg, client.clone())
+                        .expect_err("deferred slug must stay rejected until its adapter lands");
+                    assert!(matches!(err, AppError::OAuthProviderNotFound));
+                }
+            }
         }
     }
 

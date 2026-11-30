@@ -782,6 +782,30 @@ impl Config {
                     "OAUTH_APPLE_CLIENT_SECRET",
                     "OAUTH_APPLE_REDIRECT_URI",
                 ),
+                "microsoft" => (
+                    "OAUTH_MICROSOFT_ENABLED",
+                    "OAUTH_MICROSOFT_CLIENT_ID",
+                    "OAUTH_MICROSOFT_CLIENT_SECRET",
+                    "OAUTH_MICROSOFT_REDIRECT_URI",
+                ),
+                "discord" => (
+                    "OAUTH_DISCORD_ENABLED",
+                    "OAUTH_DISCORD_CLIENT_ID",
+                    "OAUTH_DISCORD_CLIENT_SECRET",
+                    "OAUTH_DISCORD_REDIRECT_URI",
+                ),
+                "facebook" => (
+                    "OAUTH_FACEBOOK_ENABLED",
+                    "OAUTH_FACEBOOK_CLIENT_ID",
+                    "OAUTH_FACEBOOK_CLIENT_SECRET",
+                    "OAUTH_FACEBOOK_REDIRECT_URI",
+                ),
+                "x" => (
+                    "OAUTH_X_ENABLED",
+                    "OAUTH_X_CLIENT_ID",
+                    "OAUTH_X_CLIENT_SECRET",
+                    "OAUTH_X_REDIRECT_URI",
+                ),
                 _ => continue,
             };
             let enabled = lookup_env_or_default(&lookup, enabled_key, "false")?
@@ -1451,7 +1475,15 @@ impl RateLimitConfig {
 
 // ─── Phase 6 — OAuth Config ──────────────────────────────────────────────────
 
-pub const SUPPORTED_PROVIDERS: &[&str] = &["google", "github", "apple"];
+pub const SUPPORTED_PROVIDERS: &[&str] = &[
+    "google",
+    "github",
+    "apple",
+    "microsoft",
+    "discord",
+    "facebook",
+    "x",
+];
 pub const DEFAULT_OAUTH_STATE_COOKIE_NAME: &str = "oauth_state";
 pub const DEFAULT_OAUTH_STATE_COOKIE_PATH: &str = "/";
 pub const DEFAULT_OAUTH_STATE_TTL_SECS: u64 = 600; // 10 minutes
@@ -1622,7 +1654,7 @@ impl OAuthConfig {
             if !SUPPORTED_PROVIDERS.contains(&name.as_str()) {
                 return Err(ConfigError::InvalidValue {
                     field: "oauth.providers",
-                    reason: "unsupported provider key; supported providers are google, github, apple",
+                    reason: "unsupported provider key; supported providers are google, github, apple, microsoft, discord, facebook, x",
                 });
             }
 
@@ -3401,7 +3433,7 @@ mod tests {
             ..Default::default()
         };
         oauth.providers.insert(
-            "discord".into(),
+            "myspace".into(),
             ProviderConfig::new("cid", "sec", "https://app.com/callback", vec![], false),
         );
         assert!(oauth.validate().is_err());
@@ -3491,6 +3523,40 @@ mod tests {
         assert_eq!(google.client_secret, "google-secret");
         assert_eq!(google.redirect_uri, "https://app.example.com/cb");
         assert!(!cfg.oauth.providers["github"].enabled);
+    }
+
+    #[test]
+    fn oauth_env_populates_all_seven_slugs() {
+        let cfg = Config::from_lookup(|key| match key {
+            "DATABASE_URL" => Ok("postgres://localhost/test".into()),
+            "BASE_URL" => Ok("https://app.example.com".into()),
+            "OAUTH_STATE_SECRET" => Ok("01234567890123456789012345678901".into()),
+            "OAUTH_DISCORD_ENABLED" => Ok("true".into()),
+            "OAUTH_DISCORD_CLIENT_ID" => Ok("discord-id".into()),
+            "OAUTH_DISCORD_CLIENT_SECRET" => Ok("discord-secret".into()),
+            "OAUTH_DISCORD_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
+            "OAUTH_X_ENABLED" => Ok("true".into()),
+            "OAUTH_X_CLIENT_ID" => Ok("x-id".into()),
+            "OAUTH_X_CLIENT_SECRET" => Ok("x-secret".into()),
+            "OAUTH_X_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .expect("load deferred slug env vars");
+
+        for slug in SUPPORTED_PROVIDERS {
+            assert!(
+                cfg.oauth.providers.contains_key(*slug),
+                "missing provider entry for {slug}"
+            );
+        }
+        let discord = &cfg.oauth.providers["discord"];
+        assert!(discord.enabled);
+        assert_eq!(discord.client_id, "discord-id");
+        let x = &cfg.oauth.providers["x"];
+        assert!(x.enabled);
+        assert_eq!(x.client_secret, "x-secret");
+        assert!(!cfg.oauth.providers["microsoft"].enabled);
+        assert!(!cfg.oauth.providers["facebook"].enabled);
     }
 
     #[test]

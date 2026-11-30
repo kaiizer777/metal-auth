@@ -51,7 +51,7 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
     "json",
 ] }
 mongodb = { version = "3", optional = true }
-bson = { version = "2", optional = true, features = ["chrono-0_4", "uuid-1"] }
+bson = { version = "3", optional = true, features = ["chrono-0_4", "uuid-1"] }
 
 # middleware
 tower-http = { version = "0.7", features = ["cors", "trace"] }

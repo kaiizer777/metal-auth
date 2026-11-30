@@ -161,6 +161,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -246,6 +247,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -411,6 +413,7 @@ async fn test_security_external_callback_csrf_exemption() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let apple = AppleProvider::with_endpoints(
         &apple_cfg,
@@ -473,6 +476,7 @@ async fn test_security_oauth_state_tampering_and_fixation() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -583,6 +587,7 @@ async fn test_security_pkce_exchange_failure() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -666,6 +671,7 @@ async fn test_security_open_redirect_attempts_rejected() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -792,6 +798,7 @@ async fn test_security_replay_protection() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -888,6 +895,7 @@ async fn test_security_zero_secret_leakage_in_tracing_logs() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -1022,6 +1030,7 @@ async fn test_security_link_post_body_over_limit_rejected() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -1142,6 +1151,7 @@ async fn test_security_callback_post_for_non_apple_provider_processed() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,

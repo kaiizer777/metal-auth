@@ -169,6 +169,7 @@ mod tests {
             team_id: None,
             key_id: None,
             private_key: None,
+            ..Default::default()
         }
     }
 

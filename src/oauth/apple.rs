@@ -385,6 +385,7 @@ mod tests {
             team_id: Some("TEAM123456".to_string()),
             key_id: Some("KEY1234567".to_string()),
             private_key: Some(TEST_EC_PEM.to_string()),
+            ..Default::default()
         }
     }
 

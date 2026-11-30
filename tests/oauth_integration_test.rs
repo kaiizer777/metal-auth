@@ -135,6 +135,7 @@ async fn test_oauth_google_end_to_end_flow() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
 
     let google = GoogleProvider::with_endpoints(
@@ -262,6 +263,7 @@ async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestA
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -502,6 +504,7 @@ async fn test_oauth_bearer_flow_transport() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
 
     let google = GoogleProvider::with_endpoints(
@@ -578,6 +581,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -750,6 +754,7 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -769,6 +774,7 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let github = GitHubProvider::with_endpoints(
         &github_cfg,
@@ -1016,6 +1022,7 @@ async fn test_oauth_apple_form_post_callback() {
         team_id: Some("TEAM123456".to_string()),
         key_id: Some("KEY1234567".to_string()),
         private_key: Some(TEST_EC_PEM.to_string()),
+        ..Default::default()
     };
 
     let apple = AppleProvider::with_endpoints(
@@ -1130,6 +1137,7 @@ async fn test_oauth_api_alias_routes() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
     let google = GoogleProvider::with_endpoints(
         &google_cfg,
@@ -1211,6 +1219,7 @@ async fn test_oauth_link_initiate_and_callback_flow() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
 
     let google = GoogleProvider::with_endpoints(
@@ -1352,6 +1361,7 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
         team_id: None,
         key_id: None,
         private_key: None,
+        ..Default::default()
     };
 
     let google = GoogleProvider::with_endpoints(

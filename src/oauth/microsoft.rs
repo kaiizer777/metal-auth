@@ -214,28 +214,26 @@ impl MicrosoftProvider {
     }
 
     fn run_discovery(client: &reqwest::Client, tenant: &str) -> (String, String, String) {
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(Self::discover_endpoints(client, tenant))
-                })
-            }
-            _ => {
-                // Spawn a short-lived thread so discovery never panics on current-thread runtimes or outside tokio.
-                let client = client.clone();
-                let tenant_owned = tenant.to_string();
-                std::thread::spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map(|rt| rt.block_on(Self::discover_endpoints(&client, &tenant_owned)))
-                        .unwrap_or_else(|_| Self::static_endpoints(&tenant_owned))
-                })
-                .join()
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Spawn a short-lived thread so discovery never panics inside an active runtime.
+            // reqwest::Client is Arc-backed; clone to move into the discovery thread.
+            let client = client.clone();
+            let tenant_owned = tenant.to_string();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|rt| rt.block_on(Self::discover_endpoints(&client, &tenant_owned)))
+                    .unwrap_or_else(|_| Self::static_endpoints(&tenant_owned))
+            })
+            .join()
+            .unwrap_or_else(|_| Self::static_endpoints(tenant))
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(|rt| rt.block_on(Self::discover_endpoints(client, tenant)))
                 .unwrap_or_else(|_| Self::static_endpoints(tenant))
-            }
         }
     }
 

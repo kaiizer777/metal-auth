@@ -831,17 +831,12 @@ impl Config {
                 let allowed_tenants =
                     lookup_env_or_default(&lookup, "OAUTH_MICROSOFT_ALLOWED_TENANTS", "")?;
                 let tenant_id = (!tenant_id.is_empty()).then_some(tenant_id);
-                let allowed_tenants = if !allowed_tenants.is_empty() {
-                    Some(
-                        allowed_tenants
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
+                let tenants: Vec<String> = allowed_tenants
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let allowed_tenants = (!tenants.is_empty()).then_some(tenants);
                 (tenant_id, allowed_tenants)
             } else {
                 (None, None)
@@ -919,6 +914,12 @@ impl Config {
             let auth_url = (!auth_url_val.is_empty()).then_some(auth_url_val);
             let token_url = (!token_url_val.is_empty()).then_some(token_url_val);
             let userinfo_url = (!userinfo_url_val.is_empty()).then_some(userinfo_url_val);
+            let jwks_url = if *name == "microsoft" {
+                let val = lookup_env_or_default(&lookup, "OAUTH_MICROSOFT_JWKS_URL", "")?;
+                (!val.is_empty()).then_some(val)
+            } else {
+                None
+            };
 
             providers.insert(
                 (*name).to_string(),
@@ -937,6 +938,7 @@ impl Config {
                     auth_url,
                     token_url,
                     userinfo_url,
+                    jwks_url,
                 },
             );
         }
@@ -1612,6 +1614,7 @@ pub struct ProviderConfig {
     pub auth_url: Option<String>,
     pub token_url: Option<String>,
     pub userinfo_url: Option<String>,
+    pub jwks_url: Option<String>,
 }
 
 impl ProviderConfig {
@@ -1637,6 +1640,7 @@ impl ProviderConfig {
             auth_url: None,
             token_url: None,
             userinfo_url: None,
+            jwks_url: None,
         }
     }
 }
@@ -1661,6 +1665,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
             .field("userinfo_url", &self.userinfo_url)
+            .field("jwks_url", &self.jwks_url)
             .finish()
     }
 }
@@ -3616,6 +3621,7 @@ mod tests {
             auth_url: Some("https://example.com/auth".into()),
             token_url: Some("https://example.com/token".into()),
             userinfo_url: Some("https://example.com/userinfo".into()),
+            jwks_url: Some("https://example.com/jwks".into()),
         };
 
         let rendered = format!("{provider:?}");
@@ -3710,6 +3716,7 @@ mod tests {
             "OAUTH_MICROSOFT_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
             "OAUTH_MICROSOFT_TENANT_ID" => Ok("organizations".into()),
             "OAUTH_MICROSOFT_ALLOWED_TENANTS" => Ok("tenant-a, tenant-b".into()),
+            "OAUTH_MICROSOFT_JWKS_URL" => Ok("https://custom.ms.com/jwks".into()),
             "OAUTH_FACEBOOK_ENABLED" => Ok("true".into()),
             "OAUTH_FACEBOOK_CLIENT_ID" => Ok("fb-id".into()),
             "OAUTH_FACEBOOK_CLIENT_SECRET" => Ok("fb-secret".into()),
@@ -3728,6 +3735,7 @@ mod tests {
             ms.allowed_tenants.as_deref(),
             Some(&["tenant-a".to_string(), "tenant-b".to_string()][..])
         );
+        assert_eq!(ms.jwks_url.as_deref(), Some("https://custom.ms.com/jwks"));
 
         let fb = &cfg.oauth.providers["facebook"];
         assert_eq!(fb.appsecret_proof_enabled, Some(true));
@@ -3745,6 +3753,21 @@ mod tests {
             google.userinfo_url.as_deref(),
             Some("https://custom.google.com/userinfo")
         );
+    }
+
+    #[test]
+    fn oauth_microsoft_whitespace_allowed_tenants_is_none() {
+        for raw in ["   ", " , , "] {
+            let cfg = Config::from_lookup(|key| match key {
+                "DATABASE_URL" => Ok("postgres://localhost/test".into()),
+                "BASE_URL" => Ok("https://app.example.com".into()),
+                "OAUTH_STATE_SECRET" => Ok("01234567890123456789012345678901".into()),
+                "OAUTH_MICROSOFT_ALLOWED_TENANTS" => Ok(raw.into()),
+                _ => Err(std::env::VarError::NotPresent),
+            })
+            .expect("load whitespace allowed tenants");
+            assert_eq!(cfg.oauth.providers["microsoft"].allowed_tenants, None);
+        }
     }
 
     #[test]

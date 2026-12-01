@@ -90,7 +90,7 @@ impl DiscordProvider {
 
 fn map_http_status(status: StatusCode) -> Result<(), AppError> {
     if status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(AppError::OAuthRateLimitExceeded);
+        return Err(AppError::OAuthRateLimitExceeded { retry_after: None });
     }
     if !status.is_success() {
         return Err(AppError::OAuthProviderError);
@@ -387,7 +387,7 @@ mod tests {
         .unwrap();
 
         let err = p_429.exchange_code("c", "v").await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthRateLimitExceeded));
+        assert!(matches!(err, AppError::OAuthRateLimitExceeded { .. }));
 
         Mock::given(method("POST"))
             .and(path("/token-400"))
@@ -618,6 +618,6 @@ mod tests {
         .unwrap();
 
         let err = p_429.fetch_user_info(&dummy_token()).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthRateLimitExceeded));
+        assert!(matches!(err, AppError::OAuthRateLimitExceeded { .. }));
     }
 }

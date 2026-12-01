@@ -276,7 +276,7 @@ impl MicrosoftProvider {
         {
             let mut cache = self.cache.write().await;
             if cache.refresh_cooled_down() {
-                return Err(AppError::OAuthIDTokenInvalid);
+                return Err(AppError::OAuthIdTokenInvalid);
             }
             cache.last_refreshed_at = Some(Instant::now());
         }
@@ -303,7 +303,7 @@ impl MicrosoftProvider {
 
         // An empty key set never replaces a warm cache.
         if keys.is_empty() {
-            return Err(AppError::OAuthIDTokenInvalid);
+            return Err(AppError::OAuthIdTokenInvalid);
         }
 
         let mut cache = self.cache.write().await;
@@ -335,7 +335,7 @@ impl MicrosoftProvider {
                 return Ok(components.clone());
             }
             if cache.refresh_cooled_down() {
-                return Err(AppError::OAuthIDTokenInvalid);
+                return Err(AppError::OAuthIdTokenInvalid);
             }
         }
 
@@ -346,26 +346,26 @@ impl MicrosoftProvider {
             .keys
             .get(kid)
             .cloned()
-            .ok_or(AppError::OAuthIDTokenInvalid)
+            .ok_or(AppError::OAuthIdTokenInvalid)
     }
 
     // --- Token verification ---
 
     async fn verify_id_token(&self, id_token: &str) -> Result<MicrosoftClaims, AppError> {
-        let header = decode_header(id_token).map_err(|_| AppError::OAuthIDTokenInvalid)?;
+        let header = decode_header(id_token).map_err(|_| AppError::OAuthIdTokenInvalid)?;
 
         if header.alg != Algorithm::RS256 {
-            return Err(AppError::OAuthIDTokenInvalid);
+            return Err(AppError::OAuthIdTokenInvalid);
         }
 
         let kid = header
             .kid
             .filter(|k| !k.trim().is_empty())
-            .ok_or(AppError::OAuthIDTokenInvalid)?;
+            .ok_or(AppError::OAuthIdTokenInvalid)?;
         let (n, e) = self.get_jwks_key(&kid).await?;
 
         let decoding_key = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e)
-            .map_err(|_| AppError::OAuthIDTokenInvalid)?;
+            .map_err(|_| AppError::OAuthIdTokenInvalid)?;
 
         let mut validation = Validation::new(Algorithm::RS256);
         // Issuer validation is performed manually post-decode for multi-tenant dynamic matching.
@@ -373,7 +373,7 @@ impl MicrosoftProvider {
         validation.leeway = 60;
 
         let token_data = decode::<MicrosoftClaims>(id_token, &decoding_key, &validation)
-            .map_err(|_| AppError::OAuthIDTokenInvalid)?;
+            .map_err(|_| AppError::OAuthIdTokenInvalid)?;
 
         Ok(token_data.claims)
     }
@@ -386,13 +386,13 @@ impl MicrosoftProvider {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .ok_or(AppError::OAuthIDTokenInvalid)?;
+            .ok_or(AppError::OAuthIdTokenInvalid)?;
 
         // Issuer must match https://login.microsoftonline.com/{tid}/v2.0
         let expected_iss = format!("https://login.microsoftonline.com/{}/v2.0", tid);
         let actual_iss = claims.iss.as_deref().unwrap_or("");
         if actual_iss != expected_iss {
-            return Err(AppError::OAuthIDTokenInvalid);
+            return Err(AppError::OAuthIdTokenInvalid);
         }
 
         // Dedicated tenant mode: reject tokens from any other tenant.
@@ -431,7 +431,7 @@ impl MicrosoftProvider {
     fn extract_user_info(&self, claims: MicrosoftClaims) -> Result<UserInfo, AppError> {
         let sub = claims.sub.trim().to_string();
         if sub.is_empty() {
-            return Err(AppError::OAuthIDTokenInvalid);
+            return Err(AppError::OAuthIdTokenInvalid);
         }
 
         let tid = claims.tid.as_deref().unwrap_or("").trim().to_string();
@@ -511,7 +511,7 @@ impl OAuthProvider for MicrosoftProvider {
         let token_resp = post_token_form(&self.client, &self.token_url, &params).await?;
 
         if token_resp.id_token.is_none() {
-            return Err(AppError::OAuthIDTokenInvalid);
+            return Err(AppError::OAuthIdTokenInvalid);
         }
 
         Ok(token_resp)
@@ -520,7 +520,7 @@ impl OAuthProvider for MicrosoftProvider {
     async fn fetch_user_info(&self, tokens: &TokenResponse) -> Result<UserInfo, AppError> {
         let id_token = match &tokens.id_token {
             Some(tok) if !tok.trim().is_empty() => tok.as_str(),
-            _ => return Err(AppError::OAuthIDTokenInvalid),
+            _ => return Err(AppError::OAuthIdTokenInvalid),
         };
 
         let claims = self.verify_id_token(id_token).await?;
@@ -917,11 +917,11 @@ mod tests {
 
         // kid-1 unknown → refresh → still not found
         let err = p.get_jwks_key("kid-1").await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
 
         // Immediately requesting again: cooldown blocks re-fetch
         let err2 = p.get_jwks_key("kid-1").await.unwrap_err();
-        assert!(matches!(err2, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err2, AppError::OAuthIdTokenInvalid));
     }
 
     #[tokio::test]
@@ -955,7 +955,7 @@ mod tests {
             raw: HashMap::new(),
         };
         let err = p.fetch_user_info(&tok).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
     }
 
     #[tokio::test]
@@ -990,7 +990,7 @@ mod tests {
             raw: HashMap::new(),
         };
         let err = p.fetch_user_info(&tok).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
     }
 
     #[tokio::test]
@@ -1024,7 +1024,7 @@ mod tests {
             raw: HashMap::new(),
         };
         let err = p.fetch_user_info(&tok).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
     }
 
     #[tokio::test]
@@ -1047,7 +1047,7 @@ mod tests {
             raw: HashMap::new(),
         };
         let err = p.fetch_user_info(&tok).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
     }
 
     // ── Milestone 3: multi-tenant issuer / tenant isolation / nOAuth ─────────
@@ -1084,7 +1084,7 @@ mod tests {
             raw: HashMap::new(),
         };
         let err = p.fetch_user_info(&tok).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
     }
 
     #[tokio::test]
@@ -1435,7 +1435,7 @@ mod tests {
             raw: HashMap::new(),
         };
         let err = p.fetch_user_info(&tok).await.unwrap_err();
-        assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
     }
 
     // ── Milestone 4: end-to-end exchange + verify ────────────────────────────

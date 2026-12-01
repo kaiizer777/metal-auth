@@ -233,7 +233,7 @@ async fn exchange_code_rejects_missing_id_token() {
         .exchange_code("auth-code", "pkce-verifier")
         .await
         .unwrap_err();
-    assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err, AppError::OAuthIdTokenInvalid));
 }
 
 #[tokio::test]
@@ -245,13 +245,13 @@ async fn fetch_user_info_rejects_missing_or_empty_id_token() {
         .fetch_user_info(&token_with_id_token(None))
         .await
         .unwrap_err();
-    assert!(matches!(err_none, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err_none, AppError::OAuthIdTokenInvalid));
 
     let err_empty = provider
         .fetch_user_info(&token_with_id_token(Some("   ".to_string())))
         .await
         .unwrap_err();
-    assert!(matches!(err_empty, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err_empty, AppError::OAuthIdTokenInvalid));
 }
 
 #[tokio::test]
@@ -294,10 +294,10 @@ async fn unknown_kid_triggers_refresh_and_cooldown_blocks_immediate_retry() {
     let tok = token_with_id_token(Some(id_token));
 
     let err1 = provider.fetch_user_info(&tok).await.unwrap_err();
-    assert!(matches!(err1, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err1, AppError::OAuthIdTokenInvalid));
 
     let err2 = provider.fetch_user_info(&tok).await.unwrap_err();
-    assert!(matches!(err2, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err2, AppError::OAuthIdTokenInvalid));
 
     server.verify().await;
 }
@@ -317,7 +317,7 @@ async fn rejects_expired_id_token() {
 
     let provider = provider_with_server(&base_config(Some(TEST_TENANT_GUID)), &server);
     let err = provider.fetch_user_info(&tok).await.unwrap_err();
-    assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err, AppError::OAuthIdTokenInvalid));
 }
 
 #[tokio::test]
@@ -335,7 +335,7 @@ async fn rejects_wrong_audience() {
 
     let provider = provider_with_server(&base_config(Some(TEST_TENANT_GUID)), &server);
     let err = provider.fetch_user_info(&tok).await.unwrap_err();
-    assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err, AppError::OAuthIdTokenInvalid));
 }
 
 #[tokio::test]
@@ -353,7 +353,7 @@ async fn rejects_mismatched_iss_and_tid() {
 
     let provider = provider_with_server(&base_config(Some("common")), &server);
     let err = provider.fetch_user_info(&tok).await.unwrap_err();
-    assert!(matches!(err, AppError::OAuthIDTokenInvalid));
+    assert!(matches!(err, AppError::OAuthIdTokenInvalid));
 }
 
 #[tokio::test]

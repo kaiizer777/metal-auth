@@ -67,7 +67,7 @@ pub enum ErrorCode {
     #[serde(rename = "OAUTH_TOKEN_EXCHANGE_FAILED")]
     OAuthTokenExchangeFailed,
     #[serde(rename = "OAUTH_ID_TOKEN_INVALID")]
-    OAuthIDTokenInvalid,
+    OAuthIdTokenInvalid,
     #[serde(rename = "OAUTH_TENANT_INVALID")]
     OAuthTenantInvalid,
     // Phase 7 — TOTP two-factor authentication
@@ -344,13 +344,13 @@ pub enum AppError {
     OAuthEmailRequired,
 
     #[error("oauth rate limit exceeded")]
-    OAuthRateLimitExceeded,
+    OAuthRateLimitExceeded { retry_after: Option<u64> },
 
     #[error("oauth token exchange failed")]
     OAuthTokenExchangeFailed,
 
     #[error("oauth id token is invalid")]
-    OAuthIDTokenInvalid,
+    OAuthIdTokenInvalid,
 
     #[error("oauth tenant is invalid")]
     OAuthTenantInvalid,
@@ -443,9 +443,9 @@ impl AppError {
             Self::OAuthAccountLinkConflict => ErrorCode::OAuthAccountLinkConflict,
             Self::OAuthProviderNotFound => ErrorCode::OAuthProviderNotFound,
             Self::OAuthEmailRequired => ErrorCode::OAuthEmailRequired,
-            Self::OAuthRateLimitExceeded => ErrorCode::OAuthRateLimitExceeded,
+            Self::OAuthRateLimitExceeded { .. } => ErrorCode::OAuthRateLimitExceeded,
             Self::OAuthTokenExchangeFailed => ErrorCode::OAuthTokenExchangeFailed,
-            Self::OAuthIDTokenInvalid => ErrorCode::OAuthIDTokenInvalid,
+            Self::OAuthIdTokenInvalid => ErrorCode::OAuthIdTokenInvalid,
             Self::OAuthTenantInvalid => ErrorCode::OAuthTenantInvalid,
             // Phase 7
             Self::TotpNotEnrolled => ErrorCode::TotpNotEnrolled,
@@ -491,8 +491,7 @@ impl AppError {
             | Self::Unauthenticated
             | Self::SessionNotFound
             | Self::SessionExpired
-            | Self::SessionInvalid
-            | Self::OAuthIDTokenInvalid => StatusCode::UNAUTHORIZED,
+            | Self::SessionInvalid => StatusCode::UNAUTHORIZED,
             // 403
             Self::EmailNotVerified
             | Self::CsrfTokenMissing
@@ -508,7 +507,7 @@ impl AppError {
             // 429
             Self::RateLimitExceeded
             | Self::TotpRateLimitExceeded
-            | Self::OAuthRateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            | Self::OAuthRateLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
             // 200 — sentinel, not a failure
             Self::TwoFactorRequired => StatusCode::OK,
             // 401 — challenge token
@@ -530,6 +529,7 @@ impl AppError {
             | Self::OAuthCodeInvalid
             | Self::OAuthEmailUnverified
             | Self::OAuthEmailRequired
+            | Self::OAuthIdTokenInvalid
             | Self::TotpNotEnrolled
             | Self::TotpCodeInvalid
             | Self::TotpCodeExpired
@@ -591,9 +591,9 @@ impl AppError {
             }
             Self::OAuthProviderError => "oauth provider error".to_owned(),
             Self::OAuthEmailRequired => "oauth email is required".to_owned(),
-            Self::OAuthRateLimitExceeded => "oauth rate limit exceeded".to_owned(),
+            Self::OAuthRateLimitExceeded { .. } => "oauth rate limit exceeded".to_owned(),
             Self::OAuthTokenExchangeFailed => "oauth token exchange failed".to_owned(),
-            Self::OAuthIDTokenInvalid => "oauth id token is invalid".to_owned(),
+            Self::OAuthIdTokenInvalid => "oauth id token is invalid".to_owned(),
             Self::OAuthTenantInvalid => "oauth tenant is invalid".to_owned(),
             // Phase 7
             Self::TotpNotEnrolled => "totp not enrolled for this user".to_owned(),
@@ -673,9 +673,9 @@ impl AppError {
             ErrorCode::OAuthAccountLinkConflict => Self::OAuthAccountLinkConflict,
             ErrorCode::OAuthProviderNotFound => Self::OAuthProviderNotFound,
             ErrorCode::OAuthEmailRequired => Self::OAuthEmailRequired,
-            ErrorCode::OAuthRateLimitExceeded => Self::OAuthRateLimitExceeded,
+            ErrorCode::OAuthRateLimitExceeded => Self::OAuthRateLimitExceeded { retry_after: None },
             ErrorCode::OAuthTokenExchangeFailed => Self::OAuthTokenExchangeFailed,
-            ErrorCode::OAuthIDTokenInvalid => Self::OAuthIDTokenInvalid,
+            ErrorCode::OAuthIdTokenInvalid => Self::OAuthIdTokenInvalid,
             ErrorCode::OAuthTenantInvalid => Self::OAuthTenantInvalid,
             // Phase 7
             ErrorCode::TotpNotEnrolled => Self::TotpNotEnrolled,
@@ -756,9 +756,11 @@ impl IntoResponse for AppError {
             Self::OAuthAccountLinkConflict => tracing::warn!("oauth account link conflict"),
             Self::OAuthProviderNotFound => tracing::debug!("oauth provider not found"),
             Self::OAuthEmailRequired => tracing::warn!("oauth email required"),
-            Self::OAuthRateLimitExceeded => tracing::warn!("oauth rate limit exceeded"),
+            Self::OAuthRateLimitExceeded { retry_after } => {
+                tracing::warn!(retry_after = ?retry_after, "oauth rate limit exceeded")
+            }
             Self::OAuthTokenExchangeFailed => tracing::error!("oauth token exchange failed"),
-            Self::OAuthIDTokenInvalid => tracing::warn!("oauth id token invalid"),
+            Self::OAuthIdTokenInvalid => tracing::warn!("oauth id token invalid"),
             Self::OAuthTenantInvalid => tracing::warn!("oauth tenant invalid"),
             // Phase 7
             Self::TotpNotEnrolled => tracing::debug!("totp not enrolled"),
@@ -784,9 +786,20 @@ impl IntoResponse for AppError {
             }
         }
 
+        let retry_after = match &self {
+            Self::OAuthRateLimitExceeded { retry_after } => *retry_after,
+            _ => None,
+        };
         let status = self.status_code();
         let payload = ErrorResponse::from(&self);
         let mut resp = (status, Json(payload)).into_response();
+
+        if let Some(secs) = retry_after {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(secs),
+            );
+        }
 
         // RFC 6750 §3.1: Bearer 401s must carry a WWW-Authenticate challenge.
         if matches!(
@@ -898,7 +911,7 @@ mod tests {
                 ErrorCode::OAuthTokenExchangeFailed,
                 "\"OAUTH_TOKEN_EXCHANGE_FAILED\"",
             ),
-            (ErrorCode::OAuthIDTokenInvalid, "\"OAUTH_ID_TOKEN_INVALID\""),
+            (ErrorCode::OAuthIdTokenInvalid, "\"OAUTH_ID_TOKEN_INVALID\""),
             (ErrorCode::OAuthTenantInvalid, "\"OAUTH_TENANT_INVALID\""),
             // Phase 7
             (ErrorCode::TotpNotEnrolled, "\"TOTP_NOT_ENROLLED\""),
@@ -1205,7 +1218,7 @@ mod tests {
                 "oauth email is required",
             ),
             (
-                AppError::OAuthRateLimitExceeded,
+                AppError::OAuthRateLimitExceeded { retry_after: None },
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::OAuthRateLimitExceeded,
                 "oauth rate limit exceeded",
@@ -1217,9 +1230,9 @@ mod tests {
                 "oauth token exchange failed",
             ),
             (
-                AppError::OAuthIDTokenInvalid,
-                StatusCode::UNAUTHORIZED,
-                ErrorCode::OAuthIDTokenInvalid,
+                AppError::OAuthIdTokenInvalid,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::OAuthIdTokenInvalid,
                 "oauth id token is invalid",
             ),
             (
@@ -1484,6 +1497,11 @@ mod tests {
             ErrorCode::OAuthProviderError,
             ErrorCode::OAuthAccountLinkConflict,
             ErrorCode::OAuthProviderNotFound,
+            ErrorCode::OAuthEmailRequired,
+            ErrorCode::OAuthRateLimitExceeded,
+            ErrorCode::OAuthTokenExchangeFailed,
+            ErrorCode::OAuthIdTokenInvalid,
+            ErrorCode::OAuthTenantInvalid,
             // Phase 7
             ErrorCode::TotpNotEnrolled,
             ErrorCode::TotpAlreadyEnabled,
@@ -1535,6 +1553,31 @@ mod tests {
                 "OAUTH_PROVIDER_NOT_FOUND",
                 StatusCode::NOT_FOUND,
             ),
+            (
+                ErrorCode::OAuthEmailRequired,
+                "OAUTH_EMAIL_REQUIRED",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ErrorCode::OAuthRateLimitExceeded,
+                "OAUTH_RATE_LIMIT_EXCEEDED",
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                ErrorCode::OAuthTokenExchangeFailed,
+                "OAUTH_TOKEN_EXCHANGE_FAILED",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                ErrorCode::OAuthIdTokenInvalid,
+                "OAUTH_ID_TOKEN_INVALID",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ErrorCode::OAuthTenantInvalid,
+                "OAUTH_TENANT_INVALID",
+                StatusCode::FORBIDDEN,
+            ),
         ];
 
         for (code, expected_wire, expected_status) in cases {
@@ -1550,6 +1593,31 @@ mod tests {
             assert!(resp_json.contains(&format!("\"code\":\"{expected_wire}\"")));
             assert!(resp_json.contains("\"message\":"));
         }
+    }
+
+    #[test]
+    fn oauth_rate_limit_emits_retry_after_header_when_present() {
+        let with_retry = AppError::OAuthRateLimitExceeded {
+            retry_after: Some(42),
+        }
+        .into_response();
+        assert_eq!(with_retry.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            with_retry
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("42")
+        );
+
+        let without_retry = AppError::OAuthRateLimitExceeded { retry_after: None }.into_response();
+        assert_eq!(without_retry.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            without_retry
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
     }
 
     #[test]

@@ -193,11 +193,11 @@ async fn rejects_empty_access_token_and_maps_429_to_rate_limit_exceeded() {
         .exchange_code("code", "verifier")
         .await
         .unwrap_err();
-    assert!(matches!(token_429, AppError::OAuthRateLimitExceeded));
+    assert!(matches!(token_429, AppError::OAuthRateLimitExceeded { .. }));
 
     let user_429 = provider
         .fetch_user_info(&bearer_token("at-123"))
         .await
         .unwrap_err();
-    assert!(matches!(user_429, AppError::OAuthRateLimitExceeded));
+    assert!(matches!(user_429, AppError::OAuthRateLimitExceeded { .. }));
 }

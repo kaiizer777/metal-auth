@@ -27,12 +27,10 @@
 
 | Capability | Description |
 | :--- | :--- |
+| **🌐 OAuth 2.0 Providers** |**Google**, **GitHub**, **Apple**, Microsoft, Discord, Facebook, and X |
 | **🔐 Argon2id Crypto** | Memory-hard password hashing and constant-time verification out of the box. |
-| **🌐 OAuth 2.0 Providers** | First-class integrations for **Google**, **GitHub**, and **Apple** with clean core abstractions. |
 | **🎟️ Session Lifecycle** | Secure session token generation, validation, rotation, and revocation. |
 | **🚦 Rate Limiting** | Built-in sliding-window and token-bucket rate limiters to protect auth endpoints. |
-| **🗄️ SQL Adapters** | Pluggable storage interfaces with production-ready relational SQL implementations. |
-| **🧩 Plugin Architecture** | Extensible plugin system, including built-in email/password credential authentication. |
 
 ---
 

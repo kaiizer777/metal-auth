@@ -34,6 +34,30 @@ struct DebugTokenData {
     app_id: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize)]
+struct FacebookProfile {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    picture: Option<FacebookPicture>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FacebookPicture {
+    #[serde(default)]
+    data: Option<FacebookPictureData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FacebookPictureData {
+    #[serde(default)]
+    url: Option<String>,
+}
+
 /// Computes Facebook's `appsecret_proof` (`HMAC-SHA256(access_token, client_secret)`) as lowercase hex.
 pub fn compute_appsecret_proof(
     access_token: &str,
@@ -235,8 +259,58 @@ impl OAuthProvider for FacebookProvider {
         Ok(tokens)
     }
 
-    async fn fetch_user_info(&self, _tokens: &TokenResponse) -> Result<UserInfo, AppError> {
-        Err(AppError::OAuthProviderError)
+    async fn fetch_user_info(&self, tokens: &TokenResponse) -> Result<UserInfo, AppError> {
+        if tokens.access_token.is_empty() {
+            return Err(AppError::OAuthProviderError);
+        }
+
+        let mut url = parse_endpoint(&self.userinfo_url)?;
+        let proof = if self.appsecret_proof_enabled() {
+            Some(compute_appsecret_proof(
+                &tokens.access_token,
+                &self.cfg.client_secret,
+            )?)
+        } else {
+            None
+        };
+
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("fields", "id,name,email,picture");
+            if let Some(ref proof) = proof {
+                pairs.append_pair("appsecret_proof", proof);
+            }
+        }
+
+        let profile: FacebookProfile = get_json_limited(
+            &self.client,
+            url.as_str(),
+            "application/json",
+            Some(&tokens.access_token),
+        )
+        .await?;
+
+        if profile.id.trim().is_empty() {
+            return Err(AppError::OAuthProviderError);
+        }
+
+        let email = profile.email.filter(|e| !e.trim().is_empty());
+        let email_verified = email.is_some();
+        let name = profile.name.filter(|n| !n.trim().is_empty());
+        let avatar_url = profile
+            .picture
+            .and_then(|p| p.data)
+            .and_then(|d| d.url)
+            .filter(|u| !u.trim().is_empty());
+
+        Ok(UserInfo {
+            provider_id: ID.to_string(),
+            provider_user_id: profile.id,
+            email,
+            email_verified,
+            name,
+            avatar_url,
+        })
     }
 }
 
@@ -636,5 +710,138 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::OAuthTokenExchangeFailed));
+    }
+
+    fn token_with(access_token: &str) -> TokenResponse {
+        TokenResponse {
+            access_token: access_token.to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: None,
+            expires_in: None,
+            id_token: None,
+            raw: std::collections::HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_user_info_returns_verified_profile_and_avatar() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let expected_proof = compute_appsecret_proof("fb_tok_user", "fb_secret_456").unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .and(header("authorization", "Bearer fb_tok_user"))
+            .and(query_param("fields", "id,name,email,picture"))
+            .and(query_param("appsecret_proof", expected_proof.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "102243214567890",
+                "name": "Ada Lovelace",
+                "email": "ada@example.com",
+                "picture": {
+                    "data": {
+                        "url": "https://graph.facebook.com/avatar.jpg"
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let info = provider
+            .fetch_user_info(&token_with("fb_tok_user"))
+            .await
+            .unwrap();
+        assert_eq!(info.provider_id, "facebook");
+        assert_eq!(info.provider_user_id, "102243214567890");
+        assert_eq!(info.email.as_deref(), Some("ada@example.com"));
+        assert!(info.email_verified);
+        assert_eq!(info.name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(
+            info.avatar_url.as_deref(),
+            Some("https://graph.facebook.com/avatar.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_user_info_sets_none_when_email_absent_or_blank() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "102243214567890",
+                "name": "Phone Only",
+                "email": "   "
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let info = provider
+            .get_user_info(&token_with("fb_tok_no_email"))
+            .await
+            .unwrap();
+        assert_eq!(info.email, None);
+        assert!(!info.email_verified);
+    }
+
+    #[tokio::test]
+    async fn fetch_user_info_rejects_empty_id_and_empty_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "  ",
+                "email": "ada@example.com"
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let empty_tok_err = provider.fetch_user_info(&token_with("")).await.unwrap_err();
+        assert!(matches!(empty_tok_err, AppError::OAuthProviderError));
+
+        let empty_id_err = provider
+            .fetch_user_info(&token_with("fb_tok"))
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_id_err, AppError::OAuthProviderError));
     }
 }

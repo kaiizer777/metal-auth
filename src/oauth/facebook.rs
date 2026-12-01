@@ -1,9 +1,12 @@
+use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::config::ProviderConfig;
 use crate::error::AppError;
-use crate::oauth::provider::parse_endpoint;
+use crate::oauth::provider::{
+    OAuthProvider, TokenResponse, UserInfo, authorize_url, parse_endpoint, scopes_or_default,
+};
 
 pub const FACEBOOK_AUTH_ENDPOINT: &str = "https://www.facebook.com/v19.0/dialog/oauth";
 pub const FACEBOOK_TOKEN_ENDPOINT: &str = "https://graph.facebook.com/v19.0/oauth/access_token";
@@ -124,6 +127,41 @@ impl FacebookProvider {
     }
 }
 
+#[async_trait]
+impl OAuthProvider for FacebookProvider {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn auth_url(&self, state: &str, code_challenge: &str) -> String {
+        let scope = scopes_or_default(&self.cfg.scopes, DEFAULT_SCOPES);
+
+        let params = [
+            ("client_id", self.cfg.client_id.as_str()),
+            ("redirect_uri", self.cfg.redirect_uri.as_str()),
+            ("state", state),
+            ("response_type", "code"),
+            ("scope", scope.as_str()),
+            ("code_challenge", code_challenge),
+            ("code_challenge_method", "S256"),
+        ];
+
+        authorize_url(&self.auth_url, &params)
+    }
+
+    async fn exchange_code(
+        &self,
+        _code: &str,
+        _code_verifier: &str,
+    ) -> Result<TokenResponse, AppError> {
+        Err(AppError::OAuthProviderError)
+    }
+
+    async fn fetch_user_info(&self, _tokens: &TokenResponse) -> Result<UserInfo, AppError> {
+        Err(AppError::OAuthProviderError)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +276,69 @@ mod tests {
         assert!(FACEBOOK_TOKEN_ENDPOINT.contains("/v19.0/"));
         assert!(FACEBOOK_USERINFO_ENDPOINT.contains("/v19.0/"));
         assert!(FACEBOOK_DEBUG_TOKEN_ENDPOINT.contains("/v19.0/"));
+    }
+
+    #[test]
+    fn auth_url_uses_default_scopes_and_pkce() {
+        let provider = FacebookProvider::new(&test_cfg(), reqwest::Client::new()).unwrap();
+        let url_str = provider.auth_url("state+with spaces&special=1", "challenge_abc");
+        let parsed = reqwest::Url::parse(&url_str).unwrap();
+
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("www.facebook.com"));
+        assert_eq!(parsed.path(), "/v19.0/dialog/oauth");
+
+        let params: std::collections::HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("fb_app_123")
+        );
+        assert_eq!(
+            params.get("redirect_uri").map(String::as_str),
+            Some("https://app.example.com/oauth/facebook/callback")
+        );
+        assert_eq!(
+            params.get("state").map(String::as_str),
+            Some("state+with spaces&special=1")
+        );
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("email public_profile")
+        );
+        assert_eq!(
+            params.get("code_challenge").map(String::as_str),
+            Some("challenge_abc")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+
+        assert_eq!(
+            provider.get_authorization_url("state+with spaces&special=1", "challenge_abc"),
+            url_str
+        );
+    }
+
+    #[test]
+    fn auth_url_uses_custom_scopes() {
+        let mut cfg = test_cfg();
+        cfg.scopes = vec!["email".to_string(), "user_birthday".to_string()];
+        let provider = FacebookProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        let parsed = reqwest::Url::parse(&provider.auth_url("s1", "c1")).unwrap();
+
+        let scope = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(scope.as_deref(), Some("email user_birthday"));
     }
 }

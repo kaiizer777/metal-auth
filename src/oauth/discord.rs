@@ -49,10 +49,14 @@ impl DiscordProvider {
         token_url: String,
         user_url: String,
     ) -> Result<Self, AppError> {
+        let parsed_auth = parse_endpoint(&auth_url)?;
+        parse_endpoint(&token_url)?;
+        parse_endpoint(&user_url)?;
+
         Ok(Self {
             cfg: cfg.clone(),
             client,
-            auth_url: parse_endpoint(&auth_url)?,
+            auth_url: parsed_auth,
             token_url,
             user_url,
         })
@@ -604,5 +608,22 @@ mod tests {
         assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
         assert_eq!(p.token_url, "https://override.test/token");
         assert_eq!(p.user_url, "https://override.test/userinfo");
+    }
+
+    #[test]
+    fn rejects_malformed_token_and_userinfo_endpoints() {
+        let mut bad_token_cfg = test_discord_config();
+        bad_token_cfg.token_url = Some("not-a-valid-url".into());
+        assert!(matches!(
+            DiscordProvider::new(&bad_token_cfg, reqwest::Client::new()),
+            Err(AppError::OAuthProviderError)
+        ));
+
+        let mut bad_user_cfg = test_discord_config();
+        bad_user_cfg.userinfo_url = Some("not-a-valid-url".into());
+        assert!(matches!(
+            DiscordProvider::new(&bad_user_cfg, reqwest::Client::new()),
+            Err(AppError::OAuthProviderError)
+        ));
     }
 }

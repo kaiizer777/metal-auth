@@ -45,10 +45,14 @@ impl GoogleProvider {
         token_url: String,
         userinfo_url: String,
     ) -> Result<Self, AppError> {
+        let parsed_auth = parse_endpoint(&auth_url)?;
+        parse_endpoint(&token_url)?;
+        parse_endpoint(&userinfo_url)?;
+
         Ok(Self {
             cfg: cfg.clone(),
             client,
-            auth_url: parse_endpoint(&auth_url)?,
+            auth_url: parsed_auth,
             token_url,
             userinfo_url,
         })
@@ -505,5 +509,22 @@ mod tests {
         assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
         assert_eq!(p.token_url, "https://override.test/token");
         assert_eq!(p.userinfo_url, "https://override.test/userinfo");
+    }
+
+    #[test]
+    fn rejects_malformed_token_and_userinfo_endpoints() {
+        let mut bad_token_cfg = test_google_config();
+        bad_token_cfg.token_url = Some("not-a-valid-url".into());
+        assert!(matches!(
+            GoogleProvider::new(&bad_token_cfg, reqwest::Client::new()),
+            Err(AppError::OAuthProviderError)
+        ));
+
+        let mut bad_user_cfg = test_google_config();
+        bad_user_cfg.userinfo_url = Some("not-a-valid-url".into());
+        assert!(matches!(
+            GoogleProvider::new(&bad_user_cfg, reqwest::Client::new()),
+            Err(AppError::OAuthProviderError)
+        ));
     }
 }

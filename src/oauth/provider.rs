@@ -289,8 +289,11 @@ pub fn create_provider(
         "apple" => Ok(Arc::new(crate::oauth::apple::AppleProvider::new(
             cfg, client,
         )?)),
+        "facebook" => Ok(Arc::new(crate::oauth::facebook::FacebookProvider::new(
+            cfg, client,
+        )?)),
         // Registry-accepted, adapter pending: reject loudly rather than falling through.
-        "microsoft" | "discord" | "facebook" | "x" => Err(AppError::OAuthProviderNotFound),
+        "microsoft" | "discord" | "x" => Err(AppError::OAuthProviderNotFound),
         _ => Err(AppError::OAuthProviderNotFound),
     }
 }
@@ -340,8 +343,11 @@ mod tests {
         let github = create_provider("github", &cfg, client.clone()).unwrap();
         assert_eq!(github.id(), "github");
 
-        let apple = create_provider("apple", &cfg, client).unwrap();
+        let apple = create_provider("apple", &cfg, client.clone()).unwrap();
         assert_eq!(apple.id(), "apple");
+
+        let facebook = create_provider("facebook", &cfg, client).unwrap();
+        assert_eq!(facebook.id(), "facebook");
     }
 
     #[test]
@@ -384,7 +390,7 @@ mod tests {
                 "config env parsing has no provider entry for {slug}"
             );
             match *slug {
-                "google" | "github" | "apple" => {
+                "google" | "github" | "apple" | "facebook" => {
                     let provider = create_provider(slug, &provider_cfg, client.clone())
                         .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
                     assert_eq!(provider.id(), *slug);

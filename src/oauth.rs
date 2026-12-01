@@ -15,6 +15,7 @@ pub mod service;
 pub mod state;
 
 pub use apple::AppleProvider;
+pub use facebook::FacebookProvider;
 pub use github::GitHubProvider;
 pub use google::GoogleProvider;
 pub use pkce::{PKCEChallenge, compute_challenge, generate_pkce, verify_pkce};

@@ -73,10 +73,10 @@ pub use middleware::security_headers_middleware;
 pub use middleware::{AuthUser, csrf_middleware, require_auth};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use oauth::{
-    AppleProvider, GitHubProvider, GoogleProvider, OAUTH_BODY_LIMIT, OAuthCallbackOutcome,
-    OAuthCallbackResult, OAuthProvider, OAuthService, OAuthStateManager, OAuthStatePayload,
-    OAuthTokenResponse, OAuthUserInfo, PKCEChallenge, SUPPORTED_PROVIDERS, TokenResponse, UserInfo,
-    build_clear_state_cookie, build_clear_state_cookie_for_provider,
+    AppleProvider, FacebookProvider, GitHubProvider, GoogleProvider, OAUTH_BODY_LIMIT,
+    OAuthCallbackOutcome, OAuthCallbackResult, OAuthProvider, OAuthService, OAuthStateManager,
+    OAuthStatePayload, OAuthTokenResponse, OAuthUserInfo, PKCEChallenge, SUPPORTED_PROVIDERS,
+    TokenResponse, UserInfo, build_clear_state_cookie, build_clear_state_cookie_for_provider,
     build_clear_state_cookie_header, build_clear_state_cookie_header_for_provider,
     build_oauth_http_client, build_state_cookie, build_state_cookie_for_provider,
     build_state_cookie_header, build_state_cookie_header_for_provider, compute_challenge,

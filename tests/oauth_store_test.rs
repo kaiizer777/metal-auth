@@ -1,0 +1,141 @@
+mod common;
+
+use metal_auth::{AppError, DatabaseStore};
+use uuid::Uuid;
+
+async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
+    let email_one = common::dynamic_email();
+    let email_two = common::dynamic_email();
+    let user_one = store
+        .users()
+        .create_user(&email_one, "$argon2id$v=19$m=16,t=2,p=1$placeholder$hash")
+        .await
+        .expect("create first user");
+    let user_two = store
+        .users()
+        .create_user(&email_two, "$argon2id$v=19$m=16,t=2,p=1$placeholder$hash")
+        .await
+        .expect("create second user");
+
+    let provider_id = "microsoft";
+    let provider_user_id = format!("oid-{}", Uuid::new_v4());
+
+    let linked = store
+        .oauth()
+        .link_account(user_one.id, provider_id, &provider_user_id, &email_one)
+        .await
+        .expect("link oauth account");
+    assert_eq!(linked.user_id, user_one.id);
+    assert_eq!(linked.provider_id, provider_id);
+    assert_eq!(linked.provider_user_id, provider_user_id);
+    assert_eq!(linked.email, email_one.to_lowercase());
+
+    let fetched = store
+        .oauth()
+        .get_account(provider_id, &provider_user_id)
+        .await
+        .expect("get linked account")
+        .expect("linked account present");
+    assert_eq!(fetched.id, linked.id);
+    assert_eq!(fetched.user_id, user_one.id);
+
+    let listed = store
+        .oauth()
+        .list_accounts_for_user(user_one.id)
+        .await
+        .expect("list linked accounts");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, linked.id);
+
+    let conflict = store
+        .oauth()
+        .link_account(user_two.id, provider_id, &provider_user_id, &email_two)
+        .await
+        .expect_err("duplicate provider identity must fail");
+    assert!(
+        matches!(conflict, AppError::OAuthAccountLinkConflict),
+        "expected OAuthAccountLinkConflict, got {conflict:?}"
+    );
+
+    let unlinked = store
+        .oauth()
+        .unlink_account(user_one.id, provider_id)
+        .await
+        .expect("unlink account");
+    assert!(unlinked);
+
+    let unlinked_again = store
+        .oauth()
+        .unlink_account(user_one.id, provider_id)
+        .await
+        .expect("idempotent unlink");
+    assert!(!unlinked_again);
+
+    assert!(
+        store
+            .oauth()
+            .get_account(provider_id, &provider_user_id)
+            .await
+            .expect("get after unlink")
+            .is_none()
+    );
+
+    store
+        .oauth()
+        .link_account(user_one.id, provider_id, &provider_user_id, &email_one)
+        .await
+        .expect("re-link before user deletion");
+
+    let deleted = store
+        .users()
+        .delete_user(user_one.id)
+        .await
+        .expect("delete user");
+    assert!(deleted);
+
+    assert!(
+        store
+            .oauth()
+            .get_account(provider_id, &provider_user_id)
+            .await
+            .expect("get after cascade delete")
+            .is_none()
+    );
+    assert!(
+        store
+            .oauth()
+            .list_accounts_for_user(user_one.id)
+            .await
+            .expect("list after cascade delete")
+            .is_empty()
+    );
+
+    let _ = store.users().delete_user(user_two.id).await;
+}
+
+#[tokio::test]
+async fn test_postgres() {
+    let Some(app) = common::setup_test_app().await else {
+        return;
+    };
+    assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn test_mysql() {
+    let Some(app) = common::setup_mysql_test_app().await else {
+        return;
+    };
+    assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn test_mongo() {
+    let Some(app) = common::setup_mongo_test_app().await else {
+        return;
+    };
+    assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
+    app.teardown_mongo().await;
+}

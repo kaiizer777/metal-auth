@@ -181,37 +181,9 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
         .await
         .map_err(AppError::from)?;
 
-    // 6. oauth_accounts: unique (provider_id, provider_user_id) and unique (user_id, provider_id)
-    let oauth_indexes = vec![
-        IndexModel::builder()
-            .keys(doc! { "provider_id": 1, "provider_user_id": 1 })
-            .options(
-                IndexOptions::builder()
-                    .name("idx_oauth_provider_user_unique".to_string())
-                    .unique(true)
-                    .build(),
-            )
-            .build(),
-        IndexModel::builder()
-            .keys(doc! { "user_id": 1, "provider_id": 1 })
-            .options(
-                IndexOptions::builder()
-                    .name("idx_oauth_user_provider_unique".to_string())
-                    .unique(true)
-                    .build(),
-            )
-            .build(),
-        IndexModel::builder()
-            .keys(doc! { "user_id": 1 })
-            .options(
-                IndexOptions::builder()
-                    .name("idx_oauth_user_id".to_string())
-                    .build(),
-            )
-            .build(),
-    ];
+    // 6. oauth_accounts: unique (provider_id, provider_user_id), unique (user_id, provider_id), user_id, email
     db.collection::<bson::Document>(OAUTH_ACCOUNTS_COLLECTION)
-        .create_indexes(oauth_indexes)
+        .create_indexes(oauth_account_indexes())
         .await
         .map_err(AppError::from)?;
 
@@ -293,4 +265,93 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
         .map_err(AppError::from)?;
 
     Ok(())
+}
+
+fn oauth_account_indexes() -> Vec<IndexModel> {
+    vec![
+        IndexModel::builder()
+            .keys(doc! { "provider_id": 1, "provider_user_id": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_oauth_provider_user_unique".to_string())
+                    .unique(true)
+                    .build(),
+            )
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "user_id": 1, "provider_id": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_oauth_user_provider_unique".to_string())
+                    .unique(true)
+                    .build(),
+            )
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "user_id": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_oauth_user_id".to_string())
+                    .build(),
+            )
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "email": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_oauth_email".to_string())
+                    .build(),
+            )
+            .build(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_account_indexes_include_email_and_expected_constraints() {
+        let indexes = oauth_account_indexes();
+        assert_eq!(indexes.len(), 4);
+
+        let find = |name: &str| {
+            indexes
+                .iter()
+                .find(|idx| idx.options.as_ref().and_then(|o| o.name.as_deref()) == Some(name))
+                .unwrap_or_else(|| panic!("missing index {name}"))
+        };
+
+        let provider_user = find("idx_oauth_provider_user_unique");
+        assert_eq!(
+            provider_user.keys,
+            doc! { "provider_id": 1, "provider_user_id": 1 }
+        );
+        assert_eq!(
+            provider_user.options.as_ref().and_then(|o| o.unique),
+            Some(true)
+        );
+
+        let user_provider = find("idx_oauth_user_provider_unique");
+        assert_eq!(user_provider.keys, doc! { "user_id": 1, "provider_id": 1 });
+        assert_eq!(
+            user_provider.options.as_ref().and_then(|o| o.unique),
+            Some(true)
+        );
+
+        let user_id = find("idx_oauth_user_id");
+        assert_eq!(user_id.keys, doc! { "user_id": 1 });
+        assert_ne!(user_id.options.as_ref().and_then(|o| o.unique), Some(true));
+
+        let email = find("idx_oauth_email");
+        assert_eq!(email.keys, doc! { "email": 1 });
+        assert_ne!(email.options.as_ref().and_then(|o| o.unique), Some(true));
+        assert!(
+            email
+                .options
+                .as_ref()
+                .and_then(|o| o.collation.as_ref())
+                .is_none()
+        );
+    }
 }

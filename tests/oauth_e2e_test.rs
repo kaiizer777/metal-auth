@@ -550,7 +550,7 @@ async fn e2e_pkce_verifier_mismatch_rejected() {
     assert_eq!(count_users(&app.pool).await.unwrap(), users_before);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn e2e_zero_leak_telemetry_capture() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
@@ -618,6 +618,7 @@ async fn e2e_zero_leak_telemetry_capture() {
         .expect("code_verifier in token request");
 
     let logs = log_scope.text();
+    assert!(!logs.is_empty(), "expected tracing logs to be captured");
     for secret in [
         client_secret,
         access_token,

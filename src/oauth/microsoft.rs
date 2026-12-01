@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use serde::Deserialize;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::config::ProviderConfig;
 use crate::error::AppError;
@@ -40,6 +40,30 @@ struct OidcDiscovery {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    #[serde(default)]
+    issuer: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredOidc {
+    token_url: String,
+    jwks_url: String,
+    tenant_guid: Option<String>,
+}
+
+fn extract_tenant_guid_from_issuer(issuer: Option<&str>) -> Option<String> {
+    let iss = issuer?.trim();
+    let rest = iss.strip_prefix("https://login.microsoftonline.com/")?;
+    let seg = rest.split('/').next()?.trim();
+    if seg.is_empty() || seg.eq_ignore_ascii_case("{tenantid}") {
+        return None;
+    }
+    Some(seg.to_string())
+}
+
+fn is_domain_alias_tenant(tenant: &str) -> bool {
+    !matches!(tenant, "common" | "organizations" | "consumers")
+        && uuid::Uuid::parse_str(tenant).is_err()
 }
 
 // --- JWKS types ---
@@ -116,6 +140,10 @@ pub struct MicrosoftProvider {
     auth_url: reqwest::Url,
     token_url: String,
     jwks_url: String,
+    token_url_overridden: bool,
+    jwks_url_overridden: bool,
+    discovery_url: String,
+    discovered: Arc<OnceCell<DiscoveredOidc>>,
     cache: Arc<RwLock<JwksCache>>,
     refresh_lock: Arc<Mutex<()>>,
 }
@@ -134,22 +162,33 @@ fn normalize_tenant(raw: Option<&str>) -> String {
     }
 }
 
+struct EndpointSet {
+    auth_url: String,
+    token_url: String,
+    jwks_url: String,
+    token_url_overridden: bool,
+    jwks_url_overridden: bool,
+}
+
 impl MicrosoftProvider {
     fn build(
         cfg: &ProviderConfig,
         client: reqwest::Client,
         tenant: String,
-        auth_url: String,
-        token_url: String,
-        jwks_url: String,
+        endpoints: EndpointSet,
     ) -> Result<Self, AppError> {
+        let discovery_url = MS_DISCOVERY_TEMPLATE.replace("{tenant}", &tenant);
         Ok(Self {
             cfg: cfg.clone(),
             client,
             tenant,
-            auth_url: parse_endpoint(&auth_url)?,
-            token_url,
-            jwks_url,
+            auth_url: parse_endpoint(&endpoints.auth_url)?,
+            token_url: endpoints.token_url,
+            jwks_url: endpoints.jwks_url,
+            token_url_overridden: endpoints.token_url_overridden,
+            jwks_url_overridden: endpoints.jwks_url_overridden,
+            discovery_url,
+            discovered: Arc::new(OnceCell::new()),
             cache: Arc::new(RwLock::new(JwksCache::default())),
             refresh_lock: Arc::new(Mutex::new(())),
         })
@@ -164,11 +203,11 @@ impl MicrosoftProvider {
     }
 
     /// Performs OIDC discovery against `discovery_url` with a 5-second timeout, returning static fallback endpoints on any failure.
-    async fn discover_endpoints_from_url(
+    async fn discover_oidc_from_url(
         client: &reqwest::Client,
         discovery_url: &str,
         tenant: &str,
-    ) -> (String, String, String) {
+    ) -> (String, String, String, Option<String>) {
         let discovery_client = reqwest::Client::builder()
             .timeout(DISCOVERY_TIMEOUT)
             .build()
@@ -196,12 +235,34 @@ impl MicrosoftProvider {
         .await;
 
         match result {
-            Some(doc) => (doc.authorization_endpoint, doc.token_endpoint, doc.jwks_uri),
-            None => Self::static_endpoints(tenant),
+            Some(doc) => {
+                let guid = extract_tenant_guid_from_issuer(doc.issuer.as_deref());
+                (
+                    doc.authorization_endpoint,
+                    doc.token_endpoint,
+                    doc.jwks_uri,
+                    guid,
+                )
+            }
+            None => {
+                let (a, t, j) = Self::static_endpoints(tenant);
+                (a, t, j, None)
+            }
         }
     }
 
+    #[cfg(test)]
+    async fn discover_endpoints_from_url(
+        client: &reqwest::Client,
+        discovery_url: &str,
+        tenant: &str,
+    ) -> (String, String, String) {
+        let (a, t, j, _) = Self::discover_oidc_from_url(client, discovery_url, tenant).await;
+        (a, t, j)
+    }
+
     /// Performs OIDC discovery with a 5-second timeout, returning static fallback endpoints on any failure.
+    #[cfg(test)]
     async fn discover_endpoints(
         client: &reqwest::Client,
         tenant: &str,
@@ -210,44 +271,74 @@ impl MicrosoftProvider {
         Self::discover_endpoints_from_url(client, &discovery_url, tenant).await
     }
 
-    fn run_discovery(client: &reqwest::Client, tenant: &str) -> (String, String, String) {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // Spawn a short-lived thread so discovery never panics inside an active runtime.
-            // reqwest::Client is Arc-backed; clone to move into the discovery thread.
-            let client = client.clone();
-            let tenant_owned = tenant.to_string();
-            std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map(|rt| rt.block_on(Self::discover_endpoints(&client, &tenant_owned)))
-                    .unwrap_or_else(|_| Self::static_endpoints(&tenant_owned))
+    async fn ensure_discovered(&self) -> Option<&DiscoveredOidc> {
+        if self.token_url_overridden
+            && self.jwks_url_overridden
+            && !is_domain_alias_tenant(&self.tenant)
+        {
+            return None;
+        }
+        let discovered = self
+            .discovered
+            .get_or_init(|| async {
+                let (_, token_url, jwks_url, tenant_guid) =
+                    Self::discover_oidc_from_url(&self.client, &self.discovery_url, &self.tenant)
+                        .await;
+                DiscoveredOidc {
+                    token_url,
+                    jwks_url,
+                    tenant_guid,
+                }
             })
-            .join()
-            .unwrap_or_else(|_| Self::static_endpoints(tenant))
-        } else {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map(|rt| rt.block_on(Self::discover_endpoints(client, tenant)))
-                .unwrap_or_else(|_| Self::static_endpoints(tenant))
+            .await;
+        Some(discovered)
+    }
+
+    async fn effective_token_url(&self) -> String {
+        if self.token_url_overridden {
+            return self.token_url.clone();
+        }
+        match self.ensure_discovered().await {
+            Some(d) => d.token_url.clone(),
+            None => self.token_url.clone(),
+        }
+    }
+
+    async fn effective_jwks_url(&self) -> String {
+        if self.jwks_url_overridden {
+            return self.jwks_url.clone();
+        }
+        match self.ensure_discovered().await {
+            Some(d) => d.jwks_url.clone(),
+            None => self.jwks_url.clone(),
         }
     }
 
     pub fn new(cfg: &ProviderConfig, client: reqwest::Client) -> Result<Self, AppError> {
         let tenant = normalize_tenant(cfg.tenant_id.as_deref());
+        let (static_auth, static_token, static_jwks) = Self::static_endpoints(&tenant);
 
-        // cfg-level endpoint overrides bypass discovery entirely.
-        let (auth_url, token_url, jwks_url) = match (
-            cfg.auth_url.as_deref(),
-            cfg.token_url.as_deref(),
-            cfg.userinfo_url.as_deref(),
-        ) {
-            (Some(a), Some(t), Some(j)) => (a.to_string(), t.to_string(), j.to_string()),
-            _ => Self::run_discovery(&client, &tenant),
-        };
+        let auth_url = cfg.auth_url.as_deref().unwrap_or(&static_auth).to_string();
+        let token_url = cfg
+            .token_url
+            .as_deref()
+            .unwrap_or(&static_token)
+            .to_string();
+        let jwks_override = cfg.jwks_url.as_deref().or(cfg.userinfo_url.as_deref());
+        let jwks_url = jwks_override.unwrap_or(&static_jwks).to_string();
 
-        Self::build(cfg, client, tenant, auth_url, token_url, jwks_url)
+        Self::build(
+            cfg,
+            client,
+            tenant,
+            EndpointSet {
+                auth_url,
+                token_url,
+                jwks_url,
+                token_url_overridden: cfg.token_url.is_some(),
+                jwks_url_overridden: jwks_override.is_some(),
+            },
+        )
     }
 
     /// Synchronous constructor with explicit endpoint overrides for testing.
@@ -263,9 +354,13 @@ impl MicrosoftProvider {
             cfg,
             client,
             tenant,
-            auth_url.into(),
-            token_url.into(),
-            jwks_url.into(),
+            EndpointSet {
+                auth_url: auth_url.into(),
+                token_url: token_url.into(),
+                jwks_url: jwks_url.into(),
+                token_url_overridden: true,
+                jwks_url_overridden: true,
+            },
         )
     }
 
@@ -281,8 +376,9 @@ impl MicrosoftProvider {
             cache.last_refreshed_at = Some(Instant::now());
         }
 
+        let jwks_url = self.effective_jwks_url().await;
         let jwks: JwksResponse =
-            get_json_limited(&self.client, &self.jwks_url, "application/json", None).await?;
+            get_json_limited(&self.client, &jwks_url, "application/json", None).await?;
 
         let (usable, unusable): (Vec<_>, Vec<_>) = jwks.keys.into_iter().partition(|k| {
             (k.kty.is_empty() || k.kty == "RSA")
@@ -380,7 +476,11 @@ impl MicrosoftProvider {
 
     // --- Tenant & issuer validation ---
 
-    fn validate_tenant(&self, claims: &MicrosoftClaims) -> Result<(), AppError> {
+    fn validate_tenant(
+        &self,
+        claims: &MicrosoftClaims,
+        resolved_tenant_guid: Option<&str>,
+    ) -> Result<(), AppError> {
         let tid = claims
             .tid
             .as_deref()
@@ -397,12 +497,11 @@ impl MicrosoftProvider {
 
         // Dedicated tenant mode: reject tokens from any other tenant.
         let tenant_mode = self.tenant.as_str();
-        if tenant_mode != "common"
-            && tenant_mode != "organizations"
-            && tenant_mode != "consumers"
-            && !tid.eq_ignore_ascii_case(tenant_mode)
-        {
-            return Err(AppError::OAuthTenantInvalid);
+        if tenant_mode != "common" && tenant_mode != "organizations" && tenant_mode != "consumers" {
+            let expected_tenant = resolved_tenant_guid.unwrap_or(tenant_mode);
+            if !tid.eq_ignore_ascii_case(expected_tenant) {
+                return Err(AppError::OAuthTenantInvalid);
+            }
         }
 
         // Organizations mode: reject personal Microsoft accounts.
@@ -452,9 +551,12 @@ impl MicrosoftProvider {
             // Consumer accounts: verified if email is present.
             true
         } else {
-            // Organizational: require xms_edov == "1" (string or number) or email_verified == true.
+            // Organizational: require xms_edov == true/"1"/1 or email_verified == true.
             let edov_verified = match &claims.xms_edov {
-                Some(serde_json::Value::String(s)) => s.trim() == "1",
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(serde_json::Value::String(s)) => {
+                    s.trim() == "1" || s.trim().eq_ignore_ascii_case("true")
+                }
                 Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
                 _ => false,
             };
@@ -508,7 +610,8 @@ impl OAuthProvider for MicrosoftProvider {
             code_verifier,
         );
 
-        let token_resp = post_token_form(&self.client, &self.token_url, &params).await?;
+        let token_url = self.effective_token_url().await;
+        let token_resp = post_token_form(&self.client, &token_url, &params).await?;
 
         if token_resp.id_token.is_none() {
             return Err(AppError::OAuthIdTokenInvalid);
@@ -524,7 +627,14 @@ impl OAuthProvider for MicrosoftProvider {
         };
 
         let claims = self.verify_id_token(id_token).await?;
-        self.validate_tenant(&claims)?;
+        let resolved_guid = if is_domain_alias_tenant(&self.tenant) {
+            self.ensure_discovered()
+                .await
+                .and_then(|d| d.tenant_guid.as_deref())
+        } else {
+            None
+        };
+        self.validate_tenant(&claims, resolved_guid)?;
         self.extract_user_info(claims)
     }
 }
@@ -1503,5 +1613,132 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.id(), "microsoft");
+    }
+
+    #[tokio::test]
+    async fn new_preserves_partial_overrides_without_blocking() {
+        let mut cfg = test_ms_config();
+        cfg.auth_url = Some("https://custom.example.com/auth".into());
+        cfg.jwks_url = Some("https://custom.example.com/jwks".into());
+
+        let p = MicrosoftProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://custom.example.com/auth");
+        assert_eq!(p.jwks_url, "https://custom.example.com/jwks");
+        assert_eq!(
+            p.token_url,
+            MS_TOKEN_TEMPLATE.replace("{tenant}", TEST_TENANT_GUID)
+        );
+        assert!(!p.token_url_overridden);
+        assert!(p.jwks_url_overridden);
+    }
+
+    #[test]
+    fn xms_edov_accepts_boolean_true_and_rejects_boolean_false() {
+        let p = MicrosoftProvider::with_endpoints(
+            &test_ms_config(),
+            reqwest::Client::new(),
+            "https://login.microsoftonline.com/t/oauth2/v2.0/authorize",
+            "https://login.microsoftonline.com/t/oauth2/v2.0/token",
+            "https://login.microsoftonline.com/t/discovery/v2.0/keys",
+        )
+        .unwrap();
+
+        let verified_claims = MicrosoftClaims {
+            sub: "sub-1".into(),
+            tid: Some(TEST_TENANT_GUID.into()),
+            iss: None,
+            email: Some("user@contoso.com".into()),
+            preferred_username: None,
+            name: None,
+            xms_edov: Some(serde_json::Value::Bool(true)),
+            email_verified: None,
+        };
+        assert!(p.extract_user_info(verified_claims).unwrap().email_verified);
+
+        let unverified_claims = MicrosoftClaims {
+            sub: "sub-2".into(),
+            tid: Some(TEST_TENANT_GUID.into()),
+            iss: None,
+            email: Some("user@contoso.com".into()),
+            preferred_username: None,
+            name: None,
+            xms_edov: Some(serde_json::Value::Bool(false)),
+            email_verified: None,
+        };
+        assert!(
+            !p.extract_user_info(unverified_claims)
+                .unwrap()
+                .email_verified
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_alias_tenant_resolves_guid_from_discovery_issuer() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/contoso.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/auth", server.uri()),
+                "token_endpoint": format!("{}/token", server.uri()),
+                "jwks_uri": format!("{}/keys", server.uri()),
+                "issuer": format!("https://login.microsoftonline.com/{TEST_TENANT_GUID}/v2.0")
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = test_ms_config();
+        cfg.tenant_id = Some("contoso.onmicrosoft.com".into());
+        let mut p = MicrosoftProvider::with_endpoints(
+            &cfg,
+            reqwest::Client::new(),
+            format!("{}/auth", server.uri()),
+            format!("{}/token", server.uri()),
+            format!("{}/keys", server.uri()),
+        )
+        .unwrap();
+        p.discovery_url = format!(
+            "{}/contoso.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+            server.uri()
+        );
+
+        let resolved = p
+            .ensure_discovered()
+            .await
+            .and_then(|d| d.tenant_guid.as_deref());
+        assert_eq!(resolved, Some(TEST_TENANT_GUID));
+
+        let matching_claims = MicrosoftClaims {
+            sub: "sub-1".into(),
+            tid: Some(TEST_TENANT_GUID.into()),
+            iss: Some(format!(
+                "https://login.microsoftonline.com/{TEST_TENANT_GUID}/v2.0"
+            )),
+            email: Some("user@contoso.com".into()),
+            preferred_username: None,
+            name: None,
+            xms_edov: Some(serde_json::Value::Bool(true)),
+            email_verified: None,
+        };
+        assert!(p.validate_tenant(&matching_claims, resolved).is_ok());
+
+        let wrong_tid = "11111111-2222-3333-4444-555555555555";
+        let mismatched_claims = MicrosoftClaims {
+            sub: "sub-2".into(),
+            tid: Some(wrong_tid.into()),
+            iss: Some(format!(
+                "https://login.microsoftonline.com/{wrong_tid}/v2.0"
+            )),
+            email: Some("user@other.com".into()),
+            preferred_username: None,
+            name: None,
+            xms_edov: Some(serde_json::Value::Bool(true)),
+            email_verified: None,
+        };
+        assert!(matches!(
+            p.validate_tenant(&mismatched_claims, resolved),
+            Err(AppError::OAuthTenantInvalid)
+        ));
     }
 }

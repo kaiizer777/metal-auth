@@ -295,14 +295,6 @@ fn oauth_account_indexes() -> Vec<IndexModel> {
                     .build(),
             )
             .build(),
-        IndexModel::builder()
-            .keys(doc! { "email": 1 })
-            .options(
-                IndexOptions::builder()
-                    .name("idx_oauth_email".to_string())
-                    .build(),
-            )
-            .build(),
     ]
 }
 
@@ -311,9 +303,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oauth_account_indexes_include_email_and_expected_constraints() {
+    fn oauth_account_indexes_expected_constraints() {
         let indexes = oauth_account_indexes();
-        assert_eq!(indexes.len(), 4);
+        assert_eq!(indexes.len(), 3);
 
         let find = |name: &str| {
             indexes
@@ -342,16 +334,5 @@ mod tests {
         let user_id = find("idx_oauth_user_id");
         assert_eq!(user_id.keys, doc! { "user_id": 1 });
         assert_ne!(user_id.options.as_ref().and_then(|o| o.unique), Some(true));
-
-        let email = find("idx_oauth_email");
-        assert_eq!(email.keys, doc! { "email": 1 });
-        assert_ne!(email.options.as_ref().and_then(|o| o.unique), Some(true));
-        assert!(
-            email
-                .options
-                .as_ref()
-                .and_then(|o| o.collation.as_ref())
-                .is_none()
-        );
     }
 }

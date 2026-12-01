@@ -1892,12 +1892,6 @@ async fn test_mongo_oauth_accounts_indexes() {
         .expect("idx_oauth_user_id must exist");
     assert_eq!(user_id.keys, doc! { "user_id": 1 });
     assert_ne!(user_id.options.as_ref().and_then(|o| o.unique), Some(true));
-
-    let email = indexes
-        .get("idx_oauth_email")
-        .expect("idx_oauth_email must exist");
-    assert_eq!(email.keys, doc! { "email": 1 });
-    assert_ne!(email.options.as_ref().and_then(|o| o.unique), Some(true));
 }
 
 #[tokio::test]

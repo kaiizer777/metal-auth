@@ -286,9 +286,8 @@ pub fn token_from_raw(raw: HashMap<String, serde_json::Value>) -> TokenResponse 
     }
 }
 
-/// Instantiates a concrete OAuth provider for supported adapters; deferred slugs are
-/// registry-accepted but have no adapter yet, so they report NotFound until implemented.
-/// Unknown providers return AppError::OAuthProviderNotFound.
+/// Instantiates a concrete OAuth provider for supported adapters.
+/// Unknown or disabled providers return AppError::OAuthProviderNotFound.
 pub fn create_provider(
     id: &str,
     cfg: &ProviderConfig,
@@ -423,18 +422,9 @@ mod tests {
                 config.oauth.providers.contains_key(*slug),
                 "config env parsing has no provider entry for {slug}"
             );
-            match *slug {
-                "google" | "github" | "apple" | "microsoft" | "discord" | "facebook" | "x" => {
-                    let provider = create_provider(slug, &provider_cfg, client.clone())
-                        .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
-                    assert_eq!(provider.id(), *slug);
-                }
-                _ => {
-                    let err = create_provider(slug, &provider_cfg, client.clone())
-                        .expect_err("deferred slug must stay rejected until its adapter lands");
-                    assert!(matches!(err, AppError::OAuthProviderNotFound));
-                }
-            }
+            let provider = create_provider(slug, &provider_cfg, client.clone())
+                .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
+            assert_eq!(provider.id(), *slug);
         }
     }
 

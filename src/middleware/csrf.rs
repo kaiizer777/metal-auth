@@ -33,6 +33,12 @@ use crate::{
 /// CSRF token cookie expiration (`Set-Cookie: csrf_token=; Max-Age=0`) must strictly be associated
 /// with valid authenticated session invalidation (e.g., successful logout where the session was
 /// authenticated). Unauthenticated requests must never clear cookies, preventing cross-site state destruction.
+///
+/// # Scope Exemption: Apple OAuth `form_post` Callback
+/// Cross-site POSTs to `/oauth/apple/callback`, `/auth/oauth/apple/callback`, and
+/// `/api/auth/oauth/apple/callback` bypass CSRF header checks because Apple Sign In delivers
+/// `form_post` callbacks cross-origin and authenticates them via signed OAuth state. All other
+/// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
 pub async fn csrf_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -58,8 +64,8 @@ pub async fn csrf_middleware(
         return Ok(maybe_attach_csrf_cookie(req, next, &state).await);
     }
 
-    // Cross-site OAuth POST callbacks (e.g. Apple form_post) are authenticated by signed state.
-    if is_oauth_callback_path(req.uri().path()) {
+    // Cross-site Apple `form_post` callbacks are authenticated by signed state rather than a CSRF header.
+    if is_apple_oauth_callback_path(req.uri().path()) {
         return Ok(next.run(req).await);
     }
 
@@ -111,21 +117,11 @@ pub async fn csrf_middleware(
     }
 }
 
-fn is_oauth_callback_path(path: &str) -> bool {
-    let rest = path
-        .strip_prefix("/api/auth")
-        .or_else(|| path.strip_prefix("/auth"))
-        .unwrap_or(path);
-    let Some(rest) = rest.strip_prefix("/oauth/") else {
-        return false;
-    };
-    let Some(provider) = rest.strip_suffix("/callback") else {
-        return false;
-    };
-    !provider.is_empty()
-        && provider
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+fn is_apple_oauth_callback_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/oauth/apple/callback" | "/auth/oauth/apple/callback" | "/api/auth/oauth/apple/callback"
+    )
 }
 
 /// Attach a fresh CSRF cookie on safe methods if one is not already present.
@@ -460,6 +456,7 @@ mod tests {
         for uri in [
             "/auth/oauth/google/link",
             "/auth/oauth/google/unlink",
+            "/auth/oauth/google/callback",
             "/api/auth/oauth/google/link",
             "/auth/oauth/apple/callback/",
             "/auth/oauth//callback",

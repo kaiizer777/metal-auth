@@ -3,7 +3,8 @@
 //! # Architectural Boundary
 //!
 //! This module provides OAuth2 and OIDC identity delegation with PKCE (RFC 7636) and
-//! CSRF state validation (RFC 6749) across Google, GitHub, Apple, and Microsoft identity providers.
+//! CSRF state validation (RFC 6749) across Google, GitHub, Apple, Microsoft, Discord,
+//! Facebook, and X identity providers.
 //!
 pub mod apple;
 pub mod discord;

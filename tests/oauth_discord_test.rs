@@ -105,6 +105,8 @@ async fn exchange_code_posts_form_and_parses_tokens() {
         .and(body_string_contains("grant_type=authorization_code"))
         .and(body_string_contains("code=discord-code-1"))
         .and(body_string_contains("code_verifier=pkce-ver-1"))
+        .and(body_string_contains("client_id=discord-client-id"))
+        .and(body_string_contains("client_secret=discord-client-secret"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "access_token": "discord-at-123",
             "token_type": "Bearer",

@@ -420,11 +420,12 @@ mod tests {
 
     #[test]
     fn debug_redacts_client_secret() {
-        let provider = FacebookProvider::new(&test_cfg(), reqwest::Client::new()).unwrap();
+        let cfg = test_cfg();
+        let provider = FacebookProvider::new(&cfg, reqwest::Client::new()).unwrap();
         let rendered = format!("{provider:?}");
-        assert!(!rendered.contains("fb_secret_456"));
+        assert!(!rendered.contains(&cfg.client_secret));
         assert!(rendered.contains("[REDACTED]"));
-        assert!(rendered.contains("fb_app_123"));
+        assert!(rendered.contains(&cfg.client_id));
     }
 
     #[test]

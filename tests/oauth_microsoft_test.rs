@@ -450,3 +450,39 @@ async fn noauth_defense_requires_xms_edov_for_org_email_verification() {
         .expect("xms_edov=None");
     assert!(!u3.email_verified);
 }
+
+#[tokio::test]
+async fn org_email_verified_claim_acts_as_verification_fallback() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(jwks_payload("kid-1")))
+        .mount(&server)
+        .await;
+
+    let provider = provider_with_server(&base_config(Some(TEST_TENANT_GUID)), &server);
+
+    let mut verified_fallback = valid_claims(TEST_TENANT_GUID);
+    verified_fallback.xms_edov = None;
+    verified_fallback.email_verified = Some(true);
+    let user = provider
+        .fetch_user_info(&token_with_id_token(Some(mint_id_token(
+            "kid-1",
+            &verified_fallback,
+        ))))
+        .await
+        .expect("email_verified=true fallback");
+    assert!(user.email_verified);
+
+    let mut unverified_fallback = valid_claims(TEST_TENANT_GUID);
+    unverified_fallback.xms_edov = None;
+    unverified_fallback.email_verified = Some(false);
+    let user_false = provider
+        .fetch_user_info(&token_with_id_token(Some(mint_id_token(
+            "kid-1",
+            &unverified_fallback,
+        ))))
+        .await
+        .expect("email_verified=false fallback");
+    assert!(!user_false.email_verified);
+}

@@ -12,7 +12,7 @@ use metal_auth::{
 };
 use serde_json::json;
 use uuid::Uuid;
-use wiremock::matchers::{body_string_contains, header as wm_header, method, path};
+use wiremock::matchers::{header as wm_header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Clone)]
@@ -72,16 +72,16 @@ fn provider_config(id: &str, client_secret: &str) -> ProviderConfig {
     }
 }
 
-fn extract_state_from_location(headers: &HeaderMap) -> String {
+fn extract_query_param_from_location(headers: &HeaderMap, key: &str) -> String {
     let loc = headers
         .get(header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .expect("Location header present");
     let url = reqwest::Url::parse(loc).expect("valid Location URL");
     url.query_pairs()
-        .find(|(k, _)| k == "state")
+        .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
-        .expect("state query parameter present")
+        .unwrap_or_else(|| panic!("{key} query parameter present in {loc}"))
 }
 
 async fn setup_app_with_providers(providers: HashMap<String, Arc<dyn OAuthProvider>>) -> TestApp {
@@ -134,7 +134,10 @@ fn x_provider(server: &MockServer, client_secret: &str) -> Arc<dyn OAuthProvider
     )
 }
 
-async fn start_oauth_flow(app: &TestApp, provider: &str) -> (String, String) {
+async fn start_oauth_flow_with_challenge(
+    app: &TestApp,
+    provider: &str,
+) -> (String, String, String) {
     let req = Request::builder()
         .method(Method::GET)
         .uri(format!("/auth/oauth/{provider}"))
@@ -143,10 +146,34 @@ async fn start_oauth_flow(app: &TestApp, provider: &str) -> (String, String) {
     let resp = app.dispatch(req).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
 
-    let state = extract_state_from_location(&resp.headers);
+    let state = extract_query_param_from_location(&resp.headers, "state");
+    let code_challenge = extract_query_param_from_location(&resp.headers, "code_challenge");
     let cookie_name = &app.state.config.oauth.state_cookie_name;
     let state_cookie = extract_cookie_val(&resp.headers, cookie_name).expect("state cookie set");
+    (state, state_cookie, code_challenge)
+}
+
+async fn start_oauth_flow(app: &TestApp, provider: &str) -> (String, String) {
+    let (state, state_cookie, _) = start_oauth_flow_with_challenge(app, provider).await;
     (state, state_cookie)
+}
+
+async fn extract_recorded_code_verifier(server: &MockServer) -> String {
+    let recorded = server
+        .received_requests()
+        .await
+        .expect("recorded wiremock requests");
+    let token_req = recorded
+        .iter()
+        .find(|r| r.url.path() == "/oauth2/token")
+        .expect("token request recorded");
+    let body_str = std::str::from_utf8(&token_req.body).expect("utf8 token form body");
+    body_str
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "code_verifier")
+        .map(|(_, v)| v.to_string())
+        .expect("code_verifier in token request")
 }
 
 fn callback_request(
@@ -506,17 +533,6 @@ async fn e2e_pkce_verifier_mismatch_rejected() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
 
-    // Require an impossible code_verifier on the token endpoint to simulate PKCE mismatch.
-    Mock::given(method("POST"))
-        .and(path("/oauth2/token"))
-        .and(body_string_contains("code_verifier=impossible-mismatch"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": "unreachable",
-            "token_type": "Bearer"
-        })))
-        .mount(&server)
-        .await;
-
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
@@ -534,14 +550,19 @@ async fn e2e_pkce_verifier_mismatch_rejected() {
     let app = setup_app_with_providers(providers).await;
     let users_before = count_users(&app.pool).await.unwrap();
 
-    let (state, state_cookie) = start_oauth_flow(&app, "discord").await;
+    let (state, state_cookie, code_challenge) =
+        start_oauth_flow_with_challenge(&app, "discord").await;
     let cb_req = callback_request(&app, "discord", "code-pkce", &state, &state_cookie, true);
     let cb_resp = app.dispatch(cb_req).await;
 
-    assert!(
-        cb_resp.status().is_client_error() || cb_resp.status().is_server_error(),
-        "expected PKCE mismatch rejection, got {}",
-        cb_resp.status()
+    assert_eq!(cb_resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(cb_resp.error_code(), Some(ErrorCode::OAuthProviderError));
+
+    let code_verifier = extract_recorded_code_verifier(&server).await;
+    assert_eq!(
+        metal_auth::compute_challenge(&code_verifier),
+        code_challenge,
+        "token request code_verifier must hash to authorize code_challenge"
     );
     assert!(
         extract_cookie_val(&cb_resp.headers, &app.state.config.session.cookie_name).is_none(),
@@ -601,21 +622,7 @@ async fn e2e_zero_leak_telemetry_capture() {
     let cb_resp = app.dispatch(cb_req).await;
     assert_eq!(cb_resp.status(), StatusCode::FOUND);
 
-    let recorded = server
-        .received_requests()
-        .await
-        .expect("recorded wiremock requests");
-    let token_req = recorded
-        .iter()
-        .find(|r| r.url.path() == "/oauth2/token")
-        .expect("token request recorded");
-    let body_str = std::str::from_utf8(&token_req.body).expect("utf8 token form body");
-    let code_verifier = body_str
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, _)| *k == "code_verifier")
-        .map(|(_, v)| v.to_string())
-        .expect("code_verifier in token request");
+    let code_verifier = extract_recorded_code_verifier(&server).await;
 
     let logs = log_scope.text();
     assert!(!logs.is_empty(), "expected tracing logs to be captured");

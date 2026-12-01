@@ -475,4 +475,18 @@ mod tests {
         assert_eq!(p.token_url, "https://override.test/token");
         assert_eq!(p.user_url, "https://override.test/userinfo");
     }
+
+    #[test]
+    fn x_user_endpoint_requests_confirmed_email_field() {
+        let parsed = reqwest::Url::parse(X_USER_ENDPOINT).expect("valid X_USER_ENDPOINT");
+        let user_fields = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "user.fields")
+            .map(|(_, v)| v.into_owned())
+            .expect("X_USER_ENDPOINT must include user.fields");
+        assert!(
+            user_fields.split(',').any(|f| f == "confirmed_email"),
+            "user.fields missing confirmed_email: {user_fields}"
+        );
+    }
 }

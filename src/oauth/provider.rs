@@ -368,7 +368,11 @@ mod tests {
         let apple = create_provider("apple", &cfg, client.clone()).unwrap();
         assert_eq!(apple.id(), "apple");
 
-        let microsoft = create_provider("microsoft", &cfg, client.clone()).unwrap();
+        let mut ms_cfg = cfg.clone();
+        ms_cfg.auth_url = Some("https://login.example.com/oauth2/v2.0/authorize".to_string());
+        ms_cfg.token_url = Some("https://login.example.com/oauth2/v2.0/token".to_string());
+        ms_cfg.jwks_url = Some("https://login.example.com/discovery/v2.0/keys".to_string());
+        let microsoft = create_provider("microsoft", &ms_cfg, client.clone()).unwrap();
         assert_eq!(microsoft.id(), "microsoft");
 
         let discord = create_provider("discord", &cfg, client.clone()).unwrap();
@@ -422,7 +426,16 @@ mod tests {
                 config.oauth.providers.contains_key(*slug),
                 "config env parsing has no provider entry for {slug}"
             );
-            let provider = create_provider(slug, &provider_cfg, client.clone())
+            let mut slug_cfg = provider_cfg.clone();
+            if *slug == "microsoft" {
+                slug_cfg.auth_url =
+                    Some("https://login.example.com/oauth2/v2.0/authorize".to_string());
+                slug_cfg.token_url =
+                    Some("https://login.example.com/oauth2/v2.0/token".to_string());
+                slug_cfg.jwks_url =
+                    Some("https://login.example.com/discovery/v2.0/keys".to_string());
+            }
+            let provider = create_provider(slug, &slug_cfg, client.clone())
                 .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
             assert_eq!(provider.id(), *slug);
         }

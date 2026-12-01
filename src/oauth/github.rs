@@ -72,9 +72,18 @@ impl GitHubProvider {
         Self::build(
             cfg,
             client,
-            GITHUB_AUTH_ENDPOINT.to_string(),
-            GITHUB_TOKEN_ENDPOINT.to_string(),
-            GITHUB_USER_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(GITHUB_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(GITHUB_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.userinfo_url
+                .as_deref()
+                .unwrap_or(GITHUB_USER_ENDPOINT)
+                .to_string(),
             GITHUB_EMAILS_ENDPOINT.to_string(),
         )
     }
@@ -112,20 +121,27 @@ fn github_scopes(configured: &[String]) -> String {
     scopes.join(" ")
 }
 
-/// Resolves the user's primary verified email address from the GitHub email list.
-/// Strictly requires both `primary == true` and `verified == true`.
-/// Never falls back to secondary or unverified emails.
+/// Resolves the user's primary email address from the GitHub email list.
+/// Returns `(email, true)` when the primary email is verified, `(email, false)` when primary is
+/// unverified so callers surface `OAuthEmailUnverified`, or `("", false)` when no primary exists.
 pub fn resolve_github_email(_public_email: Option<&str>, emails: &[GitHubEmail]) -> (String, bool) {
+    let mut primary_unverified = None;
     for entry in emails {
-        if entry.email.trim().is_empty() {
+        if entry.email.trim().is_empty() || !entry.primary {
             continue;
         }
-        if entry.primary && entry.verified {
+        if entry.verified {
             return (entry.email.clone(), true);
+        }
+        if primary_unverified.is_none() {
+            primary_unverified = Some(entry.email.clone());
         }
     }
 
-    (String::new(), false)
+    match primary_unverified {
+        Some(email) => (email, false),
+        None => (String::new(), false),
+    }
 }
 
 #[async_trait]
@@ -338,6 +354,16 @@ mod tests {
         let (email, verified) = resolve_github_email(None, &[]);
         assert_eq!(email, "");
         assert!(!verified);
+
+        // 5. Primary unverified email returns address with verified = false
+        let emails5 = vec![GitHubEmail {
+            email: "unverified@example.com".to_string(),
+            primary: true,
+            verified: false,
+        }];
+        let (email, verified) = resolve_github_email(None, &emails5);
+        assert_eq!(email, "unverified@example.com");
+        assert!(!verified);
     }
 
     #[tokio::test]
@@ -511,7 +537,7 @@ mod tests {
 
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.name.as_deref(), Some("monalisa"));
-        assert_eq!(user.email, None);
+        assert_eq!(user.email.as_deref(), Some("unverified@example.com"));
         assert!(!user.email_verified);
     }
 
@@ -599,5 +625,18 @@ mod tests {
 
         let err = p_emails_err.fetch_user_info(&tok).await.unwrap_err();
         assert!(matches!(err, AppError::OAuthProviderError));
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_github_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.userinfo_url = Some("https://override.test/userinfo".into());
+
+        let p = GitHubProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.user_url, "https://override.test/userinfo");
     }
 }

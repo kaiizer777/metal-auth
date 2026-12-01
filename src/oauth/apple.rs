@@ -115,9 +115,19 @@ impl AppleProvider {
         Self::build(
             cfg,
             client,
-            APPLE_AUTH_ENDPOINT.to_string(),
-            APPLE_TOKEN_ENDPOINT.to_string(),
-            APPLE_JWKS_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(APPLE_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(APPLE_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.jwks_url
+                .as_deref()
+                .or(cfg.userinfo_url.as_deref())
+                .unwrap_or(APPLE_JWKS_ENDPOINT)
+                .to_string(),
         )
     }
 
@@ -1060,5 +1070,18 @@ mod tests {
 
         assert!(res1.unwrap().is_ok());
         assert!(res2.unwrap().is_ok());
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_apple_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.jwks_url = Some("https://override.test/jwks".into());
+
+        let p = AppleProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.jwks_url, "https://override.test/jwks");
     }
 }

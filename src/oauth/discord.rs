@@ -1,14 +1,11 @@
-use std::collections::HashMap;
-
 use async_trait::async_trait;
-use reqwest::StatusCode;
 use serde::Deserialize;
 
 use crate::config::ProviderConfig;
 use crate::error::AppError;
 use crate::oauth::provider::{
-    OAuthProvider, TokenResponse, USER_AGENT, UserInfo, authorize_url, parse_endpoint,
-    read_json_limited, token_exchange_params, token_from_raw,
+    OAuthProvider, TokenResponse, UserInfo, authorize_url, get_json_limited, parse_endpoint,
+    post_token_form, token_exchange_params,
 };
 
 pub const DISCORD_AUTH_ENDPOINT: &str = "https://discord.com/api/oauth2/authorize";
@@ -65,9 +62,18 @@ impl DiscordProvider {
         Self::build(
             cfg,
             client,
-            DISCORD_AUTH_ENDPOINT.to_string(),
-            DISCORD_TOKEN_ENDPOINT.to_string(),
-            DISCORD_USER_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(DISCORD_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(DISCORD_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.userinfo_url
+                .as_deref()
+                .unwrap_or(DISCORD_USER_ENDPOINT)
+                .to_string(),
         )
     }
 
@@ -86,16 +92,6 @@ impl DiscordProvider {
             user_url.into(),
         )
     }
-}
-
-fn map_http_status(status: StatusCode) -> Result<(), AppError> {
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(AppError::OAuthRateLimitExceeded { retry_after: None });
-    }
-    if !status.is_success() {
-        return Err(AppError::OAuthProviderError);
-    }
-    Ok(())
 }
 
 fn discord_avatar_url(
@@ -175,27 +171,7 @@ impl OAuthProvider for DiscordProvider {
             code_verifier,
         );
 
-        let resp = self
-            .client
-            .post(&self.token_url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|_| AppError::OAuthProviderError)?;
-
-        map_http_status(resp.status())?;
-
-        let raw: HashMap<String, serde_json::Value> = read_json_limited(resp).await?;
-
-        if let Some(err) = raw.get("error")
-            && !err.is_null()
-        {
-            return Err(AppError::OAuthProviderError);
-        }
-
-        Ok(token_from_raw(raw))
+        post_token_form(&self.client, &self.token_url, &params).await
     }
 
     async fn fetch_user_info(&self, tokens: &TokenResponse) -> Result<UserInfo, AppError> {
@@ -203,19 +179,13 @@ impl OAuthProvider for DiscordProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let resp = self
-            .client
-            .get(&self.user_url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .bearer_auth(&tokens.access_token)
-            .send()
-            .await
-            .map_err(|_| AppError::OAuthProviderError)?;
-
-        map_http_status(resp.status())?;
-
-        let user: DiscordUser = read_json_limited(resp).await?;
+        let user: DiscordUser = get_json_limited(
+            &self.client,
+            &self.user_url,
+            "application/json",
+            Some(&tokens.access_token),
+        )
+        .await?;
 
         if user.id.trim().is_empty() {
             return Err(AppError::OAuthProviderError);
@@ -254,6 +224,8 @@ impl OAuthProvider for DiscordProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -619,5 +591,18 @@ mod tests {
 
         let err = p_429.fetch_user_info(&dummy_token()).await.unwrap_err();
         assert!(matches!(err, AppError::OAuthRateLimitExceeded { .. }));
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_discord_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.userinfo_url = Some("https://override.test/userinfo".into());
+
+        let p = DiscordProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.user_url, "https://override.test/userinfo");
     }
 }

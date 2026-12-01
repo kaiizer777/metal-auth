@@ -58,9 +58,18 @@ impl GoogleProvider {
         Self::build(
             cfg,
             client,
-            GOOGLE_AUTH_ENDPOINT.to_string(),
-            GOOGLE_TOKEN_ENDPOINT.to_string(),
-            GOOGLE_USERINFO_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(GOOGLE_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(GOOGLE_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.userinfo_url
+                .as_deref()
+                .unwrap_or(GOOGLE_USERINFO_ENDPOINT)
+                .to_string(),
         )
     }
 
@@ -483,5 +492,18 @@ mod tests {
         let user_empty = p_empty_email.fetch_user_info(&dummy_tok).await.unwrap();
         assert_eq!(user_empty.email, None);
         assert!(!user_empty.email_verified);
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_google_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.userinfo_url = Some("https://override.test/userinfo".into());
+
+        let p = GoogleProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.userinfo_url, "https://override.test/userinfo");
     }
 }

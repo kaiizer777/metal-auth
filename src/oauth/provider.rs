@@ -170,6 +170,27 @@ pub async fn read_json_limited<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| AppError::OAuthProviderError)
 }
 
+fn parse_retry_after(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Maps non-2xx OAuth provider responses, preserving `Retry-After` on 429.
+pub(crate) fn map_http_status(resp: &reqwest::Response) -> Result<(), AppError> {
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(AppError::OAuthRateLimitExceeded {
+            retry_after: parse_retry_after(resp),
+        });
+    }
+    if !status.is_success() {
+        return Err(AppError::OAuthProviderError);
+    }
+    Ok(())
+}
+
 /// GETs `url`, attaching a bearer token when supplied, and parses the JSON body under the 1 MiB cap.
 pub(crate) async fn get_json_limited<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
@@ -190,9 +211,7 @@ pub(crate) async fn get_json_limited<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|_| AppError::OAuthProviderError)?;
 
-    if !resp.status().is_success() {
-        return Err(AppError::OAuthProviderError);
-    }
+    map_http_status(&resp)?;
 
     read_json_limited(resp).await
 }
@@ -206,14 +225,13 @@ pub async fn post_token_form(
     let resp = client
         .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .form(params)
         .send()
         .await
         .map_err(|_| AppError::OAuthProviderError)?;
 
-    if !resp.status().is_success() {
-        return Err(AppError::OAuthProviderError);
-    }
+    map_http_status(&resp)?;
 
     let raw: HashMap<String, serde_json::Value> = read_json_limited(resp).await?;
 
@@ -565,5 +583,55 @@ mod tests {
             accepted.expect("null error is not a failure").access_token,
             "tok_ok"
         );
+    }
+
+    #[tokio::test]
+    async fn test_map_http_status_preserves_retry_after_on_429() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/429-numeric"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/429-non-numeric"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let err_num: Result<serde_json::Value, AppError> = get_json_limited(
+            &client,
+            &format!("{}/429-numeric", server.uri()),
+            "application/json",
+            None,
+        )
+        .await;
+        assert!(matches!(
+            err_num,
+            Err(AppError::OAuthRateLimitExceeded {
+                retry_after: Some(30)
+            })
+        ));
+
+        let err_date: Result<serde_json::Value, AppError> = get_json_limited(
+            &client,
+            &format!("{}/429-non-numeric", server.uri()),
+            "application/json",
+            None,
+        )
+        .await;
+        assert!(matches!(
+            err_date,
+            Err(AppError::OAuthRateLimitExceeded { retry_after: None })
+        ));
     }
 }

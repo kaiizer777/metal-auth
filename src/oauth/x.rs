@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use reqwest::StatusCode;
 use serde::Deserialize;
 
 use crate::config::ProviderConfig;
 use crate::error::AppError;
 use crate::oauth::provider::{
-    OAuthProvider, TokenResponse, USER_AGENT, UserInfo, authorize_url, parse_endpoint,
-    read_json_limited, scopes_or_default, token_from_raw,
+    OAuthProvider, TokenResponse, USER_AGENT, UserInfo, authorize_url, get_json_limited,
+    map_http_status, parse_endpoint, read_json_limited, scopes_or_default, token_from_raw,
 };
 
 pub const X_AUTH_ENDPOINT: &str = "https://twitter.com/i/oauth2/authorize";
@@ -67,9 +66,18 @@ impl XProvider {
         Self::build(
             cfg,
             client,
-            X_AUTH_ENDPOINT.to_string(),
-            X_TOKEN_ENDPOINT.to_string(),
-            X_USER_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(X_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(X_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.userinfo_url
+                .as_deref()
+                .unwrap_or(X_USER_ENDPOINT)
+                .to_string(),
         )
     }
 
@@ -88,16 +96,6 @@ impl XProvider {
             user_url.into(),
         )
     }
-}
-
-fn map_http_status(status: StatusCode) -> Result<(), AppError> {
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(AppError::OAuthRateLimitExceeded { retry_after: None });
-    }
-    if !status.is_success() {
-        return Err(AppError::OAuthProviderError);
-    }
-    Ok(())
 }
 
 #[async_trait]
@@ -146,7 +144,7 @@ impl OAuthProvider for XProvider {
             .await
             .map_err(|_| AppError::OAuthProviderError)?;
 
-        map_http_status(resp.status())?;
+        map_http_status(&resp)?;
 
         let raw: HashMap<String, serde_json::Value> = read_json_limited(resp).await?;
 
@@ -164,19 +162,13 @@ impl OAuthProvider for XProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let resp = self
-            .client
-            .get(&self.user_url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .bearer_auth(&tokens.access_token)
-            .send()
-            .await
-            .map_err(|_| AppError::OAuthProviderError)?;
-
-        map_http_status(resp.status())?;
-
-        let payload: XUserResponse = read_json_limited(resp).await?;
+        let payload: XUserResponse = get_json_limited(
+            &self.client,
+            &self.user_url,
+            "application/json",
+            Some(&tokens.access_token),
+        )
+        .await?;
         let data = payload.data;
 
         if data.id.trim().is_empty() {
@@ -469,5 +461,18 @@ mod tests {
         empty_tok.access_token.clear();
         let err = p_429.fetch_user_info(&empty_tok).await.unwrap_err();
         assert!(matches!(err, AppError::OAuthProviderError));
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_x_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.userinfo_url = Some("https://override.test/userinfo".into());
+
+        let p = XProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.user_url, "https://override.test/userinfo");
     }
 }

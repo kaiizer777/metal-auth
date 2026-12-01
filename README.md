@@ -5,19 +5,20 @@
 **A composable, high-performance authentication library for Rust.**
 
 <p>
-  <a href="https://crates.io/crates/metal-auth"><img src="https://img.shields.io/crates/v/metal-auth?style=for-the-badge&color=dea584&logo=rust" alt="Crates.io"></a>
-  <a href="https://github.com/kaiizer777/metal-auth/actions"><img src="https://img.shields.io/github/actions/workflow/status/kaiizer777/metal-auth/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white" alt="CI Status"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.75+"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
+  <a href="https://crates.io/crates/metal-auth"><img src="https://img.shields.io/crates/v/metal-auth?style=style=flat-square&color=dea584&logo=rust" alt="Crates.io"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=style=flat-square&logo=rust" alt="Rust 1.75+"></a>
+<a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT" />
+  </a>
 </p>
 
-<p>
+<sub>
   <a href="#features">Features</a> •
   <a href="#installation">Installation</a> •
   <a href="#quick-start">Quick Start</a> •
   <a href="#architecture">Architecture</a> •
   <a href="#contributing">Contributing</a>
-</p>
+</sub>
 
 </div>
 

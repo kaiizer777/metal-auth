@@ -1590,7 +1590,7 @@ pub const DEFAULT_OAUTH_STATE_COOKIE_NAME: &str = "oauth_state";
 pub const DEFAULT_OAUTH_STATE_COOKIE_PATH: &str = "/";
 pub const DEFAULT_OAUTH_STATE_TTL_SECS: u64 = 600; // 10 minutes
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ProviderConfig {
     pub client_id: String,
     pub client_secret: String,
@@ -1614,27 +1614,6 @@ pub struct ProviderConfig {
     pub auth_url: Option<String>,
     pub token_url: Option<String>,
     pub userinfo_url: Option<String>,
-}
-
-impl Default for ProviderConfig {
-    fn default() -> Self {
-        Self {
-            client_id: String::new(),
-            client_secret: String::new(),
-            redirect_uri: String::new(),
-            scopes: Vec::new(),
-            enabled: false,
-            team_id: None,
-            key_id: None,
-            private_key: None,
-            tenant_id: None,
-            allowed_tenants: None,
-            appsecret_proof_enabled: None,
-            auth_url: None,
-            token_url: None,
-            userinfo_url: None,
-        }
-    }
 }
 
 impl ProviderConfig {
@@ -1857,13 +1836,13 @@ fn validate_provider_credentials(name: &str, provider: &ProviderConfig) -> Resul
                 reason: "must configure either client_secret or team_id, key_id, and private_key",
             });
         }
-    } else if matches!(name, "microsoft" | "discord" | "facebook" | "x") {
-        if provider.client_secret.trim().is_empty() {
-            return Err(ConfigError::InvalidValue {
-                field: "oauth.provider.client_secret",
-                reason: "must not be empty for enabled provider",
-            });
-        }
+    } else if matches!(name, "microsoft" | "discord" | "facebook" | "x")
+        && provider.client_secret.trim().is_empty()
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "oauth.provider.client_secret",
+            reason: "must not be empty for enabled provider",
+        });
     }
 
     Ok(())

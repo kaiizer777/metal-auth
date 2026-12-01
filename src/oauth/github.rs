@@ -69,6 +69,10 @@ impl GitHubProvider {
     }
 
     pub fn new(cfg: &ProviderConfig, client: reqwest::Client) -> Result<Self, AppError> {
+        let emails_url = match cfg.userinfo_url.as_deref() {
+            Some(url) => format!("{}/emails", url.trim_end_matches('/')),
+            None => GITHUB_EMAILS_ENDPOINT.to_string(),
+        };
         Self::build(
             cfg,
             client,
@@ -84,7 +88,7 @@ impl GitHubProvider {
                 .as_deref()
                 .unwrap_or(GITHUB_USER_ENDPOINT)
                 .to_string(),
-            GITHUB_EMAILS_ENDPOINT.to_string(),
+            emails_url,
         )
     }
 
@@ -638,5 +642,18 @@ mod tests {
         assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
         assert_eq!(p.token_url, "https://override.test/token");
         assert_eq!(p.user_url, "https://override.test/userinfo");
+    }
+
+    #[test]
+    fn new_derives_emails_url_from_userinfo_override() {
+        let mut cfg = test_github_config();
+        cfg.userinfo_url = Some("https://ghe.example.com/api/v3/user/".into());
+
+        let p = GitHubProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.user_url, "https://ghe.example.com/api/v3/user/");
+        assert_eq!(p.emails_url, "https://ghe.example.com/api/v3/user/emails");
+
+        let default_p = GitHubProvider::new(&test_github_config(), reqwest::Client::new()).unwrap();
+        assert_eq!(default_p.emails_url, GITHUB_EMAILS_ENDPOINT);
     }
 }

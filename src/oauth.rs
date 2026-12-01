@@ -6,6 +6,7 @@
 //! CSRF state validation (RFC 6749) across Google, GitHub, and Apple identity providers.
 //!
 pub mod apple;
+pub mod discord;
 pub mod github;
 pub mod google;
 pub mod pkce;
@@ -14,6 +15,7 @@ pub mod service;
 pub mod state;
 
 pub use apple::AppleProvider;
+pub use discord::DiscordProvider;
 pub use github::GitHubProvider;
 pub use google::GoogleProvider;
 pub use pkce::{PKCEChallenge, compute_challenge, generate_pkce, verify_pkce};

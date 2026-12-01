@@ -1,11 +1,14 @@
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 use crate::config::ProviderConfig;
 use crate::error::AppError;
 use crate::oauth::provider::{
-    OAuthProvider, TokenResponse, UserInfo, authorize_url, parse_endpoint, scopes_or_default,
+    OAuthProvider, TokenResponse, UserInfo, authorize_url, get_json_limited, parse_endpoint,
+    post_token_form, scopes_or_default, token_exchange_params,
 };
 
 pub const FACEBOOK_AUTH_ENDPOINT: &str = "https://www.facebook.com/v19.0/dialog/oauth";
@@ -17,6 +20,19 @@ const ID: &str = "facebook";
 const DEFAULT_SCOPES: &[&str] = &["email", "public_profile"];
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Deserialize)]
+struct DebugTokenResponse {
+    data: DebugTokenData,
+}
+
+#[derive(Debug, Deserialize)]
+struct DebugTokenData {
+    #[serde(default)]
+    is_valid: bool,
+    #[serde(default)]
+    app_id: Option<serde_json::Value>,
+}
 
 /// Computes Facebook's `appsecret_proof` (`HMAC-SHA256(access_token, client_secret)`) as lowercase hex.
 pub fn compute_appsecret_proof(
@@ -125,6 +141,54 @@ impl FacebookProvider {
     fn appsecret_proof_enabled(&self) -> bool {
         self.cfg.appsecret_proof_enabled.unwrap_or(true)
     }
+
+    async fn verify_debug_token(&self, access_token: &str) -> Result<(), AppError> {
+        let mut url = parse_endpoint(&self.debug_token_url)
+            .map_err(|_| AppError::OAuthTokenExchangeFailed)?;
+        let proof = if self.appsecret_proof_enabled() {
+            Some(
+                compute_appsecret_proof(access_token, &self.cfg.client_secret)
+                    .map_err(|_| AppError::OAuthTokenExchangeFailed)?,
+            )
+        } else {
+            None
+        };
+
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("input_token", access_token);
+            pairs.append_pair("access_token", access_token);
+            if let Some(ref proof) = proof {
+                pairs.append_pair("appsecret_proof", proof);
+            }
+        }
+
+        let debug: DebugTokenResponse =
+            get_json_limited(&self.client, url.as_str(), "application/json", None)
+                .await
+                .map_err(|_| AppError::OAuthTokenExchangeFailed)?;
+
+        if !debug.data.is_valid {
+            return Err(AppError::OAuthTokenExchangeFailed);
+        }
+
+        let app_id = match debug.data.app_id {
+            Some(serde_json::Value::String(s)) => s,
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => return Err(AppError::OAuthTokenExchangeFailed),
+        };
+
+        if app_id
+            .as_bytes()
+            .ct_eq(self.cfg.client_id.as_bytes())
+            .unwrap_u8()
+            != 1
+        {
+            return Err(AppError::OAuthTokenExchangeFailed);
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -151,10 +215,24 @@ impl OAuthProvider for FacebookProvider {
 
     async fn exchange_code(
         &self,
-        _code: &str,
-        _code_verifier: &str,
+        code: &str,
+        code_verifier: &str,
     ) -> Result<TokenResponse, AppError> {
-        Err(AppError::OAuthProviderError)
+        let params = token_exchange_params(
+            &self.cfg.client_id,
+            &self.cfg.client_secret,
+            code,
+            &self.cfg.redirect_uri,
+            code_verifier,
+        );
+
+        let tokens = post_token_form(&self.client, &self.token_url, &params).await?;
+        if tokens.access_token.is_empty() {
+            return Err(AppError::OAuthTokenExchangeFailed);
+        }
+
+        self.verify_debug_token(&tokens.access_token).await?;
+        Ok(tokens)
     }
 
     async fn fetch_user_info(&self, _tokens: &TokenResponse) -> Result<UserInfo, AppError> {
@@ -340,5 +418,223 @@ mod tests {
             .find(|(k, _)| k == "scope")
             .map(|(_, v)| v.into_owned());
         assert_eq!(scope.as_deref(), Some("email user_birthday"));
+    }
+
+    #[tokio::test]
+    async fn exchange_code_succeeds_with_valid_debug_token() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let expected_proof = compute_appsecret_proof("fb_tok_123", "fb_secret_456").unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fb_tok_123",
+                "token_type": "bearer",
+                "expires_in": 5183944
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/debug_token"))
+            .and(query_param("input_token", "fb_tok_123"))
+            .and(query_param("access_token", "fb_tok_123"))
+            .and(query_param("appsecret_proof", expected_proof.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "app_id": "fb_app_123",
+                    "is_valid": true
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let tokens = provider
+            .exchange_code("auth_code_1", "verifier_1")
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "fb_tok_123");
+    }
+
+    #[tokio::test]
+    async fn exchange_code_accepts_numeric_app_id_in_debug_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mut cfg = test_cfg();
+        cfg.client_id = "1234567890".to_string();
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fb_tok_num"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/debug_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "app_id": 1234567890u64,
+                    "is_valid": true
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &cfg,
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let tokens = provider
+            .exchange_code("auth_code_num", "verifier_num")
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "fb_tok_num");
+    }
+
+    #[tokio::test]
+    async fn exchange_code_rejects_invalid_debug_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fb_tok_revoked"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/debug_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "app_id": "fb_app_123",
+                    "is_valid": false
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let err = provider
+            .exchange_code("code", "verifier")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::OAuthTokenExchangeFailed));
+    }
+
+    #[tokio::test]
+    async fn exchange_code_rejects_app_id_substitution() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fb_tok_other_app"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/debug_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "app_id": "attacker_app_999",
+                    "is_valid": true
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let err = provider
+            .exchange_code("code", "verifier")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::OAuthTokenExchangeFailed));
+    }
+
+    #[tokio::test]
+    async fn exchange_code_rejects_debug_token_http_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fb_tok_err"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/debug_token"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let err = provider
+            .exchange_code("code", "verifier")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::OAuthTokenExchangeFailed));
     }
 }

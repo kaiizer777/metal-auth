@@ -619,16 +619,16 @@ async fn e2e_zero_leak_telemetry_capture() {
 
     let logs = log_scope.text();
     assert!(!logs.is_empty(), "expected tracing logs to be captured");
-    for secret in [
-        client_secret,
-        access_token,
-        refresh_token,
-        id_token,
-        code_verifier.as_str(),
+    for (label, secret) in [
+        ("client_secret", client_secret),
+        ("access_token", access_token),
+        ("refresh_token", refresh_token),
+        ("id_token", id_token),
+        ("code_verifier", code_verifier.as_str()),
     ] {
         assert!(
             !logs.contains(secret),
-            "captured tracing logs leaked sensitive value `{secret}`"
+            "captured tracing logs leaked sensitive field `{label}`"
         );
     }
 }

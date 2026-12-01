@@ -13,11 +13,13 @@ pub mod pkce;
 pub mod provider;
 pub mod service;
 pub mod state;
+pub mod x;
 
 pub use apple::AppleProvider;
 pub use discord::DiscordProvider;
 pub use github::GitHubProvider;
 pub use google::GoogleProvider;
+pub use x::XProvider;
 pub use pkce::{PKCEChallenge, compute_challenge, generate_pkce, verify_pkce};
 pub use provider::{
     OAUTH_BODY_LIMIT, OAuthProvider, OAuthTokenResponse, OAuthUserInfo, SUPPORTED_PROVIDERS,

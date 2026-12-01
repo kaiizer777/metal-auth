@@ -292,8 +292,12 @@ pub fn create_provider(
         "microsoft" => Ok(Arc::new(crate::oauth::microsoft::MicrosoftProvider::new(
             cfg, client,
         )?)),
+        "discord" => Ok(Arc::new(crate::oauth::discord::DiscordProvider::new(
+            cfg, client,
+        )?)),
+        "x" => Ok(Arc::new(crate::oauth::x::XProvider::new(cfg, client)?)),
         // Registry-accepted, adapter pending: reject loudly rather than falling through.
-        "discord" | "facebook" | "x" => Err(AppError::OAuthProviderNotFound),
+        "facebook" => Err(AppError::OAuthProviderNotFound),
         _ => Err(AppError::OAuthProviderNotFound),
     }
 }
@@ -346,8 +350,14 @@ mod tests {
         let apple = create_provider("apple", &cfg, client.clone()).unwrap();
         assert_eq!(apple.id(), "apple");
 
-        let microsoft = create_provider("microsoft", &cfg, client).unwrap();
+        let microsoft = create_provider("microsoft", &cfg, client.clone()).unwrap();
         assert_eq!(microsoft.id(), "microsoft");
+
+        let discord = create_provider("discord", &cfg, client.clone()).unwrap();
+        assert_eq!(discord.id(), "discord");
+
+        let x = create_provider("x", &cfg, client).unwrap();
+        assert_eq!(x.id(), "x");
     }
 
     #[test]
@@ -355,8 +365,10 @@ mod tests {
         let client = reqwest::Client::new();
         let cfg = test_provider_cfg(false);
 
-        let err = create_provider("google", &cfg, client).unwrap_err();
-        assert!(matches!(err, AppError::OAuthProviderNotFound));
+        for slug in &["google", "discord", "x"] {
+            let err = create_provider(slug, &cfg, client.clone()).unwrap_err();
+            assert!(matches!(err, AppError::OAuthProviderNotFound));
+        }
     }
 
     #[test]
@@ -390,7 +402,7 @@ mod tests {
                 "config env parsing has no provider entry for {slug}"
             );
             match *slug {
-                "google" | "github" | "apple" | "microsoft" => {
+                "google" | "github" | "apple" | "microsoft" | "discord" | "x" => {
                     let provider = create_provider(slug, &provider_cfg, client.clone())
                         .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
                     assert_eq!(provider.id(), *slug);

@@ -7,6 +7,7 @@
 //!
 pub mod apple;
 pub mod discord;
+pub mod facebook;
 pub mod github;
 pub mod google;
 pub mod microsoft;
@@ -18,6 +19,7 @@ pub mod x;
 
 pub use apple::AppleProvider;
 pub use discord::DiscordProvider;
+pub use facebook::FacebookProvider;
 pub use github::GitHubProvider;
 pub use google::GoogleProvider;
 pub use microsoft::MicrosoftProvider;

@@ -295,9 +295,10 @@ pub fn create_provider(
         "discord" => Ok(Arc::new(crate::oauth::discord::DiscordProvider::new(
             cfg, client,
         )?)),
+        "facebook" => Ok(Arc::new(crate::oauth::facebook::FacebookProvider::new(
+            cfg, client,
+        )?)),
         "x" => Ok(Arc::new(crate::oauth::x::XProvider::new(cfg, client)?)),
-        // Registry-accepted, adapter pending: reject loudly rather than falling through.
-        "facebook" => Err(AppError::OAuthProviderNotFound),
         _ => Err(AppError::OAuthProviderNotFound),
     }
 }
@@ -356,6 +357,9 @@ mod tests {
         let discord = create_provider("discord", &cfg, client.clone()).unwrap();
         assert_eq!(discord.id(), "discord");
 
+        let facebook = create_provider("facebook", &cfg, client.clone()).unwrap();
+        assert_eq!(facebook.id(), "facebook");
+
         let x = create_provider("x", &cfg, client).unwrap();
         assert_eq!(x.id(), "x");
     }
@@ -402,7 +406,7 @@ mod tests {
                 "config env parsing has no provider entry for {slug}"
             );
             match *slug {
-                "google" | "github" | "apple" | "microsoft" | "discord" | "x" => {
+                "google" | "github" | "apple" | "microsoft" | "discord" | "facebook" | "x" => {
                     let provider = create_provider(slug, &provider_cfg, client.clone())
                         .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
                     assert_eq!(provider.id(), *slug);

@@ -73,15 +73,16 @@ pub use middleware::security_headers_middleware;
 pub use middleware::{AuthUser, csrf_middleware, require_auth};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use oauth::{
-    AppleProvider, DiscordProvider, GitHubProvider, GoogleProvider, MicrosoftProvider,
-    OAUTH_BODY_LIMIT, OAuthCallbackOutcome, OAuthCallbackResult, OAuthProvider, OAuthService,
-    OAuthStateManager, OAuthStatePayload, OAuthTokenResponse, OAuthUserInfo, PKCEChallenge,
-    SUPPORTED_PROVIDERS, TokenResponse, UserInfo, XProvider, build_clear_state_cookie,
-    build_clear_state_cookie_for_provider, build_clear_state_cookie_header,
-    build_clear_state_cookie_header_for_provider, build_oauth_http_client, build_state_cookie,
-    build_state_cookie_for_provider, build_state_cookie_header,
-    build_state_cookie_header_for_provider, compute_challenge, create_state_cookie_value,
-    extract_state_cookie, generate_pkce, generate_state_token, validate_state, verify_pkce,
+    AppleProvider, DiscordProvider, FacebookProvider, GitHubProvider, GoogleProvider,
+    MicrosoftProvider, OAUTH_BODY_LIMIT, OAuthCallbackOutcome, OAuthCallbackResult, OAuthProvider,
+    OAuthService, OAuthStateManager, OAuthStatePayload, OAuthTokenResponse, OAuthUserInfo,
+    PKCEChallenge, SUPPORTED_PROVIDERS, TokenResponse, UserInfo, XProvider,
+    build_clear_state_cookie, build_clear_state_cookie_for_provider,
+    build_clear_state_cookie_header, build_clear_state_cookie_header_for_provider,
+    build_oauth_http_client, build_state_cookie, build_state_cookie_for_provider,
+    build_state_cookie_header, build_state_cookie_header_for_provider, compute_challenge,
+    create_state_cookie_value, extract_state_cookie, generate_pkce, generate_state_token,
+    validate_state, verify_pkce,
 };
 pub use ratelimit::{RateLimiter, rate_limit_key};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]

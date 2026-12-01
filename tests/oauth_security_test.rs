@@ -743,7 +743,7 @@ async fn test_security_unknown_provider_returns_404() {
 
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/auth/oauth/discord")
+        .uri("/auth/oauth/unknown")
         .body(Body::empty())
         .unwrap();
     let resp = app.dispatch(req).await;
@@ -753,7 +753,7 @@ async fn test_security_unknown_provider_returns_404() {
 
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/auth/oauth/discord/callback?code=c&state=s")
+        .uri("/auth/oauth/unknown/callback?code=c&state=s")
         .body(Body::empty())
         .unwrap();
     let resp = app.dispatch(req).await;
@@ -1527,7 +1527,7 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
             .unwrap();
         assert_eq!(pw_hash, "$unusable$oauth$");
         let linked: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider = $2 AND email = $3",
+            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = $2 AND email = $3",
         )
         .bind(uid)
         .bind(provider)
@@ -1595,7 +1595,7 @@ async fn test_x_missing_and_unverified_email_aborts_before_db_touch() {
     };
 
     let resp = initiate_and_callback(&app, "x", "code1").await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(resp.error_code(), Some(ErrorCode::OAuthEmailUnverified));
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
@@ -1692,7 +1692,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let second = initiate_and_callback(&app, "discord", "c2").await;
     assert_eq!(second.status(), StatusCode::OK);
     let body = second.json();
-    assert_eq!(body["requires_2fa"], true);
+    assert_eq!(body["two_factor_required"], true);
     let challenge_token = body["challenge_token"].as_str().unwrap().to_string();
 
     let sessions_after: i64 =

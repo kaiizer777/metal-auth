@@ -6,6 +6,7 @@
 //! CSRF state validation (RFC 6749) across Google, GitHub, and Apple identity providers.
 //!
 pub mod apple;
+pub mod facebook;
 pub mod github;
 pub mod google;
 pub mod pkce;

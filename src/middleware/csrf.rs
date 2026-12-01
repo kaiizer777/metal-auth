@@ -58,6 +58,11 @@ pub async fn csrf_middleware(
         return Ok(maybe_attach_csrf_cookie(req, next, &state).await);
     }
 
+    // Cross-site OAuth POST callbacks (e.g. Apple form_post) are authenticated by signed state.
+    if is_oauth_callback_path(req.uri().path()) {
+        return Ok(next.run(req).await);
+    }
+
     // Requests presenting neither ambient cookies nor CSRF headers carry no ambient authority.
     if !has_session_cookie && !has_csrf_cookie && !has_csrf_header {
         return Ok(next.run(req).await);
@@ -104,6 +109,23 @@ pub async fn csrf_middleware(
         }
         _ => Err(AppError::from_code(ErrorCode::CsrfTokenMissing)),
     }
+}
+
+fn is_oauth_callback_path(path: &str) -> bool {
+    let rest = path
+        .strip_prefix("/api/auth")
+        .or_else(|| path.strip_prefix("/auth"))
+        .unwrap_or(path);
+    let Some(rest) = rest.strip_prefix("/oauth/") else {
+        return false;
+    };
+    let Some(provider) = rest.strip_suffix("/callback") else {
+        return false;
+    };
+    !provider.is_empty()
+        && provider
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Attach a fresh CSRF cookie on safe methods if one is not already present.

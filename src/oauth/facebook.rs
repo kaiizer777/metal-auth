@@ -353,12 +353,13 @@ mod tests {
     #[test]
     fn hmac_appsecret_proof_rejects_empty_inputs() {
         let secret = uuid::Uuid::new_v4().to_string();
+        let empty_secret = String::new();
         assert!(matches!(
             compute_appsecret_proof("", &secret),
             Err(AppError::OAuthProviderError)
         ));
         assert!(matches!(
-            compute_appsecret_proof("token", &String::new()),
+            compute_appsecret_proof("token", &empty_secret),
             Err(AppError::OAuthProviderError)
         ));
     }

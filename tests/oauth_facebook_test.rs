@@ -79,6 +79,7 @@ fn endpoints_pinned_to_v19_and_auth_url_includes_pkce_and_state() {
 #[test]
 fn compute_appsecret_proof_produces_lowercase_hmac_sha256_and_rejects_empty() {
     let secret = uuid::Uuid::new_v4().to_string();
+    let empty_secret = String::new();
     let proof = compute_appsecret_proof("fb-token", &secret).expect("valid proof");
     assert_eq!(proof.len(), 64);
     assert!(proof.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
@@ -89,7 +90,7 @@ fn compute_appsecret_proof_produces_lowercase_hmac_sha256_and_rejects_empty() {
         AppError::OAuthProviderError
     ));
     assert!(matches!(
-        compute_appsecret_proof("fb-token", &String::new()).unwrap_err(),
+        compute_appsecret_proof("fb-token", &empty_secret).unwrap_err(),
         AppError::OAuthProviderError
     ));
 }

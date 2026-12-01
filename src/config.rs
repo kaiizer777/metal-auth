@@ -856,11 +856,9 @@ impl Config {
                 if proof_val.is_empty() {
                     None
                 } else {
-                    Some(
-                        proof_val.parse::<bool>().map_err(|_| {
-                            ConfigError::InvalidEnvVar("OAUTH_FACEBOOK_APPSECRET_PROOF_ENABLED")
-                        })?,
-                    )
+                    Some(proof_val.parse::<bool>().map_err(|_| {
+                        ConfigError::InvalidEnvVar("OAUTH_FACEBOOK_APPSECRET_PROOF_ENABLED")
+                    })?)
                 }
             } else {
                 None

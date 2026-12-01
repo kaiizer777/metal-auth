@@ -546,7 +546,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = p_unverified.fetch_user_info(&dummy_token()).await.unwrap_err();
+        let err = p_unverified
+            .fetch_user_info(&dummy_token())
+            .await
+            .unwrap_err();
         assert!(matches!(err, AppError::OAuthEmailUnverified));
 
         // 2. Missing email even with verified: true
@@ -569,7 +572,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = p_no_email.fetch_user_info(&dummy_token()).await.unwrap_err();
+        let err = p_no_email
+            .fetch_user_info(&dummy_token())
+            .await
+            .unwrap_err();
         assert!(matches!(err, AppError::OAuthEmailUnverified));
 
         // 3. Empty access token makes no HTTP request

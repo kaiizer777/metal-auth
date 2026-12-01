@@ -23,7 +23,6 @@ pub use facebook::FacebookProvider;
 pub use github::GitHubProvider;
 pub use google::GoogleProvider;
 pub use microsoft::MicrosoftProvider;
-pub use x::XProvider;
 pub use pkce::{PKCEChallenge, compute_challenge, generate_pkce, verify_pkce};
 pub use provider::{
     OAUTH_BODY_LIMIT, OAuthProvider, OAuthTokenResponse, OAuthUserInfo, SUPPORTED_PROVIDERS,
@@ -38,3 +37,4 @@ pub use state::{
     build_state_cookie_header_for_provider, create_state_cookie_value, extract_state_cookie,
     generate_state_token, validate_state,
 };
+pub use x::XProvider;

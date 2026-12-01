@@ -889,10 +889,7 @@ mod tests {
                 ErrorCode::OAuthProviderNotFound,
                 "\"OAUTH_PROVIDER_NOT_FOUND\"",
             ),
-            (
-                ErrorCode::OAuthEmailRequired,
-                "\"OAUTH_EMAIL_REQUIRED\"",
-            ),
+            (ErrorCode::OAuthEmailRequired, "\"OAUTH_EMAIL_REQUIRED\""),
             (
                 ErrorCode::OAuthRateLimitExceeded,
                 "\"OAUTH_RATE_LIMIT_EXCEEDED\"",
@@ -901,14 +898,8 @@ mod tests {
                 ErrorCode::OAuthTokenExchangeFailed,
                 "\"OAUTH_TOKEN_EXCHANGE_FAILED\"",
             ),
-            (
-                ErrorCode::OAuthIDTokenInvalid,
-                "\"OAUTH_ID_TOKEN_INVALID\"",
-            ),
-            (
-                ErrorCode::OAuthTenantInvalid,
-                "\"OAUTH_TENANT_INVALID\"",
-            ),
+            (ErrorCode::OAuthIDTokenInvalid, "\"OAUTH_ID_TOKEN_INVALID\""),
+            (ErrorCode::OAuthTenantInvalid, "\"OAUTH_TENANT_INVALID\""),
             // Phase 7
             (ErrorCode::TotpNotEnrolled, "\"TOTP_NOT_ENROLLED\""),
             (ErrorCode::TotpAlreadyEnabled, "\"TOTP_ALREADY_ENABLED\""),

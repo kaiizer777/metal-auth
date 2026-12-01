@@ -346,12 +346,9 @@ impl OAuthProvider for AppleProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let email = token_data
-            .claims
-            .email
-            .filter(|e| !e.trim().is_empty());
-        let verified = normalize_email_verified(token_data.claims.email_verified.as_ref())
-            && email.is_some();
+        let email = token_data.claims.email.filter(|e| !e.trim().is_empty());
+        let verified =
+            normalize_email_verified(token_data.claims.email_verified.as_ref()) && email.is_some();
 
         Ok(UserInfo {
             provider_id: ID.to_string(),

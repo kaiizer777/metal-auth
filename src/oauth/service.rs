@@ -591,12 +591,7 @@ impl OAuthService {
             .ok_or(AppError::OAuthEmailRequired)?;
 
         let link = self
-            .converge_link(
-                None,
-                ctx.provider_id,
-                email,
-                &user_info.provider_user_id,
-            )
+            .converge_link(None, ctx.provider_id, email, &user_info.provider_user_id)
             .await?;
         let user = link.user;
 

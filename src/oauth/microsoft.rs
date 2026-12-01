@@ -20,10 +20,8 @@ pub const MS_DISCOVERY_TEMPLATE: &str =
     "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration";
 pub const MS_AUTH_TEMPLATE: &str =
     "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize";
-pub const MS_TOKEN_TEMPLATE: &str =
-    "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token";
-pub const MS_JWKS_TEMPLATE: &str =
-    "https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys";
+pub const MS_TOKEN_TEMPLATE: &str = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token";
+pub const MS_JWKS_TEMPLATE: &str = "https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys";
 
 /// Personal Microsoft account tenant GUID — excluded from organizations mode.
 pub const CONSUMER_TENANT_GUID: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
@@ -76,8 +74,7 @@ struct JwksCache {
 
 impl JwksCache {
     fn is_fresh(&self) -> bool {
-        self.expires_at
-            .is_some_and(|at| Instant::now() < at)
+        self.expires_at.is_some_and(|at| Instant::now() < at)
     }
 
     fn refresh_cooled_down(&self) -> bool {
@@ -287,24 +284,22 @@ impl MicrosoftProvider {
         let jwks: JwksResponse =
             get_json_limited(&self.client, &self.jwks_url, "application/json", None).await?;
 
-        let (usable, unusable): (Vec<_>, Vec<_>) = jwks
-            .keys
-            .into_iter()
-            .partition(|k| {
-                (k.kty.is_empty() || k.kty == "RSA")
-                    && !k.kid.is_empty()
-                    && !k.n.is_empty()
-                    && !k.e.is_empty()
-            });
+        let (usable, unusable): (Vec<_>, Vec<_>) = jwks.keys.into_iter().partition(|k| {
+            (k.kty.is_empty() || k.kty == "RSA")
+                && !k.kid.is_empty()
+                && !k.n.is_empty()
+                && !k.e.is_empty()
+        });
 
         if !unusable.is_empty() {
-            tracing::debug!(dropped = unusable.len(), "microsoft jwks: ignored non-RSA keys");
+            tracing::debug!(
+                dropped = unusable.len(),
+                "microsoft jwks: ignored non-RSA keys"
+            );
         }
 
-        let keys: HashMap<String, (String, String)> = usable
-            .into_iter()
-            .map(|k| (k.kid, (k.n, k.e)))
-            .collect();
+        let keys: HashMap<String, (String, String)> =
+            usable.into_iter().map(|k| (k.kid, (k.n, k.e))).collect();
 
         // An empty key set never replaces a warm cache.
         if keys.is_empty() {
@@ -357,8 +352,7 @@ impl MicrosoftProvider {
     // --- Token verification ---
 
     async fn verify_id_token(&self, id_token: &str) -> Result<MicrosoftClaims, AppError> {
-        let header =
-            decode_header(id_token).map_err(|_| AppError::OAuthIDTokenInvalid)?;
+        let header = decode_header(id_token).map_err(|_| AppError::OAuthIDTokenInvalid)?;
 
         if header.alg != Algorithm::RS256 {
             return Err(AppError::OAuthIDTokenInvalid);
@@ -423,9 +417,7 @@ impl MicrosoftProvider {
 
         // Allowed-tenants allowlist.
         if let Some(allowed) = &self.cfg.allowed_tenants {
-            let consumers_listed = allowed
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case("consumers"));
+            let consumers_listed = allowed.iter().any(|a| a.eq_ignore_ascii_case("consumers"));
             let tid_allowed = allowed.iter().any(|a| a.eq_ignore_ascii_case(tid))
                 || (consumers_listed && tid.eq_ignore_ascii_case(CONSUMER_TENANT_GUID));
             if !tid_allowed {
@@ -442,22 +434,14 @@ impl MicrosoftProvider {
             return Err(AppError::OAuthIDTokenInvalid);
         }
 
-        let tid = claims
-            .tid
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let tid = claims.tid.as_deref().unwrap_or("").trim().to_string();
 
         // Resolve email: prefer `email`, fall back to `preferred_username` if it looks like an email.
-        let raw_email = claims
-            .email
-            .filter(|e| !e.trim().is_empty())
-            .or_else(|| {
-                claims
-                    .preferred_username
-                    .filter(|u| !u.trim().is_empty() && u.contains('@'))
-            });
+        let raw_email = claims.email.filter(|e| !e.trim().is_empty()).or_else(|| {
+            claims
+                .preferred_username
+                .filter(|u| !u.trim().is_empty() && u.contains('@'))
+        });
 
         let email = raw_email.map(|e| e.trim().to_lowercase());
 
@@ -548,9 +532,9 @@ impl OAuthProvider for MicrosoftProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use jsonwebtoken::{Algorithm, Header, encode};
     use serde::Serialize;
+    use std::collections::HashMap;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -688,7 +672,10 @@ mod tests {
             Some("openid profile email offline_access")
         );
         assert_eq!(q.get("state").map(|s| s.as_str()), Some("state123"));
-        assert_eq!(q.get("code_challenge").map(|s| s.as_str()), Some("challenge_abc"));
+        assert_eq!(
+            q.get("code_challenge").map(|s| s.as_str()),
+            Some("challenge_abc")
+        );
         assert_eq!(
             q.get("code_challenge_method").map(|s| s.as_str()),
             Some("S256")
@@ -720,7 +707,10 @@ mod tests {
         assert_eq!(normalize_tenant(Some("")), "common");
         assert_eq!(normalize_tenant(Some("  ")), "common");
         // trailing slash stripped
-        assert_eq!(normalize_tenant(Some("contoso.onmicrosoft.com/")), "contoso.onmicrosoft.com");
+        assert_eq!(
+            normalize_tenant(Some("contoso.onmicrosoft.com/")),
+            "contoso.onmicrosoft.com"
+        );
         assert_eq!(normalize_tenant(Some("organizations")), "organizations");
     }
 
@@ -752,7 +742,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let discovery_url = format!("{}/tenant/v2.0/.well-known/openid-configuration", server.uri());
+        let discovery_url = format!(
+            "{}/tenant/v2.0/.well-known/openid-configuration",
+            server.uri()
+        );
         let (auth, token, jwks) = MicrosoftProvider::discover_endpoints_from_url(
             &reqwest::Client::new(),
             &discovery_url,
@@ -774,16 +767,28 @@ mod tests {
             .mount(&server)
             .await;
 
-        let discovery_url = format!("{}/tenant/v2.0/.well-known/openid-configuration", server.uri());
+        let discovery_url = format!(
+            "{}/tenant/v2.0/.well-known/openid-configuration",
+            server.uri()
+        );
         let (auth, token, jwks) = MicrosoftProvider::discover_endpoints_from_url(
             &reqwest::Client::new(),
             &discovery_url,
             "contoso",
         )
         .await;
-        assert_eq!(auth, "https://login.microsoftonline.com/contoso/oauth2/v2.0/authorize");
-        assert_eq!(token, "https://login.microsoftonline.com/contoso/oauth2/v2.0/token");
-        assert_eq!(jwks, "https://login.microsoftonline.com/contoso/discovery/v2.0/keys");
+        assert_eq!(
+            auth,
+            "https://login.microsoftonline.com/contoso/oauth2/v2.0/authorize"
+        );
+        assert_eq!(
+            token,
+            "https://login.microsoftonline.com/contoso/oauth2/v2.0/token"
+        );
+        assert_eq!(
+            jwks,
+            "https://login.microsoftonline.com/contoso/discovery/v2.0/keys"
+        );
     }
 
     #[tokio::test]
@@ -791,9 +796,18 @@ mod tests {
         // No server running → connection refused → static fallback.
         let (auth, token, jwks) =
             MicrosoftProvider::discover_endpoints(&reqwest::Client::new(), "contoso").await;
-        assert_eq!(auth, "https://login.microsoftonline.com/contoso/oauth2/v2.0/authorize");
-        assert_eq!(token, "https://login.microsoftonline.com/contoso/oauth2/v2.0/token");
-        assert_eq!(jwks, "https://login.microsoftonline.com/contoso/discovery/v2.0/keys");
+        assert_eq!(
+            auth,
+            "https://login.microsoftonline.com/contoso/oauth2/v2.0/authorize"
+        );
+        assert_eq!(
+            token,
+            "https://login.microsoftonline.com/contoso/oauth2/v2.0/token"
+        );
+        assert_eq!(
+            jwks,
+            "https://login.microsoftonline.com/contoso/discovery/v2.0/keys"
+        );
     }
 
     // ── Milestone 2: JWKS cache + RS256 verification ─────────────────────────

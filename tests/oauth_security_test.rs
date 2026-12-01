@@ -8,9 +8,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use chrono::Utc;
 use common::*;
 use metal_auth::{
-    AppleProvider, DiscordProvider, ErrorCode, FacebookProvider, GoogleProvider,
-    MicrosoftProvider, OAuthProvider, OAuthService, ProviderConfig, SessionService, User,
-    XProvider,
+    AppleProvider, DiscordProvider, ErrorCode, FacebookProvider, GoogleProvider, MicrosoftProvider,
+    OAuthProvider, OAuthService, ProviderConfig, SessionService, User, XProvider,
 };
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -1521,12 +1520,11 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
             .unwrap()
             .parse()
             .expect("uuid user_id");
-        let pw_hash: String =
-            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
-                .bind(uid)
-                .fetch_one(&app.pool)
-                .await
-                .unwrap();
+        let pw_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(uid)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
         assert_eq!(pw_hash, "$unusable$oauth$");
         let linked: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider = $2 AND email = $3",

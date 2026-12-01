@@ -324,10 +324,10 @@ impl MicrosoftProvider {
         // Fast path: fresh cache hit under read lock.
         {
             let cache = self.cache.read().await;
-            if cache.is_fresh() {
-                if let Some(components) = cache.keys.get(kid) {
-                    return Ok(components.clone());
-                }
+            if cache.is_fresh()
+                && let Some(components) = cache.keys.get(kid)
+            {
+                return Ok(components.clone());
             }
         }
 
@@ -336,10 +336,10 @@ impl MicrosoftProvider {
 
         {
             let cache = self.cache.read().await;
-            if cache.is_fresh() {
-                if let Some(components) = cache.keys.get(kid) {
-                    return Ok(components.clone());
-                }
+            if cache.is_fresh()
+                && let Some(components) = cache.keys.get(kid)
+            {
+                return Ok(components.clone());
             }
             if cache.refresh_cooled_down() {
                 return Err(AppError::OAuthIDTokenInvalid);
@@ -408,10 +408,9 @@ impl MicrosoftProvider {
         if tenant_mode != "common"
             && tenant_mode != "organizations"
             && tenant_mode != "consumers"
+            && !tid.eq_ignore_ascii_case(tenant_mode)
         {
-            if !tid.eq_ignore_ascii_case(tenant_mode) {
-                return Err(AppError::OAuthTenantInvalid);
-            }
+            return Err(AppError::OAuthTenantInvalid);
         }
 
         // Organizations mode: reject personal Microsoft accounts.

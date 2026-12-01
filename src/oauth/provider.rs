@@ -268,8 +268,8 @@ pub fn token_from_raw(raw: HashMap<String, serde_json::Value>) -> TokenResponse 
     }
 }
 
-/// Instantiates a concrete OAuth provider for the Big 3; the four deferred slugs are
-/// registry-accepted but have no adapter yet, so they report NotFound until it lands.
+/// Instantiates a concrete OAuth provider for supported adapters; deferred slugs are
+/// registry-accepted but have no adapter yet, so they report NotFound until implemented.
 /// Unknown providers return AppError::OAuthProviderNotFound.
 pub fn create_provider(
     id: &str,
@@ -289,8 +289,11 @@ pub fn create_provider(
         "apple" => Ok(Arc::new(crate::oauth::apple::AppleProvider::new(
             cfg, client,
         )?)),
+        "microsoft" => Ok(Arc::new(crate::oauth::microsoft::MicrosoftProvider::new(
+            cfg, client,
+        )?)),
         // Registry-accepted, adapter pending: reject loudly rather than falling through.
-        "microsoft" | "discord" | "facebook" | "x" => Err(AppError::OAuthProviderNotFound),
+        "discord" | "facebook" | "x" => Err(AppError::OAuthProviderNotFound),
         _ => Err(AppError::OAuthProviderNotFound),
     }
 }
@@ -340,8 +343,11 @@ mod tests {
         let github = create_provider("github", &cfg, client.clone()).unwrap();
         assert_eq!(github.id(), "github");
 
-        let apple = create_provider("apple", &cfg, client).unwrap();
+        let apple = create_provider("apple", &cfg, client.clone()).unwrap();
         assert_eq!(apple.id(), "apple");
+
+        let microsoft = create_provider("microsoft", &cfg, client).unwrap();
+        assert_eq!(microsoft.id(), "microsoft");
     }
 
     #[test]
@@ -384,7 +390,7 @@ mod tests {
                 "config env parsing has no provider entry for {slug}"
             );
             match *slug {
-                "google" | "github" | "apple" => {
+                "google" | "github" | "apple" | "microsoft" => {
                     let provider = create_provider(slug, &provider_cfg, client.clone())
                         .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
                     assert_eq!(provider.id(), *slug);

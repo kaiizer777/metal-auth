@@ -8,7 +8,7 @@ use crate::config::ProviderConfig;
 use crate::error::AppError;
 use crate::oauth::provider::{
     OAuthProvider, TokenResponse, USER_AGENT, UserInfo, authorize_url, parse_endpoint,
-    read_json_limited, scopes_or_default, token_exchange_params, token_from_raw,
+    read_json_limited, token_exchange_params, token_from_raw,
 };
 
 pub const DISCORD_AUTH_ENDPOINT: &str = "https://discord.com/api/oauth2/authorize";
@@ -16,7 +16,8 @@ pub const DISCORD_TOKEN_ENDPOINT: &str = "https://discord.com/api/oauth2/token";
 pub const DISCORD_USER_ENDPOINT: &str = "https://discord.com/api/users/@me";
 
 const ID: &str = "discord";
-const DEFAULT_SCOPES: &[&str] = &["identify", "email"];
+const EMAIL_SCOPE: &str = "email";
+const DEFAULT_SCOPES: &[&str] = &["identify", EMAIL_SCOPE];
 
 #[derive(Debug, Deserialize)]
 struct DiscordUser {
@@ -126,6 +127,19 @@ fn discord_avatar_url(
     })
 }
 
+/// Discord `fetch_user_info` requires a verified email; append `email` when custom scopes omit it.
+fn discord_scopes(configured: &[String]) -> String {
+    if configured.is_empty() {
+        return DEFAULT_SCOPES.join(" ");
+    }
+
+    let mut scopes = configured.to_vec();
+    if !scopes.iter().any(|scope| scope == EMAIL_SCOPE) {
+        scopes.push(EMAIL_SCOPE.to_string());
+    }
+    scopes.join(" ")
+}
+
 #[async_trait]
 impl OAuthProvider for DiscordProvider {
     fn id(&self) -> &'static str {
@@ -133,7 +147,7 @@ impl OAuthProvider for DiscordProvider {
     }
 
     fn auth_url(&self, state: &str, code_challenge: &str) -> String {
-        let scope = scopes_or_default(&self.cfg.scopes, DEFAULT_SCOPES);
+        let scope = discord_scopes(&self.cfg.scopes);
 
         let params = [
             ("response_type", "code"),
@@ -302,7 +316,10 @@ mod tests {
         let p_custom = DiscordProvider::new(&custom_cfg, reqwest::Client::new()).unwrap();
         let custom_url = reqwest::Url::parse(&p_custom.auth_url("s", "c")).unwrap();
         let custom_q: HashMap<_, _> = custom_url.query_pairs().into_owned().collect();
-        assert_eq!(custom_q.get("scope").map(String::as_str), Some("identify"));
+        assert_eq!(
+            custom_q.get("scope").map(String::as_str),
+            Some("identify email")
+        );
     }
 
     #[test]

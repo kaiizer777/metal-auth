@@ -169,9 +169,10 @@ impl FacebookProvider {
     async fn verify_debug_token(&self, access_token: &str) -> Result<(), AppError> {
         let mut url = parse_endpoint(&self.debug_token_url)
             .map_err(|_| AppError::OAuthTokenExchangeFailed)?;
+        let app_access_token = format!("{}|{}", self.cfg.client_id, self.cfg.client_secret);
         let proof = if self.appsecret_proof_enabled() {
             Some(
-                compute_appsecret_proof(access_token, &self.cfg.client_secret)
+                compute_appsecret_proof(&app_access_token, &self.cfg.client_secret)
                     .map_err(|_| AppError::OAuthTokenExchangeFailed)?,
             )
         } else {
@@ -181,7 +182,7 @@ impl FacebookProvider {
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("input_token", access_token);
-            pairs.append_pair("access_token", access_token);
+            pairs.append_pair("access_token", &app_access_token);
             if let Some(ref proof) = proof {
                 pairs.append_pair("appsecret_proof", proof);
             }
@@ -295,6 +296,7 @@ impl OAuthProvider for FacebookProvider {
         }
 
         let email = profile.email.filter(|e| !e.trim().is_empty());
+        // Graph API /me has no email_verified field and only returns the primary verified email.
         let email_verified = email.is_some();
         let name = profile.name.filter(|n| !n.trim().is_empty());
         let avatar_url = profile
@@ -503,7 +505,9 @@ mod tests {
 
         let server = MockServer::start().await;
         let cfg = test_cfg();
-        let expected_proof = compute_appsecret_proof("fb_tok_123", &cfg.client_secret).unwrap();
+        let app_access_token = format!("{}|{}", cfg.client_id, cfg.client_secret);
+        let expected_proof =
+            compute_appsecret_proof(&app_access_token, &cfg.client_secret).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/v19.0/oauth/access_token"))
@@ -518,7 +522,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v19.0/debug_token"))
             .and(query_param("input_token", "fb_tok_123"))
-            .and(query_param("access_token", "fb_tok_123"))
+            .and(query_param("access_token", app_access_token.as_str()))
             .and(query_param("appsecret_proof", expected_proof.as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": {

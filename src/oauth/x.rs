@@ -13,11 +13,10 @@ use crate::oauth::provider::{
 
 pub const X_AUTH_ENDPOINT: &str = "https://twitter.com/i/oauth2/authorize";
 pub const X_TOKEN_ENDPOINT: &str = "https://api.twitter.com/2/oauth2/token";
-pub const X_USER_ENDPOINT: &str =
-    "https://api.twitter.com/2/users/me?user.fields=id,name,username,profile_image_url";
+pub const X_USER_ENDPOINT: &str = "https://api.twitter.com/2/users/me?user.fields=id,name,username,profile_image_url,confirmed_email";
 
 const ID: &str = "x";
-const DEFAULT_SCOPES: &[&str] = &["tweet.read", "users.read", "offline.access"];
+const DEFAULT_SCOPES: &[&str] = &["tweet.read", "users.read", "users.email", "offline.access"];
 
 #[derive(Debug, Deserialize)]
 struct XUserResponse {
@@ -261,7 +260,7 @@ mod tests {
         );
         assert_eq!(
             q.get("scope").map(String::as_str),
-            Some("tweet.read users.read offline.access")
+            Some("tweet.read users.read users.email offline.access")
         );
         assert_eq!(q.get("state").map(String::as_str), Some("state123"));
         assert_eq!(

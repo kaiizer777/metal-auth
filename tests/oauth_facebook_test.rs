@@ -103,7 +103,9 @@ async fn exchange_code_verifies_debug_token_with_appsecret_proof_for_string_and_
         let server = MockServer::start().await;
         let cfg = base_config();
         let access_token = "fb-access-token";
-        let expected_proof = compute_appsecret_proof(access_token, &cfg.client_secret).unwrap();
+        let app_access_token = format!("{}|{}", cfg.client_id, cfg.client_secret);
+        let expected_proof =
+            compute_appsecret_proof(&app_access_token, &cfg.client_secret).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/v19.0/oauth/access_token"))
@@ -118,7 +120,7 @@ async fn exchange_code_verifies_debug_token_with_appsecret_proof_for_string_and_
         Mock::given(method("GET"))
             .and(path("/v19.0/debug_token"))
             .and(query_param("input_token", access_token))
-            .and(query_param("access_token", access_token))
+            .and(query_param("access_token", app_access_token.as_str()))
             .and(query_param("appsecret_proof", expected_proof.as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": {

@@ -61,7 +61,7 @@ fn auth_url_includes_pkce_state_and_scopes() {
     );
     assert_eq!(
         query.get("scope").map(String::as_str),
-        Some("tweet.read users.read offline.access")
+        Some("tweet.read users.read users.email offline.access")
     );
     assert_eq!(query.get("state").map(String::as_str), Some("x-state"));
     assert_eq!(

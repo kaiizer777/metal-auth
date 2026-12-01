@@ -93,7 +93,7 @@ fn auth_url_includes_pkce_state_and_scopes() {
     let custom_q: HashMap<_, _> = custom_url.query_pairs().into_owned().collect();
     assert_eq!(
         custom_q.get("scope").map(String::as_str),
-        Some("identify guilds")
+        Some("identify guilds email")
     );
 }
 

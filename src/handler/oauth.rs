@@ -155,6 +155,11 @@ fn check_redirect_url(redirect_url: Option<String>) -> Result<Option<String>, Ap
     }
 }
 
+fn oauth_rate_limit_key(headers: &HeaderMap, provider: &str, op: &str) -> String {
+    let ip = untrusted_client_ip(headers).unwrap_or("127.0.0.1");
+    rate_limit_key(&format!("oauth:{op}:{provider}"), ip)
+}
+
 fn check_oauth_rate_limit(
     state: &AppState,
     headers: &HeaderMap,
@@ -164,9 +169,26 @@ fn check_oauth_rate_limit(
     if !state.config.rate_limit.enabled {
         return Ok(());
     }
-    let ip = untrusted_client_ip(headers).unwrap_or("127.0.0.1");
-    let key = rate_limit_key(&format!("oauth:{op}:{provider}"), ip);
+    let key = oauth_rate_limit_key(headers, provider, op);
     state.rate_limiter.check_rate_limit(&key)
+}
+
+fn enforce_oauth_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    provider: &str,
+    op: &str,
+) -> Result<(), Response> {
+    if let Err(err) = check_oauth_rate_limit(state, headers, provider, op) {
+        let key = oauth_rate_limit_key(headers, provider, op);
+        let mut resp = oauth_error_response(state, provider, err);
+        if let Some(secs) = state.rate_limiter.remaining_cooldown(&key) {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        }
+        return Err(resp);
+    }
+    Ok(())
 }
 
 fn wants_oauth_bearer(headers: &HeaderMap, query_type: Option<&str>) -> bool {
@@ -213,8 +235,8 @@ pub async fn oauth_initiate(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Err(e) = check_oauth_rate_limit(&state, &headers, &provider, "initiate") {
-        return oauth_error_response(&state, &provider, e);
+    if let Err(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
+        return resp;
     }
 
     let redirect_url = match check_redirect_url(query.redirect_url) {
@@ -251,8 +273,8 @@ pub async fn oauth_link_initiate(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Err(e) = check_oauth_rate_limit(&state, &headers, &provider, "initiate") {
-        return oauth_error_response(&state, &provider, e);
+    if let Err(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
+        return resp;
     }
 
     let redirect_url = match check_redirect_url(query.redirect_url) {
@@ -348,8 +370,8 @@ async fn handle_callback_internal(
         return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Err(e) = check_oauth_rate_limit(state, headers, provider, "callback") {
-        return oauth_error_response(state, provider, e);
+    if let Err(resp) = enforce_oauth_rate_limit(state, headers, provider, "callback") {
+        return resp;
     }
 
     let client_ip = untrusted_client_ip(headers);
@@ -516,8 +538,8 @@ pub async fn link_account(
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
-    if let Err(e) = check_oauth_rate_limit(&state, &headers, &provider, "link") {
-        return oauth_error_response(&state, &provider, e);
+    if let Err(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "link") {
+        return resp;
     }
     let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let account = match state

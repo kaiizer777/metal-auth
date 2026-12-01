@@ -181,7 +181,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
         .await
         .map_err(AppError::from)?;
 
-    // 6. oauth_accounts: unique (provider_id, provider_user_id), unique (user_id, provider_id), user_id, email
+    // 6. oauth_accounts: unique (provider_id, provider_user_id), unique (user_id, provider_id), user_id
     db.collection::<bson::Document>(OAUTH_ACCOUNTS_COLLECTION)
         .create_indexes(oauth_account_indexes())
         .await

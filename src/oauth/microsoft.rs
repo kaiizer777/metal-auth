@@ -202,53 +202,33 @@ impl MicrosoftProvider {
         )
     }
 
-    /// Performs OIDC discovery against `discovery_url` with a 5-second timeout, returning static fallback endpoints on any failure.
-    async fn discover_oidc_from_url(
+    /// Fetches and validates the OIDC discovery document with a 5-second timeout.
+    async fn fetch_oidc_discovery(
         client: &reqwest::Client,
         discovery_url: &str,
-        tenant: &str,
-    ) -> (String, String, String, Option<String>) {
+    ) -> Option<OidcDiscovery> {
         let discovery_client = reqwest::Client::builder()
             .timeout(DISCOVERY_TIMEOUT)
             .build()
             .unwrap_or_else(|_| client.clone());
 
-        let result = async {
-            let resp = discovery_client
-                .get(discovery_url)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let doc = read_json_limited::<OidcDiscovery>(resp).await.ok()?;
-            if doc.authorization_endpoint.trim().is_empty()
-                || doc.token_endpoint.trim().is_empty()
-                || doc.jwks_uri.trim().is_empty()
-            {
-                return None;
-            }
-            Some(doc)
+        let resp = discovery_client
+            .get(discovery_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
         }
-        .await;
-
-        match result {
-            Some(doc) => {
-                let guid = extract_tenant_guid_from_issuer(doc.issuer.as_deref());
-                (
-                    doc.authorization_endpoint,
-                    doc.token_endpoint,
-                    doc.jwks_uri,
-                    guid,
-                )
-            }
-            None => {
-                let (a, t, j) = Self::static_endpoints(tenant);
-                (a, t, j, None)
-            }
+        let doc = read_json_limited::<OidcDiscovery>(resp).await.ok()?;
+        if doc.authorization_endpoint.trim().is_empty()
+            || doc.token_endpoint.trim().is_empty()
+            || doc.jwks_uri.trim().is_empty()
+        {
+            return None;
         }
+        Some(doc)
     }
 
     #[cfg(test)]
@@ -257,8 +237,10 @@ impl MicrosoftProvider {
         discovery_url: &str,
         tenant: &str,
     ) -> (String, String, String) {
-        let (a, t, j, _) = Self::discover_oidc_from_url(client, discovery_url, tenant).await;
-        (a, t, j)
+        match Self::fetch_oidc_discovery(client, discovery_url).await {
+            Some(doc) => (doc.authorization_endpoint, doc.token_endpoint, doc.jwks_uri),
+            None => Self::static_endpoints(tenant),
+        }
     }
 
     /// Performs OIDC discovery with a 5-second timeout, returning static fallback endpoints on any failure.
@@ -278,20 +260,24 @@ impl MicrosoftProvider {
         {
             return None;
         }
-        let discovered = self
-            .discovered
-            .get_or_init(|| async {
-                let (_, token_url, jwks_url, tenant_guid) =
-                    Self::discover_oidc_from_url(&self.client, &self.discovery_url, &self.tenant)
-                        .await;
-                DiscoveredOidc {
-                    token_url,
-                    jwks_url,
-                    tenant_guid,
+        self.discovered
+            .get_or_try_init(|| async {
+                let doc = Self::fetch_oidc_discovery(&self.client, &self.discovery_url)
+                    .await
+                    .ok_or(())?;
+                let tenant_guid = extract_tenant_guid_from_issuer(doc.issuer.as_deref());
+                // Domain-alias tenants require a resolved GUID to validate `tid`; retry if missing.
+                if is_domain_alias_tenant(&self.tenant) && tenant_guid.is_none() {
+                    return Err(());
                 }
+                Ok(DiscoveredOidc {
+                    token_url: doc.token_endpoint,
+                    jwks_url: doc.jwks_uri,
+                    tenant_guid,
+                })
             })
-            .await;
-        Some(discovered)
+            .await
+            .ok()
     }
 
     async fn effective_token_url(&self) -> String {
@@ -1740,5 +1726,60 @@ mod tests {
             p.validate_tenant(&mismatched_claims, resolved),
             Err(AppError::OAuthTenantInvalid)
         ));
+    }
+
+    #[tokio::test]
+    async fn domain_alias_tenant_retries_discovery_after_transient_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/contoso.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+            ))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/contoso.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/auth", server.uri()),
+                "token_endpoint": format!("{}/token", server.uri()),
+                "jwks_uri": format!("{}/keys", server.uri()),
+                "issuer": format!("https://login.microsoftonline.com/{TEST_TENANT_GUID}/v2.0")
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = test_ms_config();
+        cfg.tenant_id = Some("contoso.onmicrosoft.com".into());
+        let mut p = MicrosoftProvider::with_endpoints(
+            &cfg,
+            reqwest::Client::new(),
+            format!("{}/auth", server.uri()),
+            format!("{}/token", server.uri()),
+            format!("{}/keys", server.uri()),
+        )
+        .unwrap();
+        p.discovery_url = format!(
+            "{}/contoso.onmicrosoft.com/v2.0/.well-known/openid-configuration",
+            server.uri()
+        );
+
+        // First call hits 500 and must not permanently cache tenant_guid = None.
+        let first = p
+            .ensure_discovered()
+            .await
+            .and_then(|d| d.tenant_guid.as_deref());
+        assert_eq!(first, None);
+
+        // Second call retries discovery and resolves the tenant GUID.
+        let second = p
+            .ensure_discovered()
+            .await
+            .and_then(|d| d.tenant_guid.as_deref());
+        assert_eq!(second, Some(TEST_TENANT_GUID));
     }
 }

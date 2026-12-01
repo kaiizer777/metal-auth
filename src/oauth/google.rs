@@ -45,10 +45,14 @@ impl GoogleProvider {
         token_url: String,
         userinfo_url: String,
     ) -> Result<Self, AppError> {
+        let parsed_auth = parse_endpoint(&auth_url)?;
+        parse_endpoint(&token_url)?;
+        parse_endpoint(&userinfo_url)?;
+
         Ok(Self {
             cfg: cfg.clone(),
             client,
-            auth_url: parse_endpoint(&auth_url)?,
+            auth_url: parsed_auth,
             token_url,
             userinfo_url,
         })
@@ -58,9 +62,18 @@ impl GoogleProvider {
         Self::build(
             cfg,
             client,
-            GOOGLE_AUTH_ENDPOINT.to_string(),
-            GOOGLE_TOKEN_ENDPOINT.to_string(),
-            GOOGLE_USERINFO_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(GOOGLE_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(GOOGLE_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.userinfo_url
+                .as_deref()
+                .unwrap_or(GOOGLE_USERINFO_ENDPOINT)
+                .to_string(),
         )
     }
 
@@ -138,8 +151,8 @@ impl OAuthProvider for GoogleProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let email = profile.email.unwrap_or_default();
-        let verified = profile.email_verified.unwrap_or(false) && !email.trim().is_empty();
+        let email = profile.email.filter(|e| !e.trim().is_empty());
+        let verified = profile.email_verified.unwrap_or(false) && email.is_some();
 
         Ok(UserInfo {
             provider_id: ID.to_string(),
@@ -169,6 +182,7 @@ mod tests {
             team_id: None,
             key_id: None,
             private_key: None,
+            ..Default::default()
         }
     }
 
@@ -266,7 +280,7 @@ mod tests {
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_id, "google");
         assert_eq!(user.provider_user_id, "10492837491823749");
-        assert_eq!(user.email, "user@example.com");
+        assert_eq!(user.email.as_deref(), Some("user@example.com"));
         assert!(user.email_verified);
         assert_eq!(user.name.as_deref(), Some("Jane Doe"));
         assert_eq!(
@@ -456,7 +470,7 @@ mod tests {
 
         let user = p_unverified.fetch_user_info(&dummy_tok).await.unwrap();
         assert_eq!(user.provider_user_id, "123");
-        assert_eq!(user.email, "u@example.com");
+        assert_eq!(user.email.as_deref(), Some("u@example.com"));
         assert!(!user.email_verified);
 
         // 7. Empty or missing email surfaces email_verified: false even if claim is true
@@ -480,7 +494,37 @@ mod tests {
         .unwrap();
 
         let user_empty = p_empty_email.fetch_user_info(&dummy_tok).await.unwrap();
-        assert_eq!(user_empty.email, "");
+        assert_eq!(user_empty.email, None);
         assert!(!user_empty.email_verified);
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_google_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.userinfo_url = Some("https://override.test/userinfo".into());
+
+        let p = GoogleProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.userinfo_url, "https://override.test/userinfo");
+    }
+
+    #[test]
+    fn rejects_malformed_token_and_userinfo_endpoints() {
+        let mut bad_token_cfg = test_google_config();
+        bad_token_cfg.token_url = Some("not-a-valid-url".into());
+        assert!(matches!(
+            GoogleProvider::new(&bad_token_cfg, reqwest::Client::new()),
+            Err(AppError::OAuthProviderError)
+        ));
+
+        let mut bad_user_cfg = test_google_config();
+        bad_user_cfg.userinfo_url = Some("not-a-valid-url".into());
+        assert!(matches!(
+            GoogleProvider::new(&bad_user_cfg, reqwest::Client::new()),
+            Err(AppError::OAuthProviderError)
+        ));
     }
 }

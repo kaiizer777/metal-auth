@@ -18,7 +18,7 @@ pub const USER_AGENT: &str = "metal-auth";
 pub struct UserInfo {
     pub provider_id: String,
     pub provider_user_id: String,
-    pub email: String,
+    pub email: Option<String>,
     pub email_verified: bool,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -170,6 +170,27 @@ pub async fn read_json_limited<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|_| AppError::OAuthProviderError)
 }
 
+fn parse_retry_after(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Maps non-2xx OAuth provider responses, preserving `Retry-After` on 429.
+pub(crate) fn map_http_status(resp: &reqwest::Response) -> Result<(), AppError> {
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(AppError::OAuthRateLimitExceeded {
+            retry_after: parse_retry_after(resp),
+        });
+    }
+    if !status.is_success() {
+        return Err(AppError::OAuthProviderError);
+    }
+    Ok(())
+}
+
 /// GETs `url`, attaching a bearer token when supplied, and parses the JSON body under the 1 MiB cap.
 pub(crate) async fn get_json_limited<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
@@ -190,9 +211,7 @@ pub(crate) async fn get_json_limited<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|_| AppError::OAuthProviderError)?;
 
-    if !resp.status().is_success() {
-        return Err(AppError::OAuthProviderError);
-    }
+    map_http_status(&resp)?;
 
     read_json_limited(resp).await
 }
@@ -206,14 +225,13 @@ pub async fn post_token_form(
     let resp = client
         .post(endpoint)
         .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .form(params)
         .send()
         .await
         .map_err(|_| AppError::OAuthProviderError)?;
 
-    if !resp.status().is_success() {
-        return Err(AppError::OAuthProviderError);
-    }
+    map_http_status(&resp)?;
 
     let raw: HashMap<String, serde_json::Value> = read_json_limited(resp).await?;
 
@@ -268,8 +286,8 @@ pub fn token_from_raw(raw: HashMap<String, serde_json::Value>) -> TokenResponse 
     }
 }
 
-/// Instantiates a concrete OAuth provider strictly matching the locked Big 3.
-/// Deferred (e.g. "microsoft", "discord") or unknown providers return AppError::OAuthProviderNotFound.
+/// Instantiates a concrete OAuth provider for supported adapters.
+/// Unknown or disabled providers return AppError::OAuthProviderNotFound.
 pub fn create_provider(
     id: &str,
     cfg: &ProviderConfig,
@@ -288,6 +306,16 @@ pub fn create_provider(
         "apple" => Ok(Arc::new(crate::oauth::apple::AppleProvider::new(
             cfg, client,
         )?)),
+        "microsoft" => Ok(Arc::new(crate::oauth::microsoft::MicrosoftProvider::new(
+            cfg, client,
+        )?)),
+        "discord" => Ok(Arc::new(crate::oauth::discord::DiscordProvider::new(
+            cfg, client,
+        )?)),
+        "facebook" => Ok(Arc::new(crate::oauth::facebook::FacebookProvider::new(
+            cfg, client,
+        )?)),
+        "x" => Ok(Arc::new(crate::oauth::x::XProvider::new(cfg, client)?)),
         _ => Err(AppError::OAuthProviderNotFound),
     }
 }
@@ -306,12 +334,24 @@ mod tests {
             team_id: None,
             key_id: None,
             private_key: None,
+            ..Default::default()
         }
     }
 
     #[test]
     fn test_supported_providers_constant() {
-        assert_eq!(SUPPORTED_PROVIDERS, &["google", "github", "apple"]);
+        assert_eq!(
+            SUPPORTED_PROVIDERS,
+            &[
+                "google",
+                "github",
+                "apple",
+                "microsoft",
+                "discord",
+                "facebook",
+                "x"
+            ]
+        );
     }
 
     #[test]
@@ -325,8 +365,24 @@ mod tests {
         let github = create_provider("github", &cfg, client.clone()).unwrap();
         assert_eq!(github.id(), "github");
 
-        let apple = create_provider("apple", &cfg, client).unwrap();
+        let apple = create_provider("apple", &cfg, client.clone()).unwrap();
         assert_eq!(apple.id(), "apple");
+
+        let mut ms_cfg = cfg.clone();
+        ms_cfg.auth_url = Some("https://login.example.com/oauth2/v2.0/authorize".to_string());
+        ms_cfg.token_url = Some("https://login.example.com/oauth2/v2.0/token".to_string());
+        ms_cfg.jwks_url = Some("https://login.example.com/discovery/v2.0/keys".to_string());
+        let microsoft = create_provider("microsoft", &ms_cfg, client.clone()).unwrap();
+        assert_eq!(microsoft.id(), "microsoft");
+
+        let discord = create_provider("discord", &cfg, client.clone()).unwrap();
+        assert_eq!(discord.id(), "discord");
+
+        let facebook = create_provider("facebook", &cfg, client.clone()).unwrap();
+        assert_eq!(facebook.id(), "facebook");
+
+        let x = create_provider("x", &cfg, client).unwrap();
+        assert_eq!(x.id(), "x");
     }
 
     #[test]
@@ -334,8 +390,10 @@ mod tests {
         let client = reqwest::Client::new();
         let cfg = test_provider_cfg(false);
 
-        let err = create_provider("google", &cfg, client).unwrap_err();
-        assert!(matches!(err, AppError::OAuthProviderNotFound));
+        for slug in &["google", "discord", "x"] {
+            let err = create_provider(slug, &cfg, client.clone()).unwrap_err();
+            assert!(matches!(err, AppError::OAuthProviderNotFound));
+        }
     }
 
     #[test]
@@ -343,7 +401,7 @@ mod tests {
         let client = reqwest::Client::new();
         let cfg = test_provider_cfg(true);
 
-        for unknown in &["microsoft", "discord", "facebook", "unknown", ""] {
+        for unknown in &["unknown", "", "GOOGLE", " google"] {
             let err = create_provider(unknown, &cfg, client.clone()).unwrap_err();
             assert!(matches!(err, AppError::OAuthProviderNotFound));
         }
@@ -368,7 +426,16 @@ mod tests {
                 config.oauth.providers.contains_key(*slug),
                 "config env parsing has no provider entry for {slug}"
             );
-            let provider = create_provider(slug, &provider_cfg, client.clone())
+            let mut slug_cfg = provider_cfg.clone();
+            if *slug == "microsoft" {
+                slug_cfg.auth_url =
+                    Some("https://login.example.com/oauth2/v2.0/authorize".to_string());
+                slug_cfg.token_url =
+                    Some("https://login.example.com/oauth2/v2.0/token".to_string());
+                slug_cfg.jwks_url =
+                    Some("https://login.example.com/discovery/v2.0/keys".to_string());
+            }
+            let provider = create_provider(slug, &slug_cfg, client.clone())
                 .unwrap_or_else(|e| panic!("provider factory rejects {slug}: {e:?}"));
             assert_eq!(provider.id(), *slug);
         }
@@ -519,5 +586,55 @@ mod tests {
             accepted.expect("null error is not a failure").access_token,
             "tok_ok"
         );
+    }
+
+    #[tokio::test]
+    async fn test_map_http_status_preserves_retry_after_on_429() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/429-numeric"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/429-non-numeric"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let err_num: Result<serde_json::Value, AppError> = get_json_limited(
+            &client,
+            &format!("{}/429-numeric", server.uri()),
+            "application/json",
+            None,
+        )
+        .await;
+        assert!(matches!(
+            err_num,
+            Err(AppError::OAuthRateLimitExceeded {
+                retry_after: Some(30)
+            })
+        ));
+
+        let err_date: Result<serde_json::Value, AppError> = get_json_limited(
+            &client,
+            &format!("{}/429-non-numeric", server.uri()),
+            "application/json",
+            None,
+        )
+        .await;
+        assert!(matches!(
+            err_date,
+            Err(AppError::OAuthRateLimitExceeded { retry_after: None })
+        ));
     }
 }

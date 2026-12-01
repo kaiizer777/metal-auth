@@ -115,9 +115,18 @@ impl AppleProvider {
         Self::build(
             cfg,
             client,
-            APPLE_AUTH_ENDPOINT.to_string(),
-            APPLE_TOKEN_ENDPOINT.to_string(),
-            APPLE_JWKS_ENDPOINT.to_string(),
+            cfg.auth_url
+                .as_deref()
+                .unwrap_or(APPLE_AUTH_ENDPOINT)
+                .to_string(),
+            cfg.token_url
+                .as_deref()
+                .unwrap_or(APPLE_TOKEN_ENDPOINT)
+                .to_string(),
+            cfg.jwks_url
+                .as_deref()
+                .unwrap_or(APPLE_JWKS_ENDPOINT)
+                .to_string(),
         )
     }
 
@@ -346,9 +355,9 @@ impl OAuthProvider for AppleProvider {
             return Err(AppError::OAuthProviderError);
         }
 
-        let email = token_data.claims.email.unwrap_or_default();
-        let verified = normalize_email_verified(token_data.claims.email_verified.as_ref())
-            && !email.trim().is_empty();
+        let email = token_data.claims.email.filter(|e| !e.trim().is_empty());
+        let verified =
+            normalize_email_verified(token_data.claims.email_verified.as_ref()) && email.is_some();
 
         Ok(UserInfo {
             provider_id: ID.to_string(),
@@ -385,6 +394,7 @@ mod tests {
             team_id: Some("TEAM123456".to_string()),
             key_id: Some("KEY1234567".to_string()),
             private_key: Some(TEST_EC_PEM.to_string()),
+            ..Default::default()
         }
     }
 
@@ -604,7 +614,7 @@ mod tests {
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_id, "apple");
         assert_eq!(user.provider_user_id, "apple-sub-123");
-        assert_eq!(user.email, "user@privaterelay.appleid.com");
+        assert_eq!(user.email.as_deref(), Some("user@privaterelay.appleid.com"));
         assert!(user.email_verified);
     }
 
@@ -742,7 +752,7 @@ mod tests {
 
         let user = p.fetch_user_info(&tok).await.unwrap();
         assert_eq!(user.provider_user_id, "sub-rotated");
-        assert_eq!(user.email, "rotated@example.com");
+        assert_eq!(user.email.as_deref(), Some("rotated@example.com"));
 
         // Immediately attempt with unknown kid-3: should fail fast under cooldown without flooding endpoint
         let claims_flood = MockClaims {
@@ -1059,5 +1069,28 @@ mod tests {
 
         assert!(res1.unwrap().is_ok());
         assert!(res2.unwrap().is_ok());
+    }
+
+    #[test]
+    fn new_honors_endpoint_overrides() {
+        let mut cfg = test_apple_config();
+        cfg.auth_url = Some("https://override.test/auth".into());
+        cfg.token_url = Some("https://override.test/token".into());
+        cfg.jwks_url = Some("https://override.test/jwks".into());
+
+        let p = AppleProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.auth_url.as_str(), "https://override.test/auth");
+        assert_eq!(p.token_url, "https://override.test/token");
+        assert_eq!(p.jwks_url, "https://override.test/jwks");
+    }
+
+    #[test]
+    fn new_ignores_userinfo_url_fallback_for_jwks() {
+        let mut cfg = test_apple_config();
+        cfg.jwks_url = None;
+        cfg.userinfo_url = Some("https://unused.test/userinfo".into());
+
+        let p = AppleProvider::new(&cfg, reqwest::Client::new()).unwrap();
+        assert_eq!(p.jwks_url, APPLE_JWKS_ENDPOINT);
     }
 }

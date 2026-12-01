@@ -1844,6 +1844,57 @@ async fn test_mongo_sessions_compound_index() {
 }
 
 #[tokio::test]
+async fn test_mongo_oauth_accounts_indexes() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_oauth_accounts_indexes: MONGO_URL not set");
+        return;
+    };
+
+    ensure_indexes(store.db())
+        .await
+        .expect("repeated ensure_indexes must remain idempotent");
+
+    let coll = store.db().collection::<bson::Document>("oauth_accounts");
+    let mut cursor = coll.list_indexes().await.expect("list indexes");
+    let mut indexes = std::collections::HashMap::new();
+    while cursor.advance().await.expect("advance cursor") {
+        let model = cursor
+            .deserialize_current()
+            .expect("deserialize index model");
+        if let Some(name) = model.options.as_ref().and_then(|o| o.name.clone()) {
+            indexes.insert(name, model);
+        }
+    }
+
+    let provider_user = indexes
+        .get("idx_oauth_provider_user_unique")
+        .expect("idx_oauth_provider_user_unique must exist");
+    assert_eq!(
+        provider_user.keys,
+        doc! { "provider_id": 1, "provider_user_id": 1 }
+    );
+    assert_eq!(
+        provider_user.options.as_ref().and_then(|o| o.unique),
+        Some(true)
+    );
+
+    let user_provider = indexes
+        .get("idx_oauth_user_provider_unique")
+        .expect("idx_oauth_user_provider_unique must exist");
+    assert_eq!(user_provider.keys, doc! { "user_id": 1, "provider_id": 1 });
+    assert_eq!(
+        user_provider.options.as_ref().and_then(|o| o.unique),
+        Some(true)
+    );
+
+    let user_id = indexes
+        .get("idx_oauth_user_id")
+        .expect("idx_oauth_user_id must exist");
+    assert_eq!(user_id.keys, doc! { "user_id": 1 });
+    assert_ne!(user_id.options.as_ref().and_then(|o| o.unique), Some(true));
+}
+
+#[tokio::test]
 async fn test_mongo_cascade_delete() {
     let Some(store) = get_test_mongo_store().await else {
         eprintln!("skipping test_mongo_cascade_delete: MONGO_URL not set");

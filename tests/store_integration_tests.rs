@@ -445,19 +445,38 @@ async fn assert_transaction_commit_and_rollback(store: &dyn DatabaseStore) {
 
 async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
     let email = format!("store_oauth_{}@example.com", Uuid::new_v4());
+    let raw_oauth_email = format!("  MixedCase_{}@Example.COM  ", Uuid::new_v4());
+    let expected_oauth_email = raw_oauth_email.trim().to_lowercase();
     let user = store
         .users()
         .create_user(&email, "hash")
         .await
         .expect("create user");
+    let other_user = store
+        .users()
+        .create_user(
+            &format!("store_oauth_other_{}@example.com", Uuid::new_v4()),
+            "hash",
+        )
+        .await
+        .expect("create other user");
+    let zero_link_user = store
+        .users()
+        .create_user(
+            &format!("store_oauth_zero_{}@example.com", Uuid::new_v4()),
+            "hash",
+        )
+        .await
+        .expect("create zero-link user");
 
     let p_uid = format!("uid_{}", Uuid::new_v4());
     let account = store
         .oauth()
-        .link_account(user.id, "google", &p_uid, &email)
+        .link_account(user.id, "google", &p_uid, &raw_oauth_email)
         .await
         .expect("link oauth account");
     assert_eq!(account.user_id, user.id);
+    assert_eq!(account.email, expected_oauth_email);
 
     let duplicate_err = store
         .oauth()
@@ -466,6 +485,16 @@ async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
         .unwrap_err();
     assert!(matches!(
         duplicate_err,
+        metal_auth::AppError::OAuthAccountLinkConflict
+    ));
+
+    let cross_user_err = store
+        .oauth()
+        .link_account(other_user.id, "google", &p_uid, &email)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        cross_user_err,
         metal_auth::AppError::OAuthAccountLinkConflict
     ));
 
@@ -483,6 +512,7 @@ async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
         .expect("get account")
         .expect("account exists");
     assert_eq!(fetched.id, account.id);
+    assert_eq!(fetched.email, expected_oauth_email);
 
     let listed = store
         .oauth()
@@ -506,11 +536,62 @@ async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
         .expect("get after unlink");
     assert!(after_unlink.is_none());
 
+    // Cascade delete: 0 linked accounts
+    assert!(
+        store
+            .users()
+            .delete_user(zero_link_user.id)
+            .await
+            .expect("delete user with 0 linked accounts")
+    );
+
+    // Cascade delete: N linked accounts
+    let p_uid_1 = format!("uid1_{}", Uuid::new_v4());
+    let p_uid_2 = format!("uid2_{}", Uuid::new_v4());
     store
-        .users()
-        .delete_user(user.id)
+        .oauth()
+        .link_account(user.id, "google", &p_uid_1, &email)
         .await
-        .expect("delete user");
+        .expect("link google for cascade");
+    store
+        .oauth()
+        .link_account(user.id, "github", &p_uid_2, &email)
+        .await
+        .expect("link github for cascade");
+
+    assert!(
+        store
+            .users()
+            .delete_user(user.id)
+            .await
+            .expect("delete user with N linked accounts")
+    );
+    assert!(
+        store
+            .oauth()
+            .get_account("google", &p_uid_1)
+            .await
+            .expect("get cascaded google")
+            .is_none()
+    );
+    assert!(
+        store
+            .oauth()
+            .get_account("github", &p_uid_2)
+            .await
+            .expect("get cascaded github")
+            .is_none()
+    );
+    assert!(
+        store
+            .oauth()
+            .list_accounts_for_user(user.id)
+            .await
+            .expect("list cascaded accounts")
+            .is_empty()
+    );
+
+    let _ = store.users().delete_user(other_user.id).await;
 }
 
 async fn assert_totp_upsert_enabled_row_rejected(store: &dyn DatabaseStore) {

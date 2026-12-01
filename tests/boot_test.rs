@@ -389,6 +389,7 @@ fn oauth_enabled_test_config() -> Config {
             team_id: None,
             key_id: None,
             private_key: None,
+            ..Default::default()
         },
     );
     cfg
@@ -583,6 +584,7 @@ async fn test_auth_boot_fails_fast_on_invalid_oauth_secret() {
             team_id: None,
             key_id: None,
             private_key: None,
+            ..Default::default()
         },
     );
 

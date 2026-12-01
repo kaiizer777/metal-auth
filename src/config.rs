@@ -782,6 +782,30 @@ impl Config {
                     "OAUTH_APPLE_CLIENT_SECRET",
                     "OAUTH_APPLE_REDIRECT_URI",
                 ),
+                "microsoft" => (
+                    "OAUTH_MICROSOFT_ENABLED",
+                    "OAUTH_MICROSOFT_CLIENT_ID",
+                    "OAUTH_MICROSOFT_CLIENT_SECRET",
+                    "OAUTH_MICROSOFT_REDIRECT_URI",
+                ),
+                "discord" => (
+                    "OAUTH_DISCORD_ENABLED",
+                    "OAUTH_DISCORD_CLIENT_ID",
+                    "OAUTH_DISCORD_CLIENT_SECRET",
+                    "OAUTH_DISCORD_REDIRECT_URI",
+                ),
+                "facebook" => (
+                    "OAUTH_FACEBOOK_ENABLED",
+                    "OAUTH_FACEBOOK_CLIENT_ID",
+                    "OAUTH_FACEBOOK_CLIENT_SECRET",
+                    "OAUTH_FACEBOOK_REDIRECT_URI",
+                ),
+                "x" => (
+                    "OAUTH_X_ENABLED",
+                    "OAUTH_X_CLIENT_ID",
+                    "OAUTH_X_CLIENT_SECRET",
+                    "OAUTH_X_REDIRECT_URI",
+                ),
                 _ => continue,
             };
             let enabled = lookup_env_or_default(&lookup, enabled_key, "false")?
@@ -802,6 +826,101 @@ impl Config {
             } else {
                 (None, None, None)
             };
+            let (tenant_id, allowed_tenants) = if *name == "microsoft" {
+                let tenant_id = lookup_env_or_default(&lookup, "OAUTH_MICROSOFT_TENANT_ID", "")?;
+                let allowed_tenants =
+                    lookup_env_or_default(&lookup, "OAUTH_MICROSOFT_ALLOWED_TENANTS", "")?;
+                let tenant_id = (!tenant_id.is_empty()).then_some(tenant_id);
+                let tenants: Vec<String> = allowed_tenants
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let allowed_tenants = (!tenants.is_empty()).then_some(tenants);
+                (tenant_id, allowed_tenants)
+            } else {
+                (None, None)
+            };
+            let appsecret_proof_enabled = if *name == "facebook" {
+                let mut proof_val =
+                    lookup_env_or_default(&lookup, "OAUTH_FACEBOOK_APPSECRET_PROOF_ENABLED", "")?;
+                if proof_val.is_empty() {
+                    proof_val =
+                        lookup_env_or_default(&lookup, "OAUTH_FACEBOOK_APPSECRET_PROOF", "")?;
+                }
+                if proof_val.is_empty() {
+                    None
+                } else {
+                    Some(proof_val.parse::<bool>().map_err(|_| {
+                        ConfigError::InvalidEnvVar("OAUTH_FACEBOOK_APPSECRET_PROOF_ENABLED")
+                    })?)
+                }
+            } else {
+                None
+            };
+            let (auth_url_key, token_url_key, userinfo_url_key) = match *name {
+                "google" => (
+                    "OAUTH_GOOGLE_AUTH_URL",
+                    "OAUTH_GOOGLE_TOKEN_URL",
+                    "OAUTH_GOOGLE_USERINFO_URL",
+                ),
+                "github" => (
+                    "OAUTH_GITHUB_AUTH_URL",
+                    "OAUTH_GITHUB_TOKEN_URL",
+                    "OAUTH_GITHUB_USERINFO_URL",
+                ),
+                "apple" => (
+                    "OAUTH_APPLE_AUTH_URL",
+                    "OAUTH_APPLE_TOKEN_URL",
+                    "OAUTH_APPLE_USERINFO_URL",
+                ),
+                "microsoft" => (
+                    "OAUTH_MICROSOFT_AUTH_URL",
+                    "OAUTH_MICROSOFT_TOKEN_URL",
+                    "OAUTH_MICROSOFT_USERINFO_URL",
+                ),
+                "discord" => (
+                    "OAUTH_DISCORD_AUTH_URL",
+                    "OAUTH_DISCORD_TOKEN_URL",
+                    "OAUTH_DISCORD_USERINFO_URL",
+                ),
+                "facebook" => (
+                    "OAUTH_FACEBOOK_AUTH_URL",
+                    "OAUTH_FACEBOOK_TOKEN_URL",
+                    "OAUTH_FACEBOOK_USERINFO_URL",
+                ),
+                "x" => (
+                    "OAUTH_X_AUTH_URL",
+                    "OAUTH_X_TOKEN_URL",
+                    "OAUTH_X_USERINFO_URL",
+                ),
+                _ => ("", "", ""),
+            };
+            let auth_url_val = if !auth_url_key.is_empty() {
+                lookup_env_or_default(&lookup, auth_url_key, "")?
+            } else {
+                String::new()
+            };
+            let token_url_val = if !token_url_key.is_empty() {
+                lookup_env_or_default(&lookup, token_url_key, "")?
+            } else {
+                String::new()
+            };
+            let userinfo_url_val = if !userinfo_url_key.is_empty() {
+                lookup_env_or_default(&lookup, userinfo_url_key, "")?
+            } else {
+                String::new()
+            };
+            let auth_url = (!auth_url_val.is_empty()).then_some(auth_url_val);
+            let token_url = (!token_url_val.is_empty()).then_some(token_url_val);
+            let userinfo_url = (!userinfo_url_val.is_empty()).then_some(userinfo_url_val);
+            let jwks_url = if *name == "microsoft" {
+                let val = lookup_env_or_default(&lookup, "OAUTH_MICROSOFT_JWKS_URL", "")?;
+                (!val.is_empty()).then_some(val)
+            } else {
+                None
+            };
+
             providers.insert(
                 (*name).to_string(),
                 ProviderConfig {
@@ -813,6 +932,13 @@ impl Config {
                     team_id,
                     key_id,
                     private_key,
+                    tenant_id,
+                    allowed_tenants,
+                    appsecret_proof_enabled,
+                    auth_url,
+                    token_url,
+                    userinfo_url,
+                    jwks_url,
                 },
             );
         }
@@ -1451,12 +1577,20 @@ impl RateLimitConfig {
 
 // ─── Phase 6 — OAuth Config ──────────────────────────────────────────────────
 
-pub const SUPPORTED_PROVIDERS: &[&str] = &["google", "github", "apple"];
+pub const SUPPORTED_PROVIDERS: &[&str] = &[
+    "google",
+    "github",
+    "apple",
+    "microsoft",
+    "discord",
+    "facebook",
+    "x",
+];
 pub const DEFAULT_OAUTH_STATE_COOKIE_NAME: &str = "oauth_state";
 pub const DEFAULT_OAUTH_STATE_COOKIE_PATH: &str = "/";
 pub const DEFAULT_OAUTH_STATE_TTL_SECS: u64 = 600; // 10 minutes
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ProviderConfig {
     pub client_id: String,
     pub client_secret: String,
@@ -1468,6 +1602,19 @@ pub struct ProviderConfig {
     pub team_id: Option<String>,
     pub key_id: Option<String>,
     pub private_key: Option<String>,
+
+    // Microsoft-specific tenant configuration
+    pub tenant_id: Option<String>,
+    pub allowed_tenants: Option<Vec<String>>,
+
+    // Facebook-specific appsecret_proof
+    pub appsecret_proof_enabled: Option<bool>,
+
+    // Endpoint overrides (for testing, mock servers, or enterprise/on-prem deployments)
+    pub auth_url: Option<String>,
+    pub token_url: Option<String>,
+    pub userinfo_url: Option<String>,
+    pub jwks_url: Option<String>,
 }
 
 impl ProviderConfig {
@@ -1487,6 +1634,13 @@ impl ProviderConfig {
             team_id: None,
             key_id: None,
             private_key: None,
+            tenant_id: None,
+            allowed_tenants: None,
+            appsecret_proof_enabled: None,
+            auth_url: None,
+            token_url: None,
+            userinfo_url: None,
+            jwks_url: None,
         }
     }
 }
@@ -1505,6 +1659,13 @@ impl std::fmt::Debug for ProviderConfig {
                 "private_key",
                 &self.private_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("tenant_id", &self.tenant_id)
+            .field("allowed_tenants", &self.allowed_tenants)
+            .field("appsecret_proof_enabled", &self.appsecret_proof_enabled)
+            .field("auth_url", &self.auth_url)
+            .field("token_url", &self.token_url)
+            .field("userinfo_url", &self.userinfo_url)
+            .field("jwks_url", &self.jwks_url)
             .finish()
     }
 }
@@ -1622,7 +1783,7 @@ impl OAuthConfig {
             if !SUPPORTED_PROVIDERS.contains(&name.as_str()) {
                 return Err(ConfigError::InvalidValue {
                     field: "oauth.providers",
-                    reason: "unsupported provider key; supported providers are google, github, apple",
+                    reason: "unsupported provider key; supported providers are google, github, apple, microsoft, discord, facebook, x",
                 });
             }
 
@@ -1678,6 +1839,13 @@ fn validate_provider_credentials(name: &str, provider: &ProviderConfig) -> Resul
                 reason: "must configure either client_secret or team_id, key_id, and private_key",
             });
         }
+    } else if matches!(name, "microsoft" | "discord" | "facebook" | "x")
+        && provider.client_secret.trim().is_empty()
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "oauth.provider.client_secret",
+            reason: "must not be empty for enabled provider",
+        });
     }
 
     Ok(())
@@ -3401,7 +3569,7 @@ mod tests {
             ..Default::default()
         };
         oauth.providers.insert(
-            "discord".into(),
+            "myspace".into(),
             ProviderConfig::new("cid", "sec", "https://app.com/callback", vec![], false),
         );
         assert!(oauth.validate().is_err());
@@ -3447,12 +3615,21 @@ mod tests {
             team_id: Some("team1".into()),
             key_id: Some("key1".into()),
             private_key: Some("private-key-secret".into()),
+            tenant_id: Some("tenant-123".into()),
+            allowed_tenants: Some(vec!["tenant-123".into()]),
+            appsecret_proof_enabled: Some(true),
+            auth_url: Some("https://example.com/auth".into()),
+            token_url: Some("https://example.com/token".into()),
+            userinfo_url: Some("https://example.com/userinfo".into()),
+            jwks_url: Some("https://example.com/jwks".into()),
         };
 
         let rendered = format!("{provider:?}");
         assert!(!rendered.contains("super-secret-key"));
         assert!(!rendered.contains("private-key-secret"));
         assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("tenant-123"));
+        assert!(rendered.contains("appsecret_proof_enabled: Some(true)"));
 
         let oauth = OAuthConfig {
             state_secret: "super-secret-oauth-state-key-32b".into(),
@@ -3491,6 +3668,106 @@ mod tests {
         assert_eq!(google.client_secret, "google-secret");
         assert_eq!(google.redirect_uri, "https://app.example.com/cb");
         assert!(!cfg.oauth.providers["github"].enabled);
+    }
+
+    #[test]
+    fn oauth_env_populates_all_seven_slugs() {
+        let cfg = Config::from_lookup(|key| match key {
+            "DATABASE_URL" => Ok("postgres://localhost/test".into()),
+            "BASE_URL" => Ok("https://app.example.com".into()),
+            "OAUTH_STATE_SECRET" => Ok("01234567890123456789012345678901".into()),
+            "OAUTH_DISCORD_ENABLED" => Ok("true".into()),
+            "OAUTH_DISCORD_CLIENT_ID" => Ok("discord-id".into()),
+            "OAUTH_DISCORD_CLIENT_SECRET" => Ok("discord-secret".into()),
+            "OAUTH_DISCORD_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
+            "OAUTH_X_ENABLED" => Ok("true".into()),
+            "OAUTH_X_CLIENT_ID" => Ok("x-id".into()),
+            "OAUTH_X_CLIENT_SECRET" => Ok("x-secret".into()),
+            "OAUTH_X_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .expect("load deferred slug env vars");
+
+        for slug in SUPPORTED_PROVIDERS {
+            assert!(
+                cfg.oauth.providers.contains_key(*slug),
+                "missing provider entry for {slug}"
+            );
+        }
+        let discord = &cfg.oauth.providers["discord"];
+        assert!(discord.enabled);
+        assert_eq!(discord.client_id, "discord-id");
+        let x = &cfg.oauth.providers["x"];
+        assert!(x.enabled);
+        assert_eq!(x.client_secret, "x-secret");
+        assert!(!cfg.oauth.providers["microsoft"].enabled);
+        assert!(!cfg.oauth.providers["facebook"].enabled);
+    }
+
+    #[test]
+    fn oauth_env_populates_tenant_proof_and_endpoint_overrides() {
+        let cfg = Config::from_lookup(|key| match key {
+            "DATABASE_URL" => Ok("postgres://localhost/test".into()),
+            "BASE_URL" => Ok("https://app.example.com".into()),
+            "OAUTH_STATE_SECRET" => Ok("01234567890123456789012345678901".into()),
+            "OAUTH_MICROSOFT_ENABLED" => Ok("true".into()),
+            "OAUTH_MICROSOFT_CLIENT_ID" => Ok("ms-id".into()),
+            "OAUTH_MICROSOFT_CLIENT_SECRET" => Ok("ms-secret".into()),
+            "OAUTH_MICROSOFT_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
+            "OAUTH_MICROSOFT_TENANT_ID" => Ok("organizations".into()),
+            "OAUTH_MICROSOFT_ALLOWED_TENANTS" => Ok("tenant-a, tenant-b".into()),
+            "OAUTH_MICROSOFT_JWKS_URL" => Ok("https://custom.ms.com/jwks".into()),
+            "OAUTH_FACEBOOK_ENABLED" => Ok("true".into()),
+            "OAUTH_FACEBOOK_CLIENT_ID" => Ok("fb-id".into()),
+            "OAUTH_FACEBOOK_CLIENT_SECRET" => Ok("fb-secret".into()),
+            "OAUTH_FACEBOOK_REDIRECT_URI" => Ok("https://app.example.com/cb".into()),
+            "OAUTH_FACEBOOK_APPSECRET_PROOF_ENABLED" => Ok("true".into()),
+            "OAUTH_GOOGLE_AUTH_URL" => Ok("https://custom.google.com/auth".into()),
+            "OAUTH_GOOGLE_TOKEN_URL" => Ok("https://custom.google.com/token".into()),
+            "OAUTH_GOOGLE_USERINFO_URL" => Ok("https://custom.google.com/userinfo".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .expect("load tenant and proof env vars");
+
+        let ms = &cfg.oauth.providers["microsoft"];
+        assert_eq!(ms.tenant_id.as_deref(), Some("organizations"));
+        assert_eq!(
+            ms.allowed_tenants.as_deref(),
+            Some(&["tenant-a".to_string(), "tenant-b".to_string()][..])
+        );
+        assert_eq!(ms.jwks_url.as_deref(), Some("https://custom.ms.com/jwks"));
+
+        let fb = &cfg.oauth.providers["facebook"];
+        assert_eq!(fb.appsecret_proof_enabled, Some(true));
+
+        let google = &cfg.oauth.providers["google"];
+        assert_eq!(
+            google.auth_url.as_deref(),
+            Some("https://custom.google.com/auth")
+        );
+        assert_eq!(
+            google.token_url.as_deref(),
+            Some("https://custom.google.com/token")
+        );
+        assert_eq!(
+            google.userinfo_url.as_deref(),
+            Some("https://custom.google.com/userinfo")
+        );
+    }
+
+    #[test]
+    fn oauth_microsoft_whitespace_allowed_tenants_is_none() {
+        for raw in ["   ", " , , "] {
+            let cfg = Config::from_lookup(|key| match key {
+                "DATABASE_URL" => Ok("postgres://localhost/test".into()),
+                "BASE_URL" => Ok("https://app.example.com".into()),
+                "OAUTH_STATE_SECRET" => Ok("01234567890123456789012345678901".into()),
+                "OAUTH_MICROSOFT_ALLOWED_TENANTS" => Ok(raw.into()),
+                _ => Err(std::env::VarError::NotPresent),
+            })
+            .expect("load whitespace allowed tenants");
+            assert_eq!(cfg.oauth.providers["microsoft"].allowed_tenants, None);
+        }
     }
 
     #[test]

@@ -33,6 +33,12 @@ use crate::{
 /// CSRF token cookie expiration (`Set-Cookie: csrf_token=; Max-Age=0`) must strictly be associated
 /// with valid authenticated session invalidation (e.g., successful logout where the session was
 /// authenticated). Unauthenticated requests must never clear cookies, preventing cross-site state destruction.
+///
+/// # Scope Exemption: Apple OAuth `form_post` Callback
+/// Cross-site POSTs to `/oauth/apple/callback`, `/auth/oauth/apple/callback`, and
+/// `/api/auth/oauth/apple/callback` bypass CSRF header checks because Apple Sign In delivers
+/// `form_post` callbacks cross-origin and authenticates them via signed OAuth state. All other
+/// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
 pub async fn csrf_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -56,6 +62,11 @@ pub async fn csrf_middleware(
         &Method::GET | &Method::HEAD | &Method::OPTIONS | &Method::TRACE
     ) {
         return Ok(maybe_attach_csrf_cookie(req, next, &state).await);
+    }
+
+    // Cross-site Apple `form_post` callbacks are authenticated by signed state rather than a CSRF header.
+    if is_apple_oauth_callback_path(req.uri().path()) {
+        return Ok(next.run(req).await);
     }
 
     // Requests presenting neither ambient cookies nor CSRF headers carry no ambient authority.
@@ -104,6 +115,13 @@ pub async fn csrf_middleware(
         }
         _ => Err(AppError::from_code(ErrorCode::CsrfTokenMissing)),
     }
+}
+
+fn is_apple_oauth_callback_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/oauth/apple/callback" | "/auth/oauth/apple/callback" | "/api/auth/oauth/apple/callback"
+    )
 }
 
 /// Attach a fresh CSRF cookie on safe methods if one is not already present.
@@ -398,5 +416,70 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_post_routes_bypass_csrf_even_with_session_cookie() {
+        let state = test_app_state();
+        let app = Router::new()
+            .route("/oauth/apple/callback", post(|| async { "ok" }))
+            .route("/auth/oauth/apple/callback", post(|| async { "ok" }))
+            .route("/api/auth/oauth/apple/callback", post(|| async { "ok" }))
+            .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .with_state(state);
+
+        for uri in [
+            "/oauth/apple/callback",
+            "/auth/oauth/apple/callback?foo=bar",
+            "/api/auth/oauth/apple/callback",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("cookie", "sid=session123; csrf_token=existing")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK, "uri={uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_link_unlink_and_non_exact_callback_paths_enforce_csrf() {
+        let state = test_app_state();
+        let app = Router::new()
+            .fallback(post(|| async { "ok" }))
+            .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .with_state(state);
+
+        for uri in [
+            "/auth/oauth/google/link",
+            "/auth/oauth/google/unlink",
+            "/auth/oauth/google/callback",
+            "/api/auth/oauth/google/link",
+            "/auth/oauth/apple/callback/",
+            "/auth/oauth//callback",
+            "/auth/oauth/../callback",
+            "/auth/oauth/apple/extra/callback",
+            "/auth/callback",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("cookie", "sid=session123")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "uri={uri}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.code, ErrorCode::CsrfTokenMissing, "uri={uri}");
+        }
     }
 }

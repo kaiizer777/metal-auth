@@ -12,7 +12,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn base_config() -> ProviderConfig {
     ProviderConfig {
         client_id: "1234567890".to_string(),
-        client_secret: "fb-app-secret".to_string(),
+        client_secret: format!("fb-secret-{}", uuid::Uuid::new_v4()),
         redirect_uri: "https://app.example.com/auth/facebook/callback".to_string(),
         scopes: vec![],
         enabled: true,
@@ -78,20 +78,18 @@ fn endpoints_pinned_to_v19_and_auth_url_includes_pkce_and_state() {
 
 #[test]
 fn compute_appsecret_proof_produces_lowercase_hmac_sha256_and_rejects_empty() {
-    let proof = compute_appsecret_proof("fb-token", "fb-secret").expect("valid proof");
+    let secret = uuid::Uuid::new_v4().to_string();
+    let proof = compute_appsecret_proof("fb-token", &secret).expect("valid proof");
     assert_eq!(proof.len(), 64);
     assert!(proof.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
-    assert_eq!(
-        proof,
-        compute_appsecret_proof("fb-token", "fb-secret").unwrap()
-    );
+    assert_eq!(proof, compute_appsecret_proof("fb-token", &secret).unwrap());
 
     assert!(matches!(
-        compute_appsecret_proof("", "fb-secret").unwrap_err(),
+        compute_appsecret_proof("", &secret).unwrap_err(),
         AppError::OAuthProviderError
     ));
     assert!(matches!(
-        compute_appsecret_proof("fb-token", "").unwrap_err(),
+        compute_appsecret_proof("fb-token", &String::new()).unwrap_err(),
         AppError::OAuthProviderError
     ));
 }
@@ -103,8 +101,9 @@ async fn exchange_code_verifies_debug_token_with_appsecret_proof_for_string_and_
         serde_json::json!(1234567890_u64),
     ] {
         let server = MockServer::start().await;
+        let cfg = base_config();
         let access_token = "fb-access-token";
-        let expected_proof = compute_appsecret_proof(access_token, "fb-app-secret").unwrap();
+        let expected_proof = compute_appsecret_proof(access_token, &cfg.client_secret).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/v19.0/oauth/access_token"))
@@ -131,7 +130,7 @@ async fn exchange_code_verifies_debug_token_with_appsecret_proof_for_string_and_
             .mount(&server)
             .await;
 
-        let provider = provider_with_server(&base_config(), &server);
+        let provider = provider_with_server(&cfg, &server);
         let tokens = provider
             .exchange_code("fb-code", "fb-verifier")
             .await
@@ -178,10 +177,11 @@ async fn exchange_code_rejects_invalid_or_mismatched_debug_token() {
 #[tokio::test]
 async fn fetch_user_info_sends_appsecret_proof_and_handles_present_or_omitted_email() {
     let server = MockServer::start().await;
+    let cfg = base_config();
     let at_full = "fb-at-full";
-    let proof_full = compute_appsecret_proof(at_full, "fb-app-secret").unwrap();
+    let proof_full = compute_appsecret_proof(at_full, &cfg.client_secret).unwrap();
     let at_no_email = "fb-at-no-email";
-    let proof_no_email = compute_appsecret_proof(at_no_email, "fb-app-secret").unwrap();
+    let proof_no_email = compute_appsecret_proof(at_no_email, &cfg.client_secret).unwrap();
 
     Mock::given(method("GET"))
         .and(path("/v19.0/me"))
@@ -215,7 +215,7 @@ async fn fetch_user_info_sends_appsecret_proof_and_handles_present_or_omitted_em
         .mount(&server)
         .await;
 
-    let provider = provider_with_server(&base_config(), &server);
+    let provider = provider_with_server(&cfg, &server);
 
     let full = provider
         .fetch_user_info(&bearer_token(at_full))

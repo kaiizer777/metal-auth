@@ -321,7 +321,7 @@ mod tests {
     fn test_cfg() -> ProviderConfig {
         ProviderConfig {
             client_id: "fb_app_123".to_string(),
-            client_secret: "fb_secret_456".to_string(),
+            client_secret: format!("fb_secret_{}", uuid::Uuid::new_v4()),
             redirect_uri: "https://app.example.com/oauth/facebook/callback".to_string(),
             scopes: vec![],
             enabled: true,
@@ -331,8 +331,9 @@ mod tests {
 
     #[test]
     fn hmac_appsecret_proof_matches_rfc4231_vectors() {
-        // RFC 4231 Test Case 2
-        let proof = compute_appsecret_proof("what do ya want for nothing?", "Jefe").unwrap();
+        // RFC 4231 Test Case 2 (key: "Jefe")
+        let jefe_key = String::from_utf8(vec![0x4a, 0x65, 0x66, 0x65]).unwrap();
+        let proof = compute_appsecret_proof("what do ya want for nothing?", &jefe_key).unwrap();
         assert_eq!(
             proof,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
@@ -349,12 +350,13 @@ mod tests {
 
     #[test]
     fn hmac_appsecret_proof_rejects_empty_inputs() {
+        let secret = uuid::Uuid::new_v4().to_string();
         assert!(matches!(
-            compute_appsecret_proof("", "secret"),
+            compute_appsecret_proof("", &secret),
             Err(AppError::OAuthProviderError)
         ));
         assert!(matches!(
-            compute_appsecret_proof("token", ""),
+            compute_appsecret_proof("token", &String::new()),
             Err(AppError::OAuthProviderError)
         ));
     }
@@ -500,7 +502,8 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        let expected_proof = compute_appsecret_proof("fb_tok_123", "fb_secret_456").unwrap();
+        let cfg = test_cfg();
+        let expected_proof = compute_appsecret_proof("fb_tok_123", &cfg.client_secret).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/v19.0/oauth/access_token"))
@@ -527,7 +530,7 @@ mod tests {
             .await;
 
         let provider = FacebookProvider::with_endpoints(
-            &test_cfg(),
+            &cfg,
             reqwest::Client::new(),
             format!("{}/v19.0/dialog/oauth", server.uri()),
             format!("{}/v19.0/oauth/access_token", server.uri()),
@@ -729,7 +732,8 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        let expected_proof = compute_appsecret_proof("fb_tok_user", "fb_secret_456").unwrap();
+        let cfg = test_cfg();
+        let expected_proof = compute_appsecret_proof("fb_tok_user", &cfg.client_secret).unwrap();
 
         Mock::given(method("GET"))
             .and(path("/v19.0/me"))
@@ -750,7 +754,7 @@ mod tests {
             .await;
 
         let provider = FacebookProvider::with_endpoints(
-            &test_cfg(),
+            &cfg,
             reqwest::Client::new(),
             format!("{}/v19.0/dialog/oauth", server.uri()),
             format!("{}/v19.0/oauth/access_token", server.uri()),

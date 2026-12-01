@@ -7,8 +7,12 @@ use metal_auth::{
 };
 use uuid::Uuid;
 
-const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
-const OTHER_SECRET: &[u8] = b"fedcba9876543210fedcba9876543210";
+fn test_secret() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+    bytes
+}
 
 fn sample_payload(provider_id: &str, expires_at: chrono::DateTime<Utc>) -> OAuthStatePayload {
     OAuthStatePayload {
@@ -39,11 +43,12 @@ fn state_token_length_and_uniqueness() {
 
 #[test]
 fn state_cookie_round_trip_preserves_payload() {
+    let secret = test_secret();
     let payload = sample_payload("google", Utc::now() + Duration::minutes(5));
-    let cookie = create_state_cookie_value(&payload, SECRET).expect("create state cookie");
+    let cookie = create_state_cookie_value(&payload, &secret).expect("create state cookie");
 
     let decoded =
-        validate_state(&cookie, &payload.token, "google", SECRET).expect("validate state");
+        validate_state(&cookie, &payload.token, "google", &secret).expect("validate state");
 
     assert_eq!(decoded.token, payload.token);
     assert_eq!(decoded.provider_id, "google");
@@ -59,8 +64,9 @@ fn state_cookie_round_trip_preserves_payload() {
 
 #[test]
 fn validate_state_rejects_tampered_payload_and_signature() {
+    let secret = test_secret();
     let payload = sample_payload("github", Utc::now() + Duration::minutes(5));
-    let cookie = create_state_cookie_value(&payload, SECRET).expect("create state cookie");
+    let cookie = create_state_cookie_value(&payload, &secret).expect("create state cookie");
     let (payload_b64, sig_b64) = cookie.split_once('.').expect("dot separator");
 
     // Tampered payload keeping original HMAC
@@ -69,7 +75,7 @@ fn validate_state_rejects_tampered_payload_and_signature() {
     let forged_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).expect("serialize"));
     let tampered_payload_cookie = format!("{forged_b64}.{sig_b64}");
     assert!(matches!(
-        validate_state(&tampered_payload_cookie, &payload.token, "google", SECRET),
+        validate_state(&tampered_payload_cookie, &payload.token, "google", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
 
@@ -79,7 +85,7 @@ fn validate_state_rejects_tampered_payload_and_signature() {
     let tampered_sig = String::from_utf8(sig_bytes).expect("ascii");
     let tampered_sig_cookie = format!("{payload_b64}.{tampered_sig}");
     assert!(matches!(
-        validate_state(&tampered_sig_cookie, &payload.token, "github", SECRET),
+        validate_state(&tampered_sig_cookie, &payload.token, "github", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
 
@@ -89,32 +95,39 @@ fn validate_state_rejects_tampered_payload_and_signature() {
             &format!("{payload_b64}.short"),
             &payload.token,
             "github",
-            SECRET
+            &secret
         ),
         Err(AppError::OAuthStateInvalid)
     ));
     assert!(matches!(
-        validate_state(payload_b64, &payload.token, "github", SECRET),
+        validate_state(payload_b64, &payload.token, "github", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
     assert!(matches!(
-        validate_state(&format!("{cookie}.extra"), &payload.token, "github", SECRET),
+        validate_state(
+            &format!("{cookie}.extra"),
+            &payload.token,
+            "github",
+            &secret
+        ),
         Err(AppError::OAuthStateInvalid)
     ));
 }
 
 #[test]
 fn validate_state_rejects_wrong_secret_token_expiry_and_provider() {
+    let secret = test_secret();
+    let other_secret = test_secret();
     let payload = sample_payload("google", Utc::now() + Duration::minutes(5));
-    let cookie = create_state_cookie_value(&payload, SECRET).expect("create state cookie");
+    let cookie = create_state_cookie_value(&payload, &secret).expect("create state cookie");
 
     // Wrong secret & empty secret
     assert!(matches!(
-        validate_state(&cookie, &payload.token, "google", OTHER_SECRET),
+        validate_state(&cookie, &payload.token, "google", &other_secret),
         Err(AppError::OAuthStateInvalid)
     ));
     assert!(matches!(
-        validate_state(&cookie, &payload.token, "google", b""),
+        validate_state(&cookie, &payload.token, "google", &Vec::new()),
         Err(AppError::OAuthStateInvalid)
     ));
 
@@ -123,26 +136,26 @@ fn validate_state_rejects_wrong_secret_token_expiry_and_provider() {
     token_bytes[0] = if token_bytes[0] == b'A' { b'B' } else { b'A' };
     let same_len_wrong_token = String::from_utf8(token_bytes).expect("ascii");
     assert!(matches!(
-        validate_state(&cookie, &same_len_wrong_token, "google", SECRET),
+        validate_state(&cookie, &same_len_wrong_token, "google", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
     assert!(matches!(
-        validate_state(&cookie, "short", "google", SECRET),
+        validate_state(&cookie, "short", "google", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
 
     // Wrong provider
     assert!(matches!(
-        validate_state(&cookie, &payload.token, "github", SECRET),
+        validate_state(&cookie, &payload.token, "github", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
 
     // Expired payload
     let expired_payload = sample_payload("google", Utc::now() - Duration::seconds(2));
     let expired_cookie =
-        create_state_cookie_value(&expired_payload, SECRET).expect("create expired cookie");
+        create_state_cookie_value(&expired_payload, &secret).expect("create expired cookie");
     assert!(matches!(
-        validate_state(&expired_cookie, &expired_payload.token, "google", SECRET),
+        validate_state(&expired_cookie, &expired_payload.token, "google", &secret),
         Err(AppError::OAuthStateInvalid)
     ));
 }

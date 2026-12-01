@@ -844,4 +844,124 @@ mod tests {
             .unwrap_err();
         assert!(matches!(empty_id_err, AppError::OAuthProviderError));
     }
+
+    #[tokio::test]
+    async fn appsecret_proof_disabled_omits_query_param_on_debug_and_me() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mut cfg = test_cfg();
+        cfg.appsecret_proof_enabled = Some(false);
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fb_tok_no_proof"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/debug_token"))
+            .and(|req: &Request| !req.url.query_pairs().any(|(k, _)| k == "appsecret_proof"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "app_id": "fb_app_123",
+                    "is_valid": true
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .and(|req: &Request| !req.url.query_pairs().any(|(k, _)| k == "appsecret_proof"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "fb_user_1",
+                "email": "user@example.com"
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &cfg,
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let tokens = provider.exchange_code("c1", "v1").await.unwrap();
+        let info = provider.fetch_user_info(&tokens).await.unwrap();
+        assert_eq!(info.provider_user_id, "fb_user_1");
+        assert_eq!(info.avatar_url, None);
+    }
+
+    #[tokio::test]
+    async fn handles_http_errors_malformed_json_and_body_limit() {
+        use crate::oauth::provider::OAUTH_BODY_LIMIT;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v19.0/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{not-json"))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let token_err = provider.exchange_code("c", "v").await.unwrap_err();
+        assert!(matches!(token_err, AppError::OAuthProviderError));
+
+        let json_err = provider
+            .fetch_user_info(&token_with("tok"))
+            .await
+            .unwrap_err();
+        assert!(matches!(json_err, AppError::OAuthProviderError));
+
+        // Oversized response body exceeding OAUTH_BODY_LIMIT
+        let big_server = MockServer::start().await;
+        let oversized = "x".repeat(OAUTH_BODY_LIMIT + 64);
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(oversized))
+            .mount(&big_server)
+            .await;
+
+        let big_provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", big_server.uri()),
+            format!("{}/v19.0/oauth/access_token", big_server.uri()),
+            format!("{}/v19.0/me", big_server.uri()),
+            format!("{}/v19.0/debug_token", big_server.uri()),
+        )
+        .unwrap();
+
+        let limit_err = big_provider
+            .fetch_user_info(&token_with("tok"))
+            .await
+            .unwrap_err();
+        assert!(matches!(limit_err, AppError::OAuthProviderError));
+    }
 }

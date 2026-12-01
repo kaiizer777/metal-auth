@@ -8,8 +8,9 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use chrono::Utc;
 use common::*;
 use metal_auth::{
-    AppleProvider, ErrorCode, GoogleProvider, OAuthProvider, OAuthService, ProviderConfig,
-    SessionService, User,
+    AppleProvider, DiscordProvider, ErrorCode, FacebookProvider, GoogleProvider,
+    MicrosoftProvider, OAuthProvider, OAuthService, ProviderConfig, SessionService, User,
+    XProvider,
 };
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -1250,4 +1251,477 @@ async fn test_security_callback_rejects_missing_code_and_state() {
             .contains("oauth_state="),
         "state failure must clear the state cookie"
     );
+}
+
+#[derive(serde::Serialize)]
+struct MsMockClaims {
+    iss: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    sub: String,
+    tid: String,
+    email: String,
+    xms_edov: String,
+}
+
+async fn initiate_and_callback(app: &TestApp, provider: &str, code: &str) -> TestResponse {
+    let init_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/auth/oauth/{provider}"))
+        .body(Body::empty())
+        .unwrap();
+    let init_resp = app.dispatch(init_req).await;
+    assert_eq!(init_resp.status(), StatusCode::FOUND);
+    let state_token = extract_state_from_location(&init_resp.headers);
+    let state_cookie = extract_cookie_value(&init_resp.headers, "oauth_state").unwrap();
+
+    let cb_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/auth/oauth/{provider}/callback?code={code}&state={state_token}"
+        ))
+        .header(header::ACCEPT, "application/json")
+        .header(header::COOKIE, format!("oauth_state={state_cookie}"))
+        .body(Body::empty())
+        .unwrap();
+    app.dispatch(cb_req).await
+}
+
+#[tokio::test]
+async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
+    let _guard = DB_LOCK.lock().await;
+    let server = MockServer::start().await;
+
+    const TEST_RSA_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC9JztAtKCKHeqw\nO/NFph+PsTY+DkJrhrvgcnbt9NleRcJ1qPNi6ADQ8y8QCEZPz+GBrKJ57dCJRhqW\nIA8rA9dbm7vlH5wRVOj5M9p3Wt7dGZmDxSPxZ35yzgMhH+Q13j245NW5CbnVRgr8\nxMt3Sdc6ObmcioBAnzzLCA0h2VWJIbbgWdzQb+IWqt+rNjzDlMNCwIowHfsNyLK5\nKPCw4XUCKXKKzsly9XGJp/L1dNVjzSROdu8RZXn/swiAgEZ3hXi564dJcrj+FXsx\nehXGhNnUYKw6QNMKG5bzb0rZuIAEVS4hpkuc6yVVYXBzD6q2HXSjn+FibXRx2wPI\nGbDUTVKJAgMBAAECggEAGNJFHECXsIgse+PiEIm0Ko7+pzYH0URk8xcSNDelLpHI\n6te42InJUaIX0urDD0YgOXwF9ioW62yfoIOkeeiPIh5VkcOMH1odGFaNnIv4Ittx\nIbGE/fCuzzHphzdAIzF+t/yPbzCviiUe2/yXFphB/goFKV2jZtd+isYLsx1p9AyW\nwSXlWpRC0ont8exXVy57QwKamIUJ9Avqkg/OM+BDCJm+YjH/aDXDJ3MbWkQ1HjNx\n7JeZzPO9ILoRoGeZ3KtsNV9DOtpHmKqxOqPcGkphRcL+KXtRXkDfJGj3haRtJXEA\nlJb0kzFfUimSSyja2fxLWg7TwKz+HlB/YfOXkaf8YQKBgQDj2jiGJyD7nnf2/TZ2\nR1BnkjwwYkQrG/HJ0KlGg8jfxS8UahHHeZqSMOU0Bb4Z5jP7TNwyqNMTC2zx35vP\nXZQyyBcZM/yVbQX+/3BsxIv6q2klz/+HiI88hT9nHOURKXdcSA3yYu5y9ZQU96Ib\nwJRe8bxu12S/7dxAQYMht4XiSwKBgQDUhSiG/VLJsLwQGJ4ZurlzOI7mc5tYmr5s\nLurR1fuP+TREDa0BMaPhkq4us7c6G/G+jomjRK+hpEhmVOOu799i+VjRUza4jeWE\nIitGeRZLgmFhXsfCSniqSb+b3GGE8kJfnVwQh66DHgyR4BE4MRiGJVI/W58+xrcm\n/sKR0Fl5+wKBgB8E5FEPHqRirH5JdpKfnsia1erYVeNwiHgrGgBpjH06QPCMiCMZ\n4PsqAOoWJg0sk8MQcaHL7gBXu9spz/JpEPXg25QoyagmEXznlYyZLV1Q3J2zNVxk\nMOvSUBFfk6fEd2VuwcdPxJqN6Dz6gW05yHkse7SzShn+7c8pnAqJC4cFAoGAFqxe\nNoiwXHROnCkENRqGzpQqKswKttlLl58pzllWDXY47UnIO2hgY6CSlMj3s2tnzzzF\n0nVxh31PfBtybyeIXbbckvidzfLVmdNLaqlgh43RdeH2zfPEC+byWl6YyOZPzoOr\nXtga9kIudSHCtIwIYcd5jujnhHsO70oe2A+yfCECgYBSZcbi2qrjyHTahqqWQkx1\nZPvNNEfsMUT+61vwCTCKvtYoFurP1qHMwwGNQU1jb0z66beBq2JzsMs25EopkAJ4\nzzllk6vQJkvzYkPDb9ntLDK7fpM3MeuDlq79VsJKpPhK/GxUDZiXRKnVOx13RXG5\nqaFHQWXrR+Tne43oPjXUXw==\n-----END PRIVATE KEY-----";
+    const TEST_RSA_N: &str = "vSc7QLSgih3qsDvzRaYfj7E2Pg5Ca4a74HJ27fTZXkXCdajzYugA0PMvEAhGT8_hgayiee3QiUYaliAPKwPXW5u75R-cEVTo-TPad1re3RmZg8Uj8Wd-cs4DIR_kNd49uOTVuQm51UYK_MTLd0nXOjm5nIqAQJ88ywgNIdlViSG24Fnc0G_iFqrfqzY8w5TDQsCKMB37DciyuSjwsOF1Ailyis7JcvVxiafy9XTVY80kTnbvEWV5_7MIgIBGd4V4ueuHSXK4_hV7MXoVxoTZ1GCsOkDTChuW829K2biABFUuIaZLnOslVWFwcw-qth10o5_hYm10cdsDyBmw1E1SiQ";
+    const TEST_RSA_E: &str = "AQAB";
+    let tenant = "aaaabbbb-cccc-dddd-eeee-ffffaaaabbbb";
+
+    let ms_email = dynamic_email();
+    let now = Utc::now().timestamp();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("kid-1".to_string());
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
+    let id_token = jsonwebtoken::encode(
+        &header,
+        &MsMockClaims {
+            iss: format!("https://login.microsoftonline.com/{tenant}/v2.0"),
+            aud: "ms-id".to_string(),
+            exp: now + 3600,
+            iat: now,
+            sub: format!("ms-sub-{}", Uuid::new_v4().simple()),
+            tid: tenant.to_string(),
+            email: ms_email.clone(),
+            xms_edov: "1".to_string(),
+        },
+        &key,
+    )
+    .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/ms/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ms-at",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "id_token": id_token
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ms/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "kid-1",
+                "use": "sig",
+                "alg": "RS256",
+                "n": TEST_RSA_N,
+                "e": TEST_RSA_E
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let disc_email = dynamic_email();
+    Mock::given(method("POST"))
+        .and(path("/disc/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "disc-at",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/disc/users/@me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": format!("disc-{}", Uuid::new_v4().simple()),
+            "username": "discuser",
+            "email": disc_email,
+            "verified": true
+        })))
+        .mount(&server)
+        .await;
+
+    let x_email = dynamic_email();
+    Mock::given(method("POST"))
+        .and(path("/x/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "x-at",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "id": format!("x-{}", Uuid::new_v4().simple()),
+                "name": "X User",
+                "username": "xuser",
+                "confirmed_email": x_email
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let fb_email = dynamic_email();
+    Mock::given(method("POST"))
+        .and(path("/fb/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "fb-at",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fb/debug_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "is_valid": true,
+                "app_id": "fb-id"
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fb/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": format!("fb-{}", Uuid::new_v4().simple()),
+            "email": fb_email,
+            "name": "FB User"
+        })))
+        .mount(&server)
+        .await;
+
+    let ms_cfg = ProviderConfig {
+        client_id: "ms-id".to_string(),
+        client_secret: "ms-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/microsoft/callback".to_string(),
+        enabled: true,
+        tenant_id: Some(tenant.to_string()),
+        ..Default::default()
+    };
+    let disc_cfg = ProviderConfig {
+        client_id: "disc-id".to_string(),
+        client_secret: "disc-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/discord/callback".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let x_cfg = ProviderConfig {
+        client_id: "x-id".to_string(),
+        client_secret: "x-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/x/callback".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let fb_cfg = ProviderConfig {
+        client_id: "fb-id".to_string(),
+        client_secret: "fb-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/facebook/callback".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+
+    let client = reqwest::Client::new();
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert(
+        "microsoft".to_string(),
+        Arc::new(
+            MicrosoftProvider::with_endpoints(
+                &ms_cfg,
+                client.clone(),
+                format!("{}/ms/auth", server.uri()),
+                format!("{}/ms/token", server.uri()),
+                format!("{}/ms/keys", server.uri()),
+            )
+            .unwrap(),
+        ),
+    );
+    providers.insert(
+        "discord".to_string(),
+        Arc::new(
+            DiscordProvider::with_endpoints(
+                &disc_cfg,
+                client.clone(),
+                format!("{}/disc/auth", server.uri()),
+                format!("{}/disc/token", server.uri()),
+                format!("{}/disc/users/@me", server.uri()),
+            )
+            .unwrap(),
+        ),
+    );
+    providers.insert(
+        "x".to_string(),
+        Arc::new(
+            XProvider::with_endpoints(
+                &x_cfg,
+                client.clone(),
+                format!("{}/x/auth", server.uri()),
+                format!("{}/x/token", server.uri()),
+                format!("{}/x/users/me", server.uri()),
+            )
+            .unwrap(),
+        ),
+    );
+    providers.insert(
+        "facebook".to_string(),
+        Arc::new(
+            FacebookProvider::with_endpoints(
+                &fb_cfg,
+                client,
+                format!("{}/fb/auth", server.uri()),
+                format!("{}/fb/token", server.uri()),
+                format!("{}/fb/me", server.uri()),
+                format!("{}/fb/debug_token", server.uri()),
+            )
+            .unwrap(),
+        ),
+    );
+
+    let Some(app) = setup_oauth_test_app(providers).await else {
+        return;
+    };
+
+    for (provider, email) in [
+        ("microsoft", ms_email),
+        ("discord", disc_email),
+        ("x", x_email),
+        ("facebook", fb_email),
+    ] {
+        let resp = initiate_and_callback(&app, provider, "auth_code").await;
+        assert_eq!(resp.status(), StatusCode::OK, "provider={provider}");
+        let uid: Uuid = resp.json()["user_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .expect("uuid user_id");
+        let pw_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(uid)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        assert_eq!(pw_hash, "$unusable$oauth$");
+        let linked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider = $2 AND email = $3",
+        )
+        .bind(uid)
+        .bind(provider)
+        .bind(email)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert_eq!(linked, 1, "provider={provider}");
+    }
+}
+
+#[tokio::test]
+async fn test_x_missing_and_unverified_email_aborts_before_db_touch() {
+    let _guard = DB_LOCK.lock().await;
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "x-at",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+
+    let unverified_email = dynamic_email();
+    Mock::given(method("GET"))
+        .and(path("/x/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "id": "x-unverified-1",
+                "name": "X Unverified",
+                "username": "xunv",
+                "email": unverified_email
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let x_cfg = ProviderConfig {
+        client_id: "x-id".to_string(),
+        client_secret: "x-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/x/callback".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert(
+        "x".to_string(),
+        Arc::new(
+            XProvider::with_endpoints(
+                &x_cfg,
+                reqwest::Client::new(),
+                format!("{}/x/auth", server.uri()),
+                format!("{}/x/token", server.uri()),
+                format!("{}/x/users/me", server.uri()),
+            )
+            .unwrap(),
+        ),
+    );
+
+    let Some(app) = setup_oauth_test_app(providers).await else {
+        return;
+    };
+
+    let resp = initiate_and_callback(&app, "x", "code1").await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::OAuthEmailUnverified));
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
+        .bind(&unverified_email)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() {
+    let _guard = DB_LOCK.lock().await;
+    let server = MockServer::start().await;
+
+    let email = dynamic_email();
+    Mock::given(method("POST"))
+        .and(path("/disc/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "disc-at",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/disc/users/@me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": format!("disc-totp-{}", Uuid::new_v4().simple()),
+            "username": "disctotp",
+            "email": email,
+            "verified": true
+        })))
+        .mount(&server)
+        .await;
+
+    let disc_cfg = ProviderConfig {
+        client_id: "disc-id".to_string(),
+        client_secret: "disc-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/discord/callback".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert(
+        "discord".to_string(),
+        Arc::new(
+            DiscordProvider::with_endpoints(
+                &disc_cfg,
+                reqwest::Client::new(),
+                format!("{}/disc/auth", server.uri()),
+                format!("{}/disc/token", server.uri()),
+                format!("{}/disc/users/@me", server.uri()),
+            )
+            .unwrap(),
+        ),
+    );
+
+    let Some(app) = setup_oauth_test_app(providers).await else {
+        return;
+    };
+
+    // 1. Provision OAuth-only user and verify password login is rejected (dummy Argon2id parity).
+    let first = initiate_and_callback(&app, "discord", "c1").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let user_id: Uuid = first.json()["user_id"].as_str().unwrap().parse().unwrap();
+
+    let pw_login = app
+        .post_json(
+            "/auth/login",
+            serde_json::json!({ "email": email, "password": "any-password-123" }),
+        )
+        .await;
+    assert_eq!(pw_login.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(pw_login.error_code(), Some(ErrorCode::InvalidCredentials));
+
+    // 2. Enable TOTP for the OAuth-provisioned user.
+    let enrollment = app.state.totp_service.enroll_totp(user_id).await.unwrap();
+    let code = totp_code(&enrollment.secret_base32);
+    app.state
+        .totp_service
+        .confirm_enrollment(user_id, &code, "127.0.0.1")
+        .await
+        .unwrap();
+
+    let sessions_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+
+    // 3. Second OAuth callback must intercept with TwoFactorRequired and mint no session.
+    let second = initiate_and_callback(&app, "discord", "c2").await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let body = second.json();
+    assert_eq!(body["requires_2fa"], true);
+    let challenge_token = body["challenge_token"].as_str().unwrap().to_string();
+
+    let sessions_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions_after, sessions_before);
+
+    // 4. Redeem via /auth/totp/verify and confirm a session is minted.
+    let verify = app
+        .post_json(
+            "/auth/totp/verify",
+            serde_json::json!({
+                "challenge_token": challenge_token,
+                "code": totp_code(&enrollment.secret_base32),
+            }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::OK);
+
+    let sessions_redeemed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions_redeemed, sessions_before + 1);
 }

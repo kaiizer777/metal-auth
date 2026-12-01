@@ -178,7 +178,7 @@ fn enforce_oauth_rate_limit(
     headers: &HeaderMap,
     provider: &str,
     op: &str,
-) -> Result<(), Response> {
+) -> Option<Response> {
     if let Err(err) = check_oauth_rate_limit(state, headers, provider, op) {
         let key = oauth_rate_limit_key(headers, provider, op);
         let mut resp = oauth_error_response(state, provider, err);
@@ -186,9 +186,9 @@ fn enforce_oauth_rate_limit(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
         }
-        return Err(resp);
+        return Some(resp);
     }
-    Ok(())
+    None
 }
 
 fn wants_oauth_bearer(headers: &HeaderMap, query_type: Option<&str>) -> bool {
@@ -235,7 +235,7 @@ pub async fn oauth_initiate(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Err(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
         return resp;
     }
 
@@ -273,7 +273,7 @@ pub async fn oauth_link_initiate(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Err(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
         return resp;
     }
 
@@ -370,7 +370,7 @@ async fn handle_callback_internal(
         return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Err(resp) = enforce_oauth_rate_limit(state, headers, provider, "callback") {
+    if let Some(resp) = enforce_oauth_rate_limit(state, headers, provider, "callback") {
         return resp;
     }
 
@@ -538,7 +538,7 @@ pub async fn link_account(
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
-    if let Err(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "link") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "link") {
         return resp;
     }
     let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
@@ -875,5 +875,101 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("Retry-After header on 429");
+        assert!(retry_after >= 1);
+        assert!(
+            resp.headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|v| v.to_str().unwrap_or("").contains("Max-Age=0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oauth_initiate_rate_limit_includes_retry_after() {
+        use crate::config::{AppConfig, Config};
+        use sqlx::PgPool;
+        use std::sync::Arc;
+
+        let mut cfg = Config::default();
+        cfg.rate_limit.enabled = true;
+        cfg.rate_limit.max_attempts = 1;
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let state =
+            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
+                .unwrap();
+
+        let ip = "203.0.113.11";
+        state
+            .rate_limiter
+            .check_rate_limit(&rate_limit_key("oauth:initiate:google", ip))
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", header::HeaderValue::from_static(ip));
+        let resp = oauth_initiate(
+            State(state),
+            Path("google".to_string()),
+            headers,
+            Query(InitiateQuery { redirect_url: None }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("Retry-After header on 429");
+        assert!(retry_after >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_oauth_callback_rate_limit_includes_retry_after() {
+        use crate::config::{AppConfig, Config};
+        use sqlx::PgPool;
+        use std::sync::Arc;
+
+        let mut cfg = Config::default();
+        cfg.rate_limit.enabled = true;
+        cfg.rate_limit.max_attempts = 1;
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let state =
+            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
+                .unwrap();
+
+        let ip = "203.0.113.12";
+        state
+            .rate_limiter
+            .check_rate_limit(&rate_limit_key("oauth:callback:google", ip))
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", header::HeaderValue::from_static(ip));
+        let resp = oauth_callback(
+            State(state),
+            Path("google".to_string()),
+            headers,
+            Query(CallbackQuery {
+                code: Some("code".to_string()),
+                state: Some("state".to_string()),
+                error: None,
+                session_type: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("Retry-After header on 429");
+        assert!(retry_after >= 1);
     }
 }

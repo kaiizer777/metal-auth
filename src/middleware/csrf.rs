@@ -421,4 +421,68 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn oauth_callback_post_routes_bypass_csrf_even_with_session_cookie() {
+        let state = test_app_state();
+        let app = Router::new()
+            .route("/oauth/apple/callback", post(|| async { "ok" }))
+            .route("/auth/oauth/apple/callback", post(|| async { "ok" }))
+            .route("/api/auth/oauth/apple/callback", post(|| async { "ok" }))
+            .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .with_state(state);
+
+        for uri in [
+            "/oauth/apple/callback",
+            "/auth/oauth/apple/callback?foo=bar",
+            "/api/auth/oauth/apple/callback",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("cookie", "sid=session123; csrf_token=existing")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK, "uri={uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_link_unlink_and_non_exact_callback_paths_enforce_csrf() {
+        let state = test_app_state();
+        let app = Router::new()
+            .fallback(post(|| async { "ok" }))
+            .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .with_state(state);
+
+        for uri in [
+            "/auth/oauth/google/link",
+            "/auth/oauth/google/unlink",
+            "/api/auth/oauth/google/link",
+            "/auth/oauth/apple/callback/",
+            "/auth/oauth//callback",
+            "/auth/oauth/../callback",
+            "/auth/oauth/apple/extra/callback",
+            "/auth/callback",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("cookie", "sid=session123")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "uri={uri}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.code, ErrorCode::CsrfTokenMissing, "uri={uri}");
+        }
+    }
 }

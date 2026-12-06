@@ -7,10 +7,6 @@ ignore = [
     # informational = "unmaintained" for every chrono version, patched = []; chrono is a
     # direct, non-optional dependency, so no upgrade clears it.
     "RUSTSEC-2026-0543",
-    # Yanked upstream before this gate existed; clearing each is a dependency change of
-    # its own. The @ pins are exact, so the entry goes stale-invalid once the version moves.
-    { crate = "pin-project-lite@0.2.17", reason = "yanked upstream; transitive, bump deferred" },
-    { crate = "sha2@0.11.2", reason = "yanked upstream; direct dependency, bump deferred" },
 ]
 [licenses]
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "CC0-1.0", "Unicode-3.0", "CDLA-Permissive-2.0"]

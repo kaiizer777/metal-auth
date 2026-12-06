@@ -204,45 +204,37 @@ impl Config {
             });
         }
 
-        match self.backend {
-            DatabaseBackend::Postgres => {
-                #[cfg(not(feature = "postgres"))]
-                return Err(ConfigError::InvalidValue {
-                    field: "database_url",
-                    reason: "postgres backend requested but 'postgres' Cargo feature is not enabled",
-                });
-            }
-            DatabaseBackend::Mysql => {
-                #[cfg(not(feature = "mysql"))]
-                return Err(ConfigError::InvalidValue {
-                    field: "database_url",
-                    reason: "mysql backend requested but 'mysql' Cargo feature is not enabled",
-                });
-            }
+        // `cfg!` yields a value, so a disabled backend is an ordinary error path. A
+        // `#[cfg]`-gated `return` diverges from every arm and makes the rest of this
+        // function unreachable in a zero-backend build.
+        let disabled_reason = match self.backend {
+            DatabaseBackend::Postgres => cfg!(not(feature = "postgres")).then_some(
+                "postgres backend requested but 'postgres' Cargo feature is not enabled",
+            ),
+            DatabaseBackend::Mysql => cfg!(not(feature = "mysql"))
+                .then_some("mysql backend requested but 'mysql' Cargo feature is not enabled"),
             DatabaseBackend::Mongodb => {
-                #[cfg(not(feature = "mongodb"))]
+                #[cfg(feature = "mongodb")]
+                if self
+                    .mongo
+                    .as_ref()
+                    .is_none_or(|m| m.database_name.trim().is_empty())
                 {
                     return Err(ConfigError::InvalidValue {
-                        field: "database_url",
-                        reason: "mongodb backend requested but 'mongodb' Cargo feature is not enabled",
+                        field: "mongo.database_name",
+                        reason: "must not be empty when using mongodb backend",
                     });
                 }
-
-                #[cfg(feature = "mongodb")]
-                {
-                    let mongo_name = self
-                        .mongo
-                        .as_ref()
-                        .map(|m| m.database_name.as_str())
-                        .unwrap_or("");
-                    if mongo_name.trim().is_empty() {
-                        return Err(ConfigError::InvalidValue {
-                            field: "mongo.database_name",
-                            reason: "must not be empty when using mongodb backend",
-                        });
-                    }
-                }
+                cfg!(not(feature = "mongodb")).then_some(
+                    "mongodb backend requested but 'mongodb' Cargo feature is not enabled",
+                )
             }
+        };
+        if let Some(reason) = disabled_reason {
+            return Err(ConfigError::InvalidValue {
+                field: "database_url",
+                reason,
+            });
         }
         if self.max_connections == 0 {
             return Err(ConfigError::InvalidValue {

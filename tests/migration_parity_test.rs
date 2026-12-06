@@ -1,86 +1,46 @@
-//! Static parity between the PostgreSQL and MySQL migration trees.
+//! Static parity between the PostgreSQL and MySQL migration trees: every migration file is
+//! compiled in, parsed into one schema model, and compared. Neither tree may hold an object the
+//! other lacks; no database is required.
 //!
-//! Runs without a database: every migration file is compiled in, parsed into one schema model,
-//! and compared. Neither tree may hold an object the other lacks.
-//!
-//! Declared representation boundaries — mapped, not asserted equal, because the engines cannot
-//! express them identically: `UUID ≡ BINARY(16)`, `TIMESTAMPTZ ≡ DATETIME(6)`,
-//! `BYTEA ≡ VARBINARY(n)`, `JSONB ≡ JSON`, and server-minted PostgreSQL ids
-//! (`gen_random_uuid()`) vs application-supplied MySQL ids. MySQL's UCA collation also treats
-//! canonically-equivalent accents as one email while PostgreSQL compares lowercased bytes; that
-//! residual is documented in the DB-2 decision and is not asserted here.
+//! Declared representation boundaries, mapped rather than asserted equal: `UUID ≡ BINARY(16)`,
+//! `TIMESTAMPTZ ≡ DATETIME(6)`, `BYTEA ≡ VARBINARY(n)`, `JSONB ≡ JSON`, server-minted PostgreSQL
+//! ids vs application-supplied MySQL ids, and MySQL's UCA collation treating canonically-equivalent
+//! accents as one email where PostgreSQL compares lowercased bytes (documented, not asserted).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::sync::LazyLock;
 
-const PG_FILES: [(&str, &str); 7] = [
-    (
-        "20240101000000_create_users.sql",
-        include_str!("../migrations/20240101000000_create_users.sql"),
-    ),
-    (
-        "20240101000001_create_sessions.sql",
-        include_str!("../migrations/20240101000001_create_sessions.sql"),
-    ),
-    (
-        "20240101000002_create_verification_tokens.sql",
-        include_str!("../migrations/20240101000002_create_verification_tokens.sql"),
-    ),
-    (
-        "20240101000003_create_password_reset_tokens.sql",
-        include_str!("../migrations/20240101000003_create_password_reset_tokens.sql"),
-    ),
-    (
-        "20240101000005_create_email_outbox.sql",
-        include_str!("../migrations/20240101000005_create_email_outbox.sql"),
-    ),
-    (
-        "20240101000007_create_oauth_accounts.sql",
-        include_str!("../migrations/20240101000007_create_oauth_accounts.sql"),
-    ),
-    (
-        "20240101000008_create_totp.sql",
-        include_str!("../migrations/20240101000008_create_totp.sql"),
-    ),
-];
+macro_rules! tree {
+    ($dir:literal, $($file:literal),+ $(,)?) => {
+        [$(($file, include_str!(concat!("../migrations/", $dir, $file)))),+]
+    };
+}
 
-const MYSQL_FILES: [(&str, &str); 6] = [
-    (
-        "20240101000000_create_users.sql",
-        include_str!("../migrations/mysql/20240101000000_create_users.sql"),
-    ),
-    (
-        "20240101000001_create_sessions.sql",
-        include_str!("../migrations/mysql/20240101000001_create_sessions.sql"),
-    ),
-    (
-        "20240101000002_create_tokens.sql",
-        include_str!("../migrations/mysql/20240101000002_create_tokens.sql"),
-    ),
-    (
-        "20240101000003_create_email_outbox.sql",
-        include_str!("../migrations/mysql/20240101000003_create_email_outbox.sql"),
-    ),
-    (
-        "20240101000004_create_oauth_accounts.sql",
-        include_str!("../migrations/mysql/20240101000004_create_oauth_accounts.sql"),
-    ),
-    (
-        "20240101000005_create_totp.sql",
-        include_str!("../migrations/mysql/20240101000005_create_totp.sql"),
-    ),
-];
+const PG_FILES: [(&str, &str); 7] = tree!(
+    "",
+    "20240101000000_create_users.sql",
+    "20240101000001_create_sessions.sql",
+    "20240101000002_create_verification_tokens.sql",
+    "20240101000003_create_password_reset_tokens.sql",
+    "20240101000005_create_email_outbox.sql",
+    "20240101000007_create_oauth_accounts.sql",
+    "20240101000008_create_totp.sql",
+);
 
-const DECLARED_TABLES: [&str; 9] = [
-    "users",
-    "sessions",
-    "verification_tokens",
-    "password_reset_tokens",
-    "email_outbox",
-    "oauth_accounts",
-    "totp_secrets",
-    "totp_used_codes",
-    "two_factor_tokens",
-];
+const MYSQL_FILES: [(&str, &str); 6] = tree!(
+    "mysql/",
+    "20240101000000_create_users.sql",
+    "20240101000001_create_sessions.sql",
+    "20240101000002_create_tokens.sql",
+    "20240101000003_create_email_outbox.sql",
+    "20240101000004_create_oauth_accounts.sql",
+    "20240101000005_create_totp.sql",
+);
+
+const DECLARED_TABLES: &str =
+    "users sessions verification_tokens password_reset_tokens email_outbox
+oauth_accounts totp_secrets totp_used_codes two_factor_tokens";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialect {
@@ -88,20 +48,20 @@ enum Dialect {
     MySql,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Schema {
     tables: BTreeMap<String, Table>,
     indexes: BTreeMap<String, Index>,
-    foreign_keys: BTreeSet<ForeignKey>,
+    /// Canonical `foreign key <table>.<column> -> <table>(<column>) ON DELETE <action>` lines.
+    foreign_keys: BTreeSet<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Table {
     columns: Vec<Column>,
     primary_key: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Column {
     name: String,
     ty: String,
@@ -110,44 +70,40 @@ struct Column {
     collation: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Index {
     table: String,
     columns: Vec<String>,
     unique: bool,
-    /// The index is built on an expression (`LOWER(email)`), not the bare column.
+    /// Built on an expression (`LOWER(email)`), not the bare column.
     case_folded: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ForeignKey {
-    from_table: String,
-    from_column: String,
-    to_table: String,
-    to_column: String,
-    on_delete: String,
+impl Index {
+    fn new(table: &str, columns: Vec<String>, unique: bool, case_folded: bool) -> Self {
+        Index {
+            table: table.trim().to_ascii_lowercase(),
+            columns,
+            unique,
+            case_folded,
+        }
+    }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Parser
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn parse_tree(dialect: Dialect, files: &[(&str, &str)]) -> Schema {
-    parse_sources(
-        dialect,
-        &files.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+static TREES: LazyLock<(Schema, Schema)> = LazyLock::new(|| {
+    (
+        parse(Dialect::Postgres, &PG_FILES),
+        parse(Dialect::MySql, &MYSQL_FILES),
     )
-}
+});
 
-fn parse_sources(dialect: Dialect, sources: &[&str]) -> Schema {
+// ── Parser ───────────────────────────────────────────────────────────────────
+
+fn parse(dialect: Dialect, files: &[(&str, &str)]) -> Schema {
     let mut schema = Schema::default();
-    for source in sources {
-        for statement in split_statements(&strip_comments(source)) {
-            let tokens = tokenize(&statement);
-            let Some(head) = tokens.first() else {
-                continue;
-            };
-            if !head.eq_ignore_ascii_case("create") {
+    for (_, source) in files {
+        for statement in split(&strip_comments(source), |c| c == ';') {
+            let tokens = tokenize(statement);
+            if !word(tokens.first().copied(), "create") {
                 continue;
             }
             match tokens.get(1).map(|t| t.to_ascii_uppercase()).as_deref() {
@@ -161,83 +117,54 @@ fn parse_sources(dialect: Dialect, sources: &[&str]) -> Schema {
     schema
 }
 
-fn parse_table(dialect: Dialect, tokens: &[String], schema: &mut Schema) {
-    let mut cursor = 2;
-    if tokens
-        .get(cursor)
-        .is_some_and(|t| t.eq_ignore_ascii_case("if"))
-    {
-        cursor += 3;
+fn parse_table(dialect: Dialect, tokens: &[&str], schema: &mut Schema) {
+    let mut at = 2;
+    if word(tokens.get(at).copied(), "if") {
+        at += 3;
     }
-    let table_name = tokens[cursor].to_ascii_lowercase();
-    let body = inner(&tokens[cursor + 1]);
-
-    let mut table = Table::default();
-    for item in split_top_level(&body) {
-        let tokens = tokenize(&item);
-        let Some(head) = tokens.first() else {
+    let table = tokens[at].to_ascii_lowercase();
+    let mut parsed = Table::default();
+    for item in split(inner(tokens[at + 1]), |c| c == ',') {
+        let tokens = tokenize(item);
+        let Some(head) = tokens.first().map(|t| t.to_ascii_uppercase()) else {
             continue;
         };
-        let head = head.to_ascii_uppercase();
         match head.as_str() {
-            "CONSTRAINT" => {
-                let constraint = tokens[1].to_ascii_lowercase();
-                match tokens[2].to_ascii_uppercase().as_str() {
-                    "UNIQUE" => {
-                        register_index(schema, constraint, &table_name, &tokens[3], true);
-                    }
-                    "FOREIGN" => register_foreign_key(
-                        schema,
-                        &table_name,
-                        &tokens[4],
-                        &tokens[6],
-                        tokens.get(9).map(String::as_str),
-                    ),
-                    "PRIMARY" => table.primary_key = column_list(&tokens[3]),
-                    "CHECK" => {}
-                    other => panic!("unsupported constraint `{other}` in `{table_name}`"),
-                }
+            "CONSTRAINT" => match tokens[2].to_ascii_uppercase().as_str() {
+                "UNIQUE" => register_index(schema, tokens[1], &table, tokens[3], true),
+                "FOREIGN" => fk(schema, &table, tokens[4], tokens[6], tokens.get(9).copied()),
+                "PRIMARY" => parsed.primary_key = column_list(tokens[3]),
+                "CHECK" => {}
+                other => panic!("unsupported constraint `{other}` in `{table}`"),
+            },
+            "UNIQUE" if word(tokens.get(1).copied(), "key") => {
+                register_index(schema, tokens[2], &table, tokens[3], true)
             }
-            "UNIQUE" if tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("key")) => {
-                let index = tokens[2].to_ascii_lowercase();
-                register_index(schema, index, &table_name, &tokens[3], true);
-            }
-            "KEY" => {
-                let index = tokens[1].to_ascii_lowercase();
-                register_index(schema, index, &table_name, &tokens[2], false);
-            }
-            "PRIMARY" => table.primary_key = column_list(&tokens[2]),
-            "FOREIGN" => register_foreign_key(
-                schema,
-                &table_name,
-                &tokens[2],
-                &tokens[4],
-                tokens.get(7).map(String::as_str),
-            ),
+            "KEY" => register_index(schema, tokens[1], &table, tokens[2], false),
+            "PRIMARY" => parsed.primary_key = column_list(tokens[2]),
+            "FOREIGN" => fk(schema, &table, tokens[2], tokens[4], tokens.get(7).copied()),
             _ => {
-                let (column, primary) = parse_column(dialect, &tokens, &table_name, schema);
+                let (column, primary) = parse_column(dialect, &tokens, &table, schema);
                 if primary {
-                    table.primary_key.push(column.name.clone());
+                    parsed.primary_key.push(column.name.clone());
                 }
-                table.columns.push(column);
+                parsed.columns.push(column);
             }
         }
     }
     // A primary key column is NOT NULL by definition in both engines.
-    for name in &table.primary_key {
-        if let Some(column) = table.columns.iter_mut().find(|column| &column.name == name) {
+    for name in &parsed.primary_key {
+        if let Some(column) = parsed.columns.iter_mut().find(|c| &c.name == name) {
             column.nullable = false;
         }
     }
-    assert!(
-        schema.tables.insert(table_name.clone(), table).is_none(),
-        "table `{table_name}` is declared more than once"
-    );
+    let replaced = schema.tables.insert(table.clone(), parsed);
+    assert!(replaced.is_none(), "duplicate table `{table}`");
 }
 
 fn parse_column(
     dialect: Dialect,
-    tokens: &[String],
+    tokens: &[&str],
     table: &str,
     schema: &mut Schema,
 ) -> (Column, bool) {
@@ -245,71 +172,54 @@ fn parse_column(
     let mut primary = false;
     let mut column = Column {
         name: name.clone(),
-        ty: canonical_type(dialect, &tokens[1]),
+        ty: canonical_type(dialect, tokens[1]),
         nullable: true,
         default: None,
         collation: None,
     };
 
-    let mut cursor = 2;
-    while cursor < tokens.len() {
-        let attribute = tokens[cursor].to_ascii_uppercase();
-        match attribute.as_str() {
-            "NOT"
-                if tokens
-                    .get(cursor + 1)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("null")) =>
-            {
+    let mut at = 2;
+    while at < tokens.len() {
+        match tokens[at].to_ascii_uppercase().as_str() {
+            "NOT" if word(tokens.get(at + 1).copied(), "null") => {
                 column.nullable = false;
-                cursor += 2;
+                at += 2;
             }
-            "PRIMARY"
-                if tokens
-                    .get(cursor + 1)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("key")) =>
-            {
+            "PRIMARY" if word(tokens.get(at + 1).copied(), "key") => {
                 primary = true;
-                cursor += 2;
+                at += 2;
             }
             "DEFAULT" => {
-                column.default = Some(canonical_default(&tokens[cursor + 1]));
-                cursor += 2;
+                column.default = Some(canonical_default(tokens[at + 1]));
+                at += 2;
             }
             "COLLATE" => {
-                column.collation = Some(tokens[cursor + 1].to_ascii_lowercase());
-                cursor += 2;
+                column.collation = Some(tokens[at + 1].to_ascii_lowercase());
+                at += 2;
             }
             "REFERENCES" => {
-                register_foreign_key(
-                    schema,
-                    table,
-                    &format!("({name})"),
-                    &tokens[cursor + 1],
-                    tokens.get(cursor + 4).map(String::as_str),
-                );
-                cursor += 5;
+                let (from, target) = (format!("({name})"), tokens[at + 1]);
+                let on_delete = tokens.get(at + 4).copied();
+                fk(schema, table, &from, target, on_delete);
+                at += 5;
             }
-            "ON" => cursor += 3,
-            _ => cursor += 1,
+            "ON" => at += 3,
+            _ => at += 1,
         }
     }
     (column, primary)
 }
 
-fn parse_index(tokens: &[String], mut cursor: usize, unique: bool, schema: &mut Schema) {
-    if tokens
-        .get(cursor)
-        .is_some_and(|t| t.eq_ignore_ascii_case("if"))
-    {
-        cursor += 3;
+fn parse_index(tokens: &[&str], mut at: usize, unique: bool, schema: &mut Schema) {
+    if word(tokens.get(at).copied(), "if") {
+        at += 3;
     }
-    let name = tokens[cursor].to_ascii_lowercase();
+    let name = tokens[at].to_ascii_lowercase();
     // Everything after `ON` is `table (columns)`, with or without a space before the group.
-    let target = tokens[cursor + 2..].join(" ");
+    let target = tokens[at + 2..].join(" ");
     let (table, columns) = target
         .split_once('(')
         .unwrap_or_else(|| panic!("index `{name}` has no column list: `{target}`"));
-    let table = table.trim().to_ascii_lowercase();
 
     let mut index_columns = Vec::new();
     let mut case_folded = false;
@@ -325,339 +235,210 @@ fn parse_index(tokens: &[String], mut cursor: usize, unique: bool, schema: &mut 
             None => index_columns.push(expression),
         }
     }
-    let index = Index {
-        table,
-        columns: index_columns,
-        unique,
-        case_folded,
-    };
-    assert!(
-        schema.indexes.insert(name.clone(), index).is_none(),
-        "index `{name}` is declared more than once"
-    );
+    let index = Index::new(table, index_columns, unique, case_folded);
+    insert_index(schema, &name, index);
 }
 
-fn register_index(schema: &mut Schema, name: String, table: &str, columns: &str, unique: bool) {
-    let index = Index {
-        table: table.to_string(),
-        columns: column_list(columns),
-        unique,
-        case_folded: false,
-    };
-    assert!(
-        schema.indexes.insert(name.clone(), index).is_none(),
-        "index `{name}` is declared more than once"
-    );
+fn register_index(schema: &mut Schema, name: &str, table: &str, columns: &str, unique: bool) {
+    let index = Index::new(table, column_list(columns), unique, false);
+    insert_index(schema, name, index);
 }
 
-fn register_foreign_key(
-    schema: &mut Schema,
-    table: &str,
-    from: &str,
-    to: &str,
-    on_delete: Option<&str>,
-) {
+fn insert_index(schema: &mut Schema, name: &str, index: Index) {
+    let replaced = schema.indexes.insert(name.to_ascii_lowercase(), index);
+    assert!(replaced.is_none(), "duplicate index `{name}`");
+}
+
+fn fk(schema: &mut Schema, table: &str, from: &str, to: &str, on_delete: Option<&str>) {
+    let from = column_list(from)[0].clone();
     let (to_table, to_column) = split_qualified(to);
-    schema.foreign_keys.insert(ForeignKey {
-        from_table: table.to_string(),
-        from_column: column_list(from)[0].clone(),
-        to_table,
-        to_column,
-        on_delete: on_delete.unwrap_or("NO ACTION").to_ascii_uppercase(),
-    });
+    let on_delete = on_delete.map_or("NO ACTION".to_string(), |word| word.to_ascii_uppercase());
+    schema.foreign_keys.insert(format!(
+        "foreign key {table}.{from} -> {to_table}({to_column}) ON DELETE {on_delete}"
+    ));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Comparison
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Comparison ───────────────────────────────────────────────────────────────
 
-fn compare(postgres: &Schema, mysql: &Schema) -> Vec<String> {
-    let mut problems = Vec::new();
+#[derive(Default)]
+struct Report {
+    problems: Vec<String>,
+}
 
-    for name in postgres.tables.keys() {
-        if !mysql.tables.contains_key(name) {
-            problems.push(format!("table `{name}` exists only in the postgres tree"));
+impl Report {
+    fn diff(&mut self, subject: &str, field: &str, pg: &dyn Debug, my: &dyn Debug) {
+        let (pg, my) = (format!("{pg:?}"), format!("{my:?}"));
+        if pg != my {
+            let message = format!("`{subject}` {field}: postgres {pg}, mysql {my}");
+            self.problems.push(message);
         }
     }
-    for name in mysql.tables.keys() {
-        if !postgres.tables.contains_key(name) {
-            problems.push(format!("table `{name}` exists only in the mysql tree"));
-        }
+
+    fn only(&mut self, subject: &str, tree: &str) {
+        let message = format!("{subject} exists only in the {tree} tree");
+        self.problems.push(message);
+    }
+}
+
+fn compare(pg: &Schema, my: &Schema) -> Vec<String> {
+    let mut report = Report::default();
+    for name in pg.tables.keys().filter(|n| !my.tables.contains_key(*n)) {
+        report.only(&format!("table `{name}`"), "postgres");
+    }
+    for name in my.tables.keys().filter(|n| !pg.tables.contains_key(*n)) {
+        report.only(&format!("table `{name}`"), "mysql");
     }
 
-    for (name, expected) in &postgres.tables {
-        let Some(actual) = mysql.tables.get(name) else {
+    for (name, pg_table) in &pg.tables {
+        let Some(my_table) = my.tables.get(name) else {
             continue;
         };
-        let expected_order: Vec<&str> = expected
-            .columns
-            .iter()
-            .map(|column| column.name.as_str())
-            .collect();
-        let actual_order: Vec<&str> = actual
-            .columns
-            .iter()
-            .map(|column| column.name.as_str())
-            .collect();
-        if expected_order != actual_order {
-            problems.push(format!(
-                "`{name}` columns differ: postgres {expected_order:?}, mysql {actual_order:?}"
-            ));
-        }
-
-        for expected_column in &expected.columns {
-            let Some(actual_column) = actual
-                .columns
-                .iter()
-                .find(|column| column.name == expected_column.name)
-            else {
+        let order = (column_names(pg_table), column_names(my_table));
+        report.diff(name, "column order", &order.0, &order.1);
+        for pg_col in &pg_table.columns {
+            let Some(my_col) = find_column(my_table, &pg_col.name) else {
                 continue;
             };
-            let column = format!("{name}.{}", expected_column.name);
-            if expected_column.ty != actual_column.ty {
-                problems.push(format!(
-                    "`{column}` type differs: postgres {}, mysql {}",
-                    expected_column.ty, actual_column.ty
-                ));
-            }
-            if expected_column.nullable != actual_column.nullable {
-                problems.push(format!(
-                    "`{column}` nullability differs: postgres {}, mysql {}",
-                    expected_column.nullable, actual_column.nullable
-                ));
-            }
-            if !defaults_agree(
-                &expected_column.ty,
-                &expected_column.default,
-                &actual_column.default,
-            ) {
-                problems.push(format!(
-                    "`{column}` default differs: postgres {:?}, mysql {:?}",
-                    expected_column.default, actual_column.default
-                ));
+            let column = format!("{name}.{}", pg_col.name);
+            report.diff(&column, "type", &pg_col.ty, &my_col.ty);
+            report.diff(&column, "nullable", &pg_col.nullable, &my_col.nullable);
+            if !defaults_agree(&pg_col.ty, &pg_col.default, &my_col.default) {
+                report.diff(&column, "default", &pg_col.default, &my_col.default);
             }
         }
-
-        if expected.primary_key != actual.primary_key {
-            problems.push(format!(
-                "`{name}` primary key differs: postgres {:?}, mysql {:?}",
-                expected.primary_key, actual.primary_key
-            ));
-        }
+        let key = (&pg_table.primary_key, &my_table.primary_key);
+        report.diff(name, "primary key", key.0, key.1);
     }
 
-    for (name, expected) in &postgres.indexes {
-        match mysql.indexes.get(name) {
-            None => problems.push(format!("index `{name}` exists only in the postgres tree")),
-            Some(actual) => {
-                if expected.table != actual.table {
-                    problems.push(format!(
-                        "index `{name}` targets {} on postgres and {} on mysql",
-                        expected.table, actual.table
-                    ));
-                }
-                if expected.columns != actual.columns {
-                    problems.push(format!(
-                        "index `{name}` columns differ: postgres {:?}, mysql {:?}",
-                        expected.columns, actual.columns
-                    ));
-                }
-                if expected.unique != actual.unique {
-                    problems.push(format!(
-                        "index `{name}` uniqueness differs: postgres {}, mysql {}",
-                        expected.unique, actual.unique
-                    ));
-                }
-            }
-        }
+    for (name, pg_index) in &pg.indexes {
+        let Some(my_index) = my.indexes.get(name) else {
+            report.only(&format!("index `{name}`"), "postgres");
+            continue;
+        };
+        report.diff(name, "target table", &pg_index.table, &my_index.table);
+        report.diff(name, "columns", &pg_index.columns, &my_index.columns);
+        report.diff(name, "unique", &pg_index.unique, &my_index.unique);
     }
-    for name in mysql.indexes.keys() {
-        if !postgres.indexes.contains_key(name) {
-            problems.push(format!("index `{name}` exists only in the mysql tree"));
+    for name in my.indexes.keys().filter(|n| !pg.indexes.contains_key(*n)) {
+        report.only(&format!("index `{name}`"), "mysql");
+    }
+
+    for (tree, mine, theirs) in [
+        ("postgres", &pg.foreign_keys, &my.foreign_keys),
+        ("mysql", &my.foreign_keys, &pg.foreign_keys),
+    ] {
+        for foreign_key in mine.difference(theirs) {
+            report.only(foreign_key, tree);
         }
     }
 
-    for foreign_key in postgres.foreign_keys.difference(&mysql.foreign_keys) {
-        problems.push(format!(
-            "foreign key {}.{} -> {}({}) ON DELETE {} exists only in the postgres tree",
-            foreign_key.from_table,
-            foreign_key.from_column,
-            foreign_key.to_table,
-            foreign_key.to_column,
-            foreign_key.on_delete
-        ));
-    }
-    for foreign_key in mysql.foreign_keys.difference(&postgres.foreign_keys) {
-        problems.push(format!(
-            "foreign key {}.{} -> {}({}) ON DELETE {} exists only in the mysql tree",
-            foreign_key.from_table,
-            foreign_key.from_column,
-            foreign_key.to_table,
-            foreign_key.to_column,
-            foreign_key.on_delete
-        ));
-    }
-
-    problems
+    report.problems
 }
 
-/// The only permitted default divergence: PostgreSQL mints the row id server-side, MySQL takes
-/// the id the application supplies, so those columns carry no default there.
-fn defaults_agree(ty: &str, postgres: &Option<String>, mysql: &Option<String>) -> bool {
-    postgres == mysql || (ty == "uuid" && postgres.as_deref() == Some("uuid") && mysql.is_none())
+fn find_column<'a>(table: &'a Table, name: &str) -> Option<&'a Column> {
+    table.columns.iter().find(|column| column.name == name)
+}
+
+fn column_names(table: &Table) -> Vec<&str> {
+    table.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+fn column_type<'a>(schema: &'a Schema, table: &str, column: &str) -> &'a str {
+    let parsed = schema
+        .tables
+        .get(table)
+        .unwrap_or_else(|| panic!("table `{table}` is missing"));
+    find_column(parsed, column)
+        .unwrap_or_else(|| panic!("column `{table}.{column}` is missing"))
+        .ty
+        .as_str()
+}
+
+/// Only divergence allowed: PostgreSQL mints the id server-side, MySQL takes the application's.
+fn defaults_agree(ty: &str, pg: &Option<String>, my: &Option<String>) -> bool {
+    pg == my || (ty == "uuid" && pg.as_deref() == Some("uuid") && my.is_none())
 }
 
 fn duplicate_shapes(schema: &Schema) -> Vec<String> {
-    let mut seen: BTreeMap<(String, Vec<String>), &str> = BTreeMap::new();
+    let mut seen: BTreeMap<(&str, &[String]), &str> = BTreeMap::new();
     let mut duplicates = Vec::new();
     for (name, index) in &schema.indexes {
-        let shape = (index.table.clone(), index.columns.clone());
-        if let Some(previous) = seen.insert(shape, name.as_str()) {
+        let shape = (index.table.as_str(), index.columns.as_slice());
+        if let Some(previous) = seen.insert(shape, name) {
             duplicates.push(format!("`{previous}` and `{name}` index the same columns"));
         }
     }
     duplicates
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tokenising helpers
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Scanning ─────────────────────────────────────────────────────────────────
 
 fn strip_comments(source: &str) -> String {
     source
         .lines()
-        .map(|line| match line.find("--") {
-            Some(offset) => &line[..offset],
-            None => line,
-        })
+        .map(strip_comment)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn split_statements(source: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut dollar_quoted = false;
-    let characters: Vec<char> = source.chars().collect();
-    let mut cursor = 0;
-    while cursor < characters.len() {
-        let character = characters[cursor];
-        if !quoted && character == '$' && characters.get(cursor + 1) == Some(&'$') {
-            dollar_quoted = !dollar_quoted;
-            current.push_str("$$");
-            cursor += 2;
-            continue;
-        }
-        if !dollar_quoted {
-            if character == '\'' {
-                quoted = !quoted;
-            } else if character == ';' && !quoted {
-                statements.push(current.trim().to_string());
-                current.clear();
-                cursor += 1;
-                continue;
-            }
-        }
-        current.push(character);
-        cursor += 1;
-    }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        statements.push(tail.to_string());
-    }
-    statements
+fn strip_comment(line: &str) -> &str {
+    line.split_once("--").map_or(line, |(code, _)| code)
 }
 
-/// Splits on whitespace outside parentheses and string literals, so a parenthesised group stays
-/// one token even when it contains spaces.
-fn tokenize(source: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-    let mut quoted = false;
-    for character in source.chars() {
-        if character == '\'' {
-            quoted = !quoted;
-            current.push(character);
-            continue;
-        }
-        if quoted {
-            current.push(character);
-            continue;
-        }
-        match character {
-            '(' => {
-                depth += 1;
-                current.push(character);
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                current.push(character);
-            }
-            character if character.is_whitespace() && depth == 0 => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            character => current.push(character),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
-fn split_top_level(body: &str) -> Vec<String> {
+/// Splits `source` on `is_separator` at parenthesis depth zero, outside string literals and `$$`
+/// bodies; parts are trimmed and empty ones dropped.
+fn split(source: &str, is_separator: impl Fn(char) -> bool) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut depth = 0usize;
-    let mut quoted = false;
-    for character in body.chars() {
-        if character == '\'' {
-            quoted = !quoted;
-            current.push(character);
+    let (mut quoted, mut dollar) = (false, false);
+    let mut characters = source.char_indices().peekable();
+    while let Some((at, character)) = characters.next() {
+        if !quoted && character == '$' && characters.peek().is_some_and(|(_, next)| *next == '$') {
+            dollar = !dollar;
+            characters.next();
             continue;
         }
-        if quoted {
-            current.push(character);
+        if quoted || dollar {
+            quoted &= character != '\'';
             continue;
         }
         match character {
-            '(' => {
-                depth += 1;
-                current.push(character);
+            '\'' => quoted = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && is_separator(character) => {
+                push_part(&mut parts, &source[start..at]);
+                start = at + character.len_utf8();
             }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                current.push(character);
-            }
-            ',' if depth == 0 => {
-                parts.push(current.trim().to_string());
-                current.clear();
-            }
-            character => current.push(character),
+            _ => {}
         }
     }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        parts.push(tail.to_string());
-    }
+    push_part(&mut parts, &source[start..]);
     parts
 }
 
-fn inner(group: &str) -> String {
+fn push_part<'a>(parts: &mut Vec<&'a str>, part: &'a str) {
+    parts.extend(Some(part.trim()).filter(|part| !part.is_empty()));
+}
+
+/// Splits on whitespace outside parentheses and string literals, so parenthesised groups stay whole.
+fn tokenize(source: &str) -> Vec<&str> {
+    split(source, char::is_whitespace)
+}
+
+fn word(token: Option<&str>, expected: &str) -> bool {
+    token.is_some_and(|token| token.eq_ignore_ascii_case(expected))
+}
+
+fn inner(group: &str) -> &str {
     let trimmed = group.trim();
-    assert!(
-        trimmed.starts_with('(') && trimmed.ends_with(')'),
-        "expected a parenthesised group, got `{trimmed}`"
-    );
-    trimmed[1..trimmed.len() - 1].to_string()
+    let inner = trimmed.strip_prefix('(').and_then(|g| g.strip_suffix(')'));
+    inner.unwrap_or_else(|| panic!("expected a parenthesised group, got `{trimmed}`"))
 }
 
 fn column_list(group: &str) -> Vec<String> {
-    split_top_level(&inner(group))
+    split(inner(group), |c| c == ',')
         .iter()
         .map(|column| column.to_ascii_lowercase())
         .collect()
@@ -667,101 +448,67 @@ fn split_qualified(reference: &str) -> (String, String) {
     let (table, columns) = reference
         .split_once('(')
         .unwrap_or_else(|| panic!("expected `table(column)`, got `{reference}`"));
-    (
-        table.trim().to_ascii_lowercase(),
-        column_list(&format!("({columns}"))[0].clone(),
-    )
+    let table = table.trim().to_ascii_lowercase();
+    (table, column_list(&format!("({columns}"))[0].clone())
 }
 
 fn canonical_type(dialect: Dialect, raw: &str) -> String {
     let upper = raw.to_ascii_uppercase();
-    match dialect {
-        Dialect::Postgres => match upper.as_str() {
-            "UUID" => "uuid".to_string(),
-            "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => "timestamp".to_string(),
-            "BYTEA" => "bytes".to_string(),
-            "JSONB" => "json".to_string(),
-            "TEXT" => "text".to_string(),
-            "BOOLEAN" => "bool".to_string(),
-            "INT" | "INTEGER" => "int".to_string(),
-            _ => upper.to_ascii_lowercase(),
-        },
-        Dialect::MySql => match upper.as_str() {
-            "BINARY(16)" => "uuid".to_string(),
-            "DATETIME(6)" => "timestamp".to_string(),
-            "TEXT" => "text".to_string(),
-            "JSON" => "json".to_string(),
-            "BOOLEAN" => "bool".to_string(),
-            "INT" => "int".to_string(),
-            _ if upper.starts_with("VARBINARY(") => "bytes".to_string(),
-            _ => upper.to_ascii_lowercase(),
-        },
+    match upper.as_str() {
+        "UUID" | "BINARY(16)" => "uuid",
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" | "DATETIME(6)" => "timestamp",
+        "BYTEA" => "bytes",
+        "JSONB" | "JSON" => "json",
+        "TEXT" => "text",
+        "BOOLEAN" => "bool",
+        "INT" | "INTEGER" => "int",
+        _ if dialect == Dialect::MySql && upper.starts_with("VARBINARY(") => "bytes",
+        _ => return upper.to_ascii_lowercase(),
     }
+    .to_string()
 }
 
 fn canonical_default(raw: &str) -> String {
     match raw.to_ascii_uppercase().as_str() {
-        "NOW()" | "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP(6)" => "now".to_string(),
-        "GEN_RANDOM_UUID()" => "uuid".to_string(),
-        "FALSE" => "false".to_string(),
-        "TRUE" => "true".to_string(),
-        "'[]'" | "(JSON_ARRAY())" => "empty_array".to_string(),
-        _ => raw.to_ascii_lowercase(),
+        "NOW()" | "CURRENT_TIMESTAMP" | "CURRENT_TIMESTAMP(6)" => "now",
+        "GEN_RANDOM_UUID()" => "uuid",
+        "FALSE" => "false",
+        "TRUE" => "true",
+        "'[]'" | "(JSON_ARRAY())" => "empty_array",
+        _ => return raw.to_ascii_lowercase(),
     }
+    .to_string()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Tests ────────────────────────────────────────────────────────────────────
 
 #[test]
 fn postgres_and_mysql_trees_are_in_parity() {
-    let postgres = parse_tree(Dialect::Postgres, &PG_FILES);
-    let mysql = parse_tree(Dialect::MySql, &MYSQL_FILES);
-    let problems = compare(&postgres, &mysql);
-    assert!(
-        problems.is_empty(),
-        "migration trees disagree:\n{}",
-        problems.join("\n")
-    );
+    let (pg, my) = &*TREES;
+    let problems = compare(pg, my);
+    let joined = problems.join("\n");
+    assert!(problems.is_empty(), "trees disagree: {joined}");
 
-    let declared: BTreeSet<&str> = DECLARED_TABLES.into_iter().collect();
-    let parsed: BTreeSet<&str> = postgres.tables.keys().map(String::as_str).collect();
-    assert_eq!(
-        parsed, declared,
-        "the parsed table set is not the declared one"
-    );
-    assert_eq!(
-        mysql
+    let declared: BTreeSet<&str> = DECLARED_TABLES.split_whitespace().collect();
+    for (tree, schema) in [("postgres", pg), ("mysql", my)] {
+        let tables: BTreeSet<&str> = schema.tables.keys().map(String::as_str).collect();
+        assert_eq!(tables, declared, "{tree} table set");
+        // Pins the parse itself: two empty models would also "agree".
+        let columns = schema
             .tables
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        declared
-    );
-
-    // Pins the parse itself: two empty models would also "agree".
-    for schema in [&postgres, &mysql] {
-        assert_eq!(schema.tables.len(), 9, "tables");
-        assert_eq!(schema.indexes.len(), 17, "indexes");
-        assert_eq!(schema.foreign_keys.len(), 7, "foreign keys");
-        assert_eq!(
-            schema
-                .tables
-                .values()
-                .map(|table| table.columns.len())
-                .sum::<usize>(),
-            55,
-            "columns"
-        );
+            .values()
+            .map(|t| t.columns.len())
+            .sum::<usize>();
+        assert_eq!(schema.tables.len(), 9, "{tree} tables");
+        assert_eq!(schema.indexes.len(), 17, "{tree} indexes");
+        assert_eq!(schema.foreign_keys.len(), 7, "{tree} foreign keys");
+        assert_eq!(columns, 55, "{tree} columns");
     }
 }
 
 #[test]
 fn declared_type_equivalences_hold() {
-    let postgres = parse_tree(Dialect::Postgres, &PG_FILES);
-    let mysql = parse_tree(Dialect::MySql, &MYSQL_FILES);
-
+    let (pg, my) = &*TREES;
     let pairs = [
         ("users", "id", "uuid"),
         ("sessions", "id", "uuid"),
@@ -775,193 +522,134 @@ fn declared_type_equivalences_hold() {
         ("users", "email_verified", "bool"),
     ];
     for (table, column, expected) in pairs {
-        assert_eq!(
-            column_type(&postgres, table, column),
-            expected,
-            "postgres {table}.{column}"
-        );
-        assert_eq!(
-            column_type(&mysql, table, column),
-            expected,
-            "mysql {table}.{column}"
-        );
+        for (tree, schema) in [("postgres", pg), ("mysql", my)] {
+            let actual = column_type(schema, table, column);
+            assert_eq!(actual, expected, "{tree} {table}.{column}");
+        }
     }
+}
+
+fn email_index(schema: &Schema) -> &Index {
+    let index = schema.indexes.get("uq_users_email");
+    index.expect("uq_users_email must exist")
 }
 
 #[test]
 fn email_uniqueness_is_case_insensitive_and_accent_sensitive() {
-    let postgres = parse_tree(Dialect::Postgres, &PG_FILES);
-    let mysql = parse_tree(Dialect::MySql, &MYSQL_FILES);
+    let (pg, my) = &*TREES;
 
-    let index = postgres
-        .indexes
-        .get("uq_users_email")
-        .expect("postgres must carry uq_users_email");
-    assert!(index.unique, "uq_users_email must be unique");
-    assert_eq!(index.columns, ["email"]);
+    for schema in [pg, my] {
+        assert!(email_index(schema).unique, "uq_users_email must be unique");
+        assert_eq!(email_index(schema).columns, ["email"]);
+    }
     assert!(
-        index.case_folded,
-        "the postgres index must be built on LOWER(email), so byte-wise equality folds case"
+        email_index(pg).case_folded,
+        "postgres must index LOWER(email), so byte-wise equality folds case"
+    );
+    assert!(
+        !email_index(my).case_folded,
+        "mysql folds via the column collation"
     );
 
-    let email = mysql
-        .tables
-        .get("users")
-        .and_then(|table| table.columns.iter().find(|column| column.name == "email"))
-        .expect("mysql users.email");
+    let users = my.tables.get("users").expect("mysql users");
+    let email = find_column(users, "email").expect("mysql users.email");
+    let collation = email.collation.as_deref();
     assert_eq!(
-        email.collation.as_deref(),
+        collation,
         Some("utf8mb4_0900_as_ci"),
-        "mysql email must be accent-sensitive and case-insensitive"
-    );
-
-    let mysql_index = mysql
-        .indexes
-        .get("uq_users_email")
-        .expect("mysql must carry uq_users_email");
-    assert!(mysql_index.unique);
-    assert_eq!(mysql_index.columns, ["email"]);
-    assert!(
-        !mysql_index.case_folded,
-        "mysql folds through the column collation, not a functional index"
+        "mysql email collation"
     );
 
     for (name, text) in MYSQL_FILES {
-        assert!(
-            !text.contains("utf8mb4_0900_ai_ci") && !text.contains("utf8mb4_0900_as_cs"),
-            "{name}: an accent-insensitive or case-sensitive collation breaks the uniqueness rule"
-        );
+        let wrong = text.contains("utf8mb4_0900_ai_ci") || text.contains("utf8mb4_0900_as_cs");
+        assert!(!wrong, "{name}: wrong email collation");
     }
 }
 
 #[test]
 fn session_token_hash_is_varchar_64_on_both_engines() {
-    let postgres = parse_tree(Dialect::Postgres, &PG_FILES);
-    let mysql = parse_tree(Dialect::MySql, &MYSQL_FILES);
-    assert_eq!(
-        column_type(&postgres, "sessions", "token_hash"),
-        "varchar(64)"
-    );
-    assert_eq!(column_type(&mysql, "sessions", "token_hash"), "varchar(64)");
+    let (pg, my) = &*TREES;
+    for (tree, schema) in [("postgres", pg), ("mysql", my)] {
+        let actual = column_type(schema, "sessions", "token_hash");
+        assert_eq!(actual, "varchar(64)", "{tree} sessions.token_hash");
+    }
 }
 
 #[test]
 fn every_table_and_index_is_guarded() {
     for (name, text) in PG_FILES {
-        let statements = text.matches("CREATE TABLE").count();
-        let guarded = text.matches("CREATE TABLE IF NOT EXISTS").count();
-        assert_eq!(
-            statements, guarded,
-            "{name}: every CREATE TABLE needs IF NOT EXISTS"
-        );
-
-        let indexes =
-            text.matches("CREATE INDEX").count() + text.matches("CREATE UNIQUE INDEX").count();
-        let guarded_indexes = text.matches("INDEX IF NOT EXISTS").count();
-        assert_eq!(
-            indexes, guarded_indexes,
-            "{name}: every index needs IF NOT EXISTS"
-        );
+        assert_eq!(unguarded_tables(text), 0, "{name}: unguarded CREATE TABLE");
+        assert_eq!(unguarded_indexes(text), 0, "{name}: unguarded index");
     }
-
     for (name, text) in MYSQL_FILES {
-        assert!(
-            !text.contains("CREATE INDEX") && !text.contains("CREATE UNIQUE INDEX"),
-            "{name}: mysql has no CREATE INDEX IF NOT EXISTS, so indexes belong in the table body"
-        );
-        let statements = text.matches("CREATE TABLE").count();
-        let guarded = text.matches("CREATE TABLE IF NOT EXISTS").count();
-        assert_eq!(
-            statements, guarded,
-            "{name}: every CREATE TABLE needs IF NOT EXISTS"
-        );
+        let standalone = count(text, "CREATE INDEX") + count(text, "CREATE UNIQUE INDEX");
+        assert_eq!(standalone, 0, "{name}: indexes belong in the table body");
+        assert_eq!(unguarded_tables(text), 0, "{name}: unguarded CREATE TABLE");
     }
+}
+
+fn unguarded_tables(text: &str) -> usize {
+    count(text, "CREATE TABLE") - count(text, "CREATE TABLE IF NOT EXISTS")
+}
+
+fn unguarded_indexes(text: &str) -> usize {
+    let statements = count(text, "CREATE INDEX") + count(text, "CREATE UNIQUE INDEX");
+    statements - count(text, "INDEX IF NOT EXISTS")
+}
+
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
 }
 
 #[test]
 fn no_migration_carries_a_rollback_script() {
     for (name, text) in PG_FILES.into_iter().chain(MYSQL_FILES) {
         let upper = text.to_ascii_uppercase();
-        assert!(
-            !upper.contains("DOWN MIGRATION") && !upper.contains("ROLLBACK"),
-            "{name}: migrations are forward-only"
-        );
-        assert!(
-            !upper.contains("DROP TABLE") && !upper.contains("DROP INDEX"),
-            "{name}: no rollback statements may remain"
-        );
+        let rollback = upper.contains("DOWN MIGRATION") || upper.contains("ROLLBACK");
+        assert!(!rollback, "{name}: migrations are forward-only");
+        let dropped = upper.contains("DROP TABLE") || upper.contains("DROP INDEX");
+        assert!(!dropped, "{name}: no rollback statements may remain");
     }
 }
 
 #[test]
 fn no_tree_carries_two_indexes_with_the_same_shape() {
-    for (dialect, files) in [
-        (Dialect::Postgres, PG_FILES.as_slice()),
-        (Dialect::MySql, MYSQL_FILES.as_slice()),
-    ] {
-        let schema = parse_tree(dialect, files);
-        let duplicates = duplicate_shapes(&schema);
+    let (pg, my) = &*TREES;
+    for (tree, schema) in [("postgres", pg), ("mysql", my)] {
+        let duplicates = duplicate_shapes(schema);
         assert!(
             duplicates.is_empty(),
-            "redundant indexes:\n{}",
-            duplicates.join("\n")
+            "{tree} redundant indexes: {duplicates:?}"
         );
     }
 }
 
 #[test]
 fn comparator_rejects_an_index_that_exists_in_one_tree_only() {
-    let postgres = parse_sources(
-        Dialect::Postgres,
-        &["CREATE TABLE IF NOT EXISTS t (
-                 id UUID PRIMARY KEY DEFAULT gen_random_uuid()
-             );
-             CREATE INDEX IF NOT EXISTS idx_shared ON t (id);
-             CREATE INDEX IF NOT EXISTS idx_postgres_only ON t (id);"],
-    );
-    let mysql = parse_sources(
-        Dialect::MySql,
-        &["CREATE TABLE IF NOT EXISTS t (
-               id BINARY(16) NOT NULL PRIMARY KEY,
-               KEY idx_shared (id)
-           ) ENGINE=InnoDB;"],
-    );
+    let postgres_sql =
+        "CREATE TABLE IF NOT EXISTS t (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
+        CREATE INDEX IF NOT EXISTS idx_shared ON t (id);
+        CREATE INDEX IF NOT EXISTS idx_postgres_only ON t (id);";
+    let mysql_sql =
+        "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY, KEY idx_shared (id))";
+    let postgres = parse(Dialect::Postgres, &[("postgres", postgres_sql)]);
+    let mysql = parse(Dialect::MySql, &[("mysql", mysql_sql)]);
     let problems = compare(&postgres, &mysql);
-    assert!(
-        problems
-            .iter()
-            .any(|problem| problem.contains("idx_postgres_only")),
-        "an index present in one tree only must fail loudly, got {problems:?}"
-    );
+    let named = problems.iter().any(|p| p.contains("idx_postgres_only"));
+    assert!(named, "one-sided index must fail loudly: {problems:?}");
 }
 
 #[test]
 fn comparator_rejects_two_indexes_with_the_same_shape() {
-    let schema = parse_sources(
-        Dialect::Postgres,
-        &["CREATE TABLE IF NOT EXISTS t (
-               id UUID PRIMARY KEY,
-               CONSTRAINT uq_t_id UNIQUE (id)
-           );
-           CREATE INDEX IF NOT EXISTS idx_t_id ON t (id);"],
-    );
-    let duplicates = duplicate_shapes(&schema);
+    let sql = "CREATE TABLE IF NOT EXISTS t (
+                   id UUID PRIMARY KEY,
+                   CONSTRAINT uq_t_id UNIQUE (id)
+               );
+               CREATE INDEX IF NOT EXISTS idx_t_id ON t (id);";
+    let duplicates = duplicate_shapes(&parse(Dialect::Postgres, &[("postgres", sql)]));
     assert_eq!(
         duplicates.len(),
         1,
-        "a unique constraint duplicated by a plain index must be flagged: {duplicates:?}"
+        "duplicate index shapes: {duplicates:?}"
     );
-}
-
-fn column_type(schema: &Schema, table: &str, column: &str) -> String {
-    schema
-        .tables
-        .get(table)
-        .unwrap_or_else(|| panic!("table `{table}` is missing"))
-        .columns
-        .iter()
-        .find(|candidate| candidate.name == column)
-        .unwrap_or_else(|| panic!("column `{table}.{column}` is missing"))
-        .ty
-        .clone()
 }

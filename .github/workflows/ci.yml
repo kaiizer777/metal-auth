@@ -329,12 +329,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked --release
 
-  # Windows runners cannot run service containers, so this job starts the image's
-  # PostgreSQL 14 rather than skipping the DB-backed tests. Version skew against the
-  # PostgreSQL 18 jobs is deliberate; the image ships 14.
+  # `windows-latest` is Windows Server 2025, which ships PostgreSQL 17. This job is
+  # pinned to windows-2022, the image whose PostgreSQL 14 the steps below assert, and
+  # fails loudly if that layout ever drifts instead of silently testing another server.
   windows-smoke:
     name: Windows Smoke (MSVC, PG14)
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 30
     env:
       DATABASE_URL: postgres://postgres:root@localhost:5432/metal_auth_test
@@ -345,9 +345,27 @@ jobs:
       - name: Start PostgreSQL
         shell: pwsh
         run: |
-          Set-Service postgresql-x64-14 -StartupType Manual
-          Start-Service postgresql-x64-14
+          $service = Get-Service -Name 'postgresql-x64-*' | Select-Object -First 1
+          if (-not $service) {
+            throw 'no postgresql-x64-* service: the windows-2022 image layout changed'
+          }
+          $major = [int]($service.Name -replace '^postgresql-x64-', '')
+          if ($major -ne 14) {
+            throw "expected PostgreSQL 14 on windows-2022, image provides $($service.Name)"
+          }
+          if (-not (Test-Path "$env:PGBIN\pg_isready.exe")) {
+            throw "PGBIN does not point at a PostgreSQL bin directory: '$env:PGBIN'"
+          }
+          Set-Service $service.Name -StartupType Manual
+          Start-Service $service.Name
           $env:PGPASSWORD = 'root'
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & "$env:PGBIN\pg_isready.exe" -h localhost -U postgres -q
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ready) { throw 'PostgreSQL did not accept connections within 60s' }
           & "$env:PGBIN\createdb.exe" -h localhost -U postgres metal_auth_test
       - run: cargo build --locked
         shell: pwsh

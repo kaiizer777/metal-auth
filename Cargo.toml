@@ -2,6 +2,8 @@
 name = "metal-auth"
 version = "0.1.0"
 edition = "2024"
+# Floor set by sqlx 0.9.x (sqlx-core, sqlx-postgres, sqlx-macros).
+# Move it only with the README badge and the pinned `msrv` job toolchain.
 rust-version = "1.94"
 description = "A composable, modular authentication library for Rust"
 repository = "https://github.com/kaiizer777/metal-auth"

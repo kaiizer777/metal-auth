@@ -5,8 +5,8 @@
 **A composable, high-performance authentication library for Rust.**
 
 <p>
-  <a href="https://crates.io/crates/metal-auth"><img src="https://img.shields.io/crates/v/metal-auth?style=style=flat-square&color=dea584&logo=rust" alt="Crates.io"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.75%2B-orange?style=style=flat-square&logo=rust" alt="Rust 1.75+"></a>
+  <a href="https://crates.io/crates/metal-auth"><img src="https://img.shields.io/crates/v/metal-auth?style=flat-square&color=dea584&logo=rust" alt="Crates.io"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.94%2B-orange?style=flat-square&logo=rust" alt="Rust 1.94+"></a>
 <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT" />
   </a>

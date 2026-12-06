@@ -32,6 +32,8 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -46,6 +48,20 @@ jobs:
       - run: cargo clippy --locked --all-targets --no-default-features --features mysql -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features --features mongodb -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  no-default-features:
+    name: No Default Features
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Build only: the lib test target needs `sqlx` and is not feature-gated, so this job
+      # proves the crate links with zero backends, not that it tests.
+      - run: cargo build --locked --no-default-features
 
   unit-tests:
     name: Unit Tests
@@ -275,19 +291,6 @@ jobs:
           name: lcov-report
           path: lcov.info
 
-  audit:
-    name: Cargo Audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      checks: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
   deny:
     name: Cargo Deny
     runs-on: ubuntu-latest
@@ -295,6 +298,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        with:
+          arguments: "--all-features"
+          command-arguments: "--deny warnings"
 
   dependency-review:
     name: Dependency Review
@@ -315,8 +321,54 @@ jobs:
     name: Release Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked --release
+
+  # `windows-latest` is Windows Server 2025, which ships PostgreSQL 17. This job is
+  # pinned to windows-2022, the image whose PostgreSQL 14 the steps below assert, and
+  # fails loudly if that layout ever drifts instead of silently testing another server.
+  windows-smoke:
+    name: Windows Smoke (MSVC, PG14)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgres://postgres:root@localhost:5432/metal_auth_test
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Start PostgreSQL
+        shell: pwsh
+        run: |
+          $service = Get-Service -Name 'postgresql-x64-*' | Select-Object -First 1
+          if (-not $service) {
+            throw 'no postgresql-x64-* service: the windows-2022 image layout changed'
+          }
+          $major = [int]($service.Name -replace '^postgresql-x64-', '')
+          if ($major -ne 14) {
+            throw "expected PostgreSQL 14 on windows-2022, image provides $($service.Name)"
+          }
+          if (-not (Test-Path "$env:PGBIN\pg_isready.exe")) {
+            throw "PGBIN does not point at a PostgreSQL bin directory: '$env:PGBIN'"
+          }
+          Set-Service $service.Name -StartupType Manual
+          Start-Service $service.Name
+          $env:PGPASSWORD = 'root'
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & "$env:PGBIN\pg_isready.exe" -h localhost -U postgres -q
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ready) { throw 'PostgreSQL did not accept connections within 60s' }
+          & "$env:PGBIN\createdb.exe" -h localhost -U postgres metal_auth_test
+      - run: cargo build --locked
+        shell: pwsh
+      - run: cargo test --locked --lib
+        shell: pwsh

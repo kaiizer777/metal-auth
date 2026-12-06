@@ -1,3 +1,14 @@
+//! Connection-pool bootstrap and the schema it owns.
+//!
+//! Migrations are embedded at compile time (`sqlx::migrate!`) and applied automatically inside
+//! both pool initialisers; an embedder cannot opt out. The tree is forward-only: there are no
+//! down migrations and no rollback tooling. Concurrent instances serialise through PostgreSQL's
+//! advisory lock or MySQL's `GET_LOCK`.
+//!
+//! The schema was rewritten before release, so a database created by an earlier revision records
+//! migration versions that no longer exist and sqlx fails closed. Drop that database — there is
+//! no upgrade path.
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::time::Duration;
 

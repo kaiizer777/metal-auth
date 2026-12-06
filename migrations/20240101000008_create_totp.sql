@@ -51,12 +51,3 @@ CREATE TABLE IF NOT EXISTS two_factor_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_two_factor_tokens_user_id ON two_factor_tokens (user_id);
 CREATE INDEX IF NOT EXISTS idx_two_factor_tokens_expires ON two_factor_tokens (expires_at);
-
--- Down Migration (Documentation / Rollback Reference)
--- DROP INDEX IF EXISTS idx_two_factor_tokens_expires;
--- DROP INDEX IF EXISTS idx_two_factor_tokens_user_id;
--- DROP TABLE IF EXISTS two_factor_tokens;
--- DROP INDEX IF EXISTS idx_totp_used_codes_used_at;
--- DROP INDEX IF EXISTS idx_totp_used_codes_user_used;
--- DROP TABLE IF EXISTS totp_used_codes;
--- DROP TABLE IF EXISTS totp_secrets;

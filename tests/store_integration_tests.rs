@@ -699,6 +699,48 @@ async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() {
+    let app = setup_test_app().await.expect("test app initialization");
+    let store = app.state.store();
+
+    let suffix = Uuid::new_v4();
+    let plain = format!("jose_{suffix}@example.com");
+    let user = store
+        .users()
+        .create_user(&plain, "hash")
+        .await
+        .expect("create plain user");
+
+    let collision = store
+        .users()
+        .create_user(&plain.to_uppercase(), "hash")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(collision, metal_auth::AppError::EmailAlreadyExists),
+        "the LOWER(email) unique index must fold case, got {:?}",
+        collision
+    );
+
+    let accented = format!("josé_{suffix}@example.com");
+    let distinct = store
+        .users()
+        .create_user(&accented, "hash")
+        .await
+        .expect("accent-sensitive equality must not collapse jose and josé");
+    assert_ne!(distinct.id, user.id);
+    assert_eq!(distinct.email, accented);
+
+    let fetched = store
+        .users()
+        .get_user_by_email(&accented)
+        .await
+        .expect("fetch accented email")
+        .expect("accented user present");
+    assert_eq!(fetched.id, distinct.id);
+}
+
+#[tokio::test]
 async fn test_store_backend_and_ping() {
     let app = setup_test_app().await.expect("test app initialization");
     let store = app.state.store();

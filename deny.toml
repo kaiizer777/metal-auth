@@ -2,21 +2,46 @@
 targets = []
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 ignore = [
-    "RUSTSEC-2026-0459", # libsqlite3-sys via sqlx-sqlite; SQLite unused (Postgres only)
-    "RUSTSEC-2026-0543", # chrono is unmaintained; tracked for future migration
+    # informational = "unmaintained" for every chrono version, patched = []; chrono is a
+    # direct, non-optional dependency, so no upgrade clears it.
+    "RUSTSEC-2026-0543",
+    # Yanked upstream before this gate existed; clearing each is a dependency change of
+    # its own. The @ pins are exact, so the entry goes stale-invalid once the version moves.
+    { crate = "pin-project-lite@0.2.17", reason = "yanked upstream; transitive, bump deferred" },
+    { crate = "sha2@0.11.2", reason = "yanked upstream; direct dependency, bump deferred" },
 ]
 [licenses]
-allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-DFS-2016", "Zlib", "MPL-2.0", "CC0-1.0", "Unicode-3.0", "CDLA-Permissive-2.0"]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "CC0-1.0", "Unicode-3.0", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.8
 [bans]
-multiple-versions = "warn"
-wildcards = "allow"
+multiple-versions = "deny"
+wildcards = "deny"
 highlight = "all"
+# Pre-existing duplicates that no version bump of this crate can unify: each line is pinned
+# by a dependent that cannot move to the other major. Entries are exact, so a resolved
+# version that drifts away from one makes it stale-invalid instead of silently skipped.
+skip = [
+    { crate = "block-buffer@0.10.4", reason = "argon2 0.5 pins the digest 0.10 line" },
+    { crate = "cpufeatures@0.2.17", reason = "aes-gcm 0.10 pins the 0.2 line" },
+    { crate = "crypto-common@0.1.7", reason = "aes-gcm 0.10 pins the digest 0.10 line" },
+    { crate = "digest@0.10.7", reason = "argon2 0.5 pins the 0.10 line" },
+    { crate = "getrandom@0.2.17", reason = "rustls 0.23 pins the 0.2 line" },
+    { crate = "getrandom@0.3.4", reason = "rand 0.9 pins the 0.3 line" },
+    { crate = "hashbrown@0.14.5", reason = "dashmap 6 pins the 0.14 line" },
+    { crate = "hashbrown@0.16.1", reason = "sqlx-core 0.9 pins the 0.16 line" },
+    { crate = "r-efi@5.3.0", reason = "getrandom 0.2 and 0.3 pin the 5.x line" },
+    { crate = "rand@0.9.5", reason = "mongodb 3 pins the 0.9 line" },
+    { crate = "rand_core@0.6.4", reason = "argon2 0.5 pins the 0.6 line" },
+    { crate = "rand_core@0.9.5", reason = "rand 0.9 pins the 0.9 line" },
+    { crate = "syn@2.0.119", reason = "mongodb 3 derive macros pin the 2 line" },
+    { crate = "tower-http@0.6.11", reason = "reqwest 0.12 pins 0.6 while the direct dep is 0.7" },
+    { crate = "windows-sys@0.52.0", reason = "ring 0.17 pins the 0.52 line" },
+]
 [sources]
-unknown-registry = "warn"
-unknown-git = "warn"
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 [[licenses.clarify]]

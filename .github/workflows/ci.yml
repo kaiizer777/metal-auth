@@ -275,19 +275,6 @@ jobs:
           name: lcov-report
           path: lcov.info
 
-  audit:
-    name: Cargo Audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      checks: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
   deny:
     name: Cargo Deny
     runs-on: ubuntu-latest
@@ -295,6 +282,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        with:
+          arguments: "--all-features"
+          command-arguments: "--deny warnings"
 
   dependency-review:
     name: Dependency Review

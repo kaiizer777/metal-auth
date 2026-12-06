@@ -161,11 +161,6 @@ impl SessionService {
 
         let now = Utc::now();
         let absolute_expires_at = now + self.config.session.absolute_lifetime();
-        // Validated config bounds idle_timeout_secs far below i64::MAX, but fail
-        // closed instead of wrapping on absurd values.
-        let idle_secs =
-            i64::try_from(self.config.session.idle_timeout_secs).map_err(|_| AppError::Internal)?;
-        let idle_expires_at = now + chrono::Duration::seconds(idle_secs);
 
         let csrf_token = if session_type == "cookie" {
             let mut csrf_bytes = [0u8; 32];
@@ -246,16 +241,12 @@ impl SessionService {
         let session = sqlx::query_as::<_, Session>(
             r#"
             INSERT INTO sessions (
-                id, user_id, token_hash, created_at,
-                expires_at, idle_expires_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
+                id, user_id, token_hash, session_type, csrf_token,
+                created_at, last_active_at, absolute_expires_at
             )
             VALUES (
-                gen_random_uuid(), $1, $2, $3,
-                $4, $5,
-                $3, $4,
-                $6, $7
+                gen_random_uuid(), $1, $2, $3, $4,
+                $5, $5, $6
             )
             RETURNING
                 id, user_id, token_hash, created_at,
@@ -265,11 +256,10 @@ impl SessionService {
         )
         .bind(user_id)
         .bind(&token_hash)
-        .bind(now)
-        .bind(absolute_expires_at)
-        .bind(idle_expires_at)
         .bind(session_type)
         .bind(csrf_token)
+        .bind(now)
+        .bind(absolute_expires_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
@@ -531,9 +521,6 @@ impl SessionService {
         let raw_id = Self::generate_raw_id();
         let token_hash = Self::hash_raw_id(&raw_id);
         let now = Utc::now();
-        let idle_secs =
-            i64::try_from(self.config.session.idle_timeout_secs).map_err(|_| AppError::Internal)?;
-        let idle_expires_at = now + chrono::Duration::seconds(idle_secs);
         // Preserve old absolute deadline to prevent infinite session extension (ASVS L1)
         let absolute_expires_at = old_session.absolute_expires_at;
 
@@ -548,16 +535,12 @@ impl SessionService {
         let session = sqlx::query_as::<_, Session>(
             r#"
             INSERT INTO sessions (
-                id, user_id, token_hash, created_at,
-                expires_at, idle_expires_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
+                id, user_id, token_hash, session_type, csrf_token,
+                created_at, last_active_at, absolute_expires_at
             )
             VALUES (
-                gen_random_uuid(), $1, $2, $3,
-                $4, $5,
-                $3, $4,
-                $6, $7
+                gen_random_uuid(), $1, $2, $3, $4,
+                $5, $5, $6
             )
             RETURNING
                 id, user_id, token_hash, created_at,
@@ -567,11 +550,10 @@ impl SessionService {
         )
         .bind(old_session.user_id)
         .bind(&token_hash)
-        .bind(now)
-        .bind(absolute_expires_at)
-        .bind(idle_expires_at)
         .bind(&old_session.session_type)
         .bind(csrf_token)
+        .bind(now)
+        .bind(absolute_expires_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {

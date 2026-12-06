@@ -12,8 +12,8 @@ const MIGRATION_VERSION: i64 = 20240101000008;
 const PHASE7_TABLES: [&str; 3] = ["totp_secrets", "totp_used_codes", "two_factor_tokens"];
 
 const PHASE7_INDEXES: [&str; 4] = [
-    "idx_totp_secrets_user_id",
     "idx_totp_used_codes_user_used",
+    "idx_totp_used_codes_used_at",
     "idx_two_factor_tokens_user_id",
     "idx_two_factor_tokens_expires",
 ];
@@ -29,9 +29,9 @@ const DOWN_STATEMENTS: [&str; 7] = [
     "DROP INDEX IF EXISTS idx_two_factor_tokens_expires",
     "DROP INDEX IF EXISTS idx_two_factor_tokens_user_id",
     "DROP TABLE IF EXISTS two_factor_tokens",
+    "DROP INDEX IF EXISTS idx_totp_used_codes_used_at",
     "DROP INDEX IF EXISTS idx_totp_used_codes_user_used",
     "DROP TABLE IF EXISTS totp_used_codes",
-    "DROP INDEX IF EXISTS idx_totp_secrets_user_id",
     "DROP TABLE IF EXISTS totp_secrets",
 ];
 

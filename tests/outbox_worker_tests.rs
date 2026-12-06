@@ -767,6 +767,12 @@ async fn test_outbox_worker_until_stops_on_shutdown() {
         .await;
 }
 
+/// 32-byte challenge hash, unique per call — the schema enforces the digest length.
+fn fixture_token_hash() -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(uuid::Uuid::new_v4().into_bytes()).to_vec()
+}
+
 async fn two_factor_token_exists(pool: &sqlx::PgPool, token_hash: &[u8]) -> bool {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM two_factor_tokens WHERE token_hash = $1")
         .bind(token_hash)
@@ -797,8 +803,8 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     .expect("insert user");
 
     // Unique hashes: the assertions below can only ever observe fixtures seeded here.
-    let expired_hash = uuid::Uuid::new_v4().into_bytes().to_vec();
-    let live_hash = uuid::Uuid::new_v4().into_bytes().to_vec();
+    let expired_hash = fixture_token_hash();
+    let live_hash = fixture_token_hash();
     sqlx::query(
         "INSERT INTO two_factor_tokens (user_id, token_hash, expires_at, credential_hash) \
          VALUES ($1, $2, NOW() - INTERVAL '1 minute', $3)",
@@ -884,7 +890,7 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
 
     // Seeded after startup, so only a poll iteration can reap it: a surviving row means the
     // per-tick prune is gone, and no startup sweep can mask that.
-    let tick_hash = uuid::Uuid::new_v4().into_bytes().to_vec();
+    let tick_hash = fixture_token_hash();
     sqlx::query(
         "INSERT INTO two_factor_tokens (user_id, token_hash, expires_at, credential_hash) \
          VALUES ($1, $2, NOW() - INTERVAL '1 minute', $3)",

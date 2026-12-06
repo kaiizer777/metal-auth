@@ -13,6 +13,10 @@ keywords = ["auth", "authentication", "session", "oauth2", "security"]
 categories = ["authentication", "web-programming"]
 autotests = true
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 # async runtime
 tokio = { version = "1", features = ["macros", "rt", "time", "sync"] }

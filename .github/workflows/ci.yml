@@ -32,6 +32,8 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -46,6 +48,18 @@ jobs:
       - run: cargo clippy --locked --all-targets --no-default-features --features mysql -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features --features mongodb -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  no-default-features:
+    name: No Default Features
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Build only: the lib test target needs `sqlx` and is not feature-gated, so this job
+      # proves the crate links with zero backends, not that it tests.
+      - run: cargo build --locked --no-default-features
 
   unit-tests:
     name: Unit Tests
@@ -305,8 +319,35 @@ jobs:
     name: Release Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked --release
+
+  # Windows runners cannot run service containers, so this job starts the image's
+  # PostgreSQL 14 rather than skipping the DB-backed tests. Version skew against the
+  # PostgreSQL 18 jobs is deliberate; the image ships 14.
+  windows-smoke:
+    name: Windows Smoke (MSVC, PG14)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgres://postgres:root@localhost:5432/metal_auth_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Start PostgreSQL
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-14 -StartupType Manual
+          Start-Service postgresql-x64-14
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\createdb.exe" -h localhost -U postgres metal_auth_test
+      - run: cargo build --locked
+        shell: pwsh
+      - run: cargo test --locked --lib
+        shell: pwsh

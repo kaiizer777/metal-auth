@@ -658,8 +658,8 @@ async fn setup_test_app_with_auth_config_and(
 }
 
 /// Initializes a live MySQL test app with the Argon2 floor and capturing email sender.
-/// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset or not a `mysql://` URL;
-/// returns `None` only when the URL is unreachable.
+/// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset, not a `mysql://` URL, or the
+/// database cannot be reached or migrated.
 ///
 /// # Note on `app.pool`
 /// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
@@ -687,7 +687,7 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
     };
     let pool = metal_auth::db::init_mysql_pool_with_options(&url, opts)
         .await
-        .ok()?;
+        .expect("setup_mysql_test_app: connect or migrate failed; a failure, not a skip");
     let store: Arc<dyn metal_auth::DatabaseStore> = Arc::new(metal_auth::MySqlStore::new(pool));
 
     let cfg = Config {
@@ -864,8 +864,8 @@ impl MongoTestFixture {
 }
 
 /// Initializes a live MongoDB test app with the Argon2 floor and capturing email sender.
-/// Panics if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset or not a `mongodb://`
-/// URL; returns `None` only when the server is unreachable.
+/// Panics if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset, not a `mongodb://` URL,
+/// or the server cannot be reached.
 ///
 /// # Note on `app.pool`
 /// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
@@ -889,19 +889,22 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+    let mut client_options = mongodb::options::ClientOptions::parse(&url)
+        .await
+        .expect("setup_mongo_test_app: connect failed; a failure, not a skip");
     client_options.connect_timeout = Some(Duration::from_secs(3));
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = mongodb::Client::with_options(client_options).ok()?;
+    let client = mongodb::Client::with_options(client_options)
+        .expect("setup_mongo_test_app: client build failed; a failure, not a skip");
     let db = client.database(&db_name);
     db.run_command(mongodb::bson::doc! { "ping": 1 })
         .await
-        .ok()?;
+        .expect("setup_mongo_test_app: ping failed; a failure, not a skip");
 
     let hello_doc = db
         .run_command(mongodb::bson::doc! { "hello": 1 })
         .await
-        .ok()?;
+        .expect("setup_mongo_test_app: hello failed; a failure, not a skip");
     let is_replica_set = hello_doc.contains_key("setName")
         || hello_doc
             .get_str("msg")

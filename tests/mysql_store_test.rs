@@ -26,7 +26,10 @@ async fn get_test_mysql_pool() -> Option<MySqlPool> {
         max_retries: 1,
         ..Default::default()
     };
-    init_mysql_pool_with_options(&url, opts).await.ok()
+    let pool = init_mysql_pool_with_options(&url, opts)
+        .await
+        .expect("mysql_store_test: connect or migrate failed; a failure, not a skip");
+    Some(pool)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

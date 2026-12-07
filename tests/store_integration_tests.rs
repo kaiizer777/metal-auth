@@ -874,7 +874,7 @@ async fn get_mysql_store() -> Option<metal_auth::MySqlStore> {
     };
     let pool = metal_auth::db::init_mysql_pool_with_options(&url, opts)
         .await
-        .ok()?;
+        .expect("get_mysql_store: connect or migrate failed; a failure, not a skip");
     Some(metal_auth::MySqlStore::new(pool))
 }
 
@@ -993,19 +993,22 @@ async fn get_mongo_store() -> Option<common::MongoTestFixture> {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+    let mut client_options = mongodb::options::ClientOptions::parse(&url)
+        .await
+        .expect("store_integration: connect failed; a failure, not a skip");
     client_options.connect_timeout = Some(Duration::from_secs(3));
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = mongodb::Client::with_options(client_options).ok()?;
+    let client = mongodb::Client::with_options(client_options)
+        .expect("store_integration: client build failed; a failure, not a skip");
     let db = client.database(&db_name);
     db.run_command(mongodb::bson::doc! { "ping": 1 })
         .await
-        .ok()?;
+        .expect("store_integration: ping failed; a failure, not a skip");
 
     let hello_doc = db
         .run_command(mongodb::bson::doc! { "hello": 1 })
         .await
-        .ok()?;
+        .expect("store_integration: hello failed; a failure, not a skip");
     let is_replica_set = hello_doc.contains_key("setName")
         || hello_doc
             .get_str("msg")

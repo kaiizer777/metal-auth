@@ -42,22 +42,28 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+    let mut client_options = mongodb::options::ClientOptions::parse(&url)
+        .await
+        .expect("mongo_store_test: connect failed; a failure, not a skip");
     client_options.connect_timeout = Some(Duration::from_secs(3));
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = Client::with_options(client_options).ok()?;
+    let client = Client::with_options(client_options)
+        .expect("mongo_store_test: client build failed; a failure, not a skip");
     let db = client.database(&db_name);
-    db.run_command(doc! { "ping": 1 }).await.ok()?;
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .expect("mongo_store_test: ping failed; a failure, not a skip");
 
     let hello_cmd = doc! { "hello": 1 };
-    let is_replica_set = db
+    let hello_doc = db
         .run_command(hello_cmd)
         .await
-        .map(|doc| {
-            doc.contains_key("setName")
-                || doc.get_str("msg").map(|m| m == "isdbgrid").unwrap_or(false)
-        })
-        .unwrap_or(false);
+        .expect("mongo_store_test: hello failed; a failure, not a skip");
+    let is_replica_set = hello_doc.contains_key("setName")
+        || hello_doc
+            .get_str("msg")
+            .map(|m| m == "isdbgrid")
+            .unwrap_or(false);
 
     ensure_indexes(&db)
         .await

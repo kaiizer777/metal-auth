@@ -126,13 +126,21 @@ mod mongo_security {
         let db_name = std::env::var("MONGO_DATABASE")
             .or_else(|_| std::env::var("MONGODB_DATABASE"))
             .unwrap_or_else(|_| "metal_auth_test".to_string());
-        let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+        let mut client_options = mongodb::options::ClientOptions::parse(&url)
+            .await
+            .expect("adapter_security(mongo): connect failed; a failure, not a skip");
         client_options.connect_timeout = Some(Duration::from_secs(3));
         client_options.server_selection_timeout = Some(Duration::from_secs(3));
-        let client = Client::with_options(client_options).ok()?;
+        let client = Client::with_options(client_options)
+            .expect("adapter_security(mongo): client build failed; a failure, not a skip");
         let db = client.database(&db_name);
-        db.run_command(doc! { "ping": 1 }).await.ok()?;
-        let hello_doc = db.run_command(doc! { "hello": 1 }).await.ok()?;
+        db.run_command(doc! { "ping": 1 })
+            .await
+            .expect("adapter_security(mongo): ping failed; a failure, not a skip");
+        let hello_doc = db
+            .run_command(doc! { "hello": 1 })
+            .await
+            .expect("adapter_security(mongo): hello failed; a failure, not a skip");
         let is_replica_set = hello_doc.contains_key("setName")
             || hello_doc
                 .get_str("msg")
@@ -140,7 +148,7 @@ mod mongo_security {
                 .unwrap_or(false);
         metal_auth::db::mongo::indexes::ensure_indexes(&db)
             .await
-            .ok()?;
+            .expect("adapter_security(mongo): index creation failed; a failure, not a skip");
         Some(MongoStore::new(client, &db_name, is_replica_set, true))
     }
 
@@ -313,7 +321,10 @@ mod mysql_security {
             max_retries: 1,
             ..Default::default()
         };
-        init_mysql_pool_with_options(&url, opts).await.ok()
+        let pool = init_mysql_pool_with_options(&url, opts)
+            .await
+            .expect("adapter_security(mysql): connect or migrate failed; a failure, not a skip");
+        Some(pool)
     }
 
     #[tokio::test]

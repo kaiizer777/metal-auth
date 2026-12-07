@@ -60,9 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** handlers take the always-succeeding `PeerAddr` extractor, and the client address is
   the socket peer unless `Config::trust_proxy_hops` is set. `X-Real-IP` is no longer read, and a
   forwarded header is honoured only as its Nth-from-right entry with `N = trust_proxy_hops`.
-- **Breaking:** every `MongoStore` operation now completes or fails with `DatabaseUnavailable`
-  within the same 5s budget as the SQL pools' acquire timeout. A legitimately slower bulk operation
-  is therefore aborted instead of running unbounded.
+- **Breaking:** every store operation, on a `MongoStore` and inside an open transaction, now
+  completes or fails with `DatabaseUnavailable` within the same 5s budget as the SQL pools'
+  acquire timeout. A legitimately slower bulk operation is therefore aborted instead of running
+  unbounded; a commit that trips the budget is reported as unavailable even though the server may
+  already have applied it.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

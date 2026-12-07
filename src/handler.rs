@@ -57,37 +57,41 @@ where
 /// Client address for audit logs and rate-limit keys.
 ///
 /// The socket peer is the only source a client cannot forge, so it wins unless
-/// `trust_proxy_hops > 0`. In that case `X-Forwarded-For` is read and its Nth entry
-/// from the right is used (each trusted proxy appends one entry); a short list or a
-/// value that does not parse falls back to the peer. `X-Real-IP` is never consulted.
-/// Missing both yields `None`; callers that need a key collapse to `127.0.0.1`.
+/// `trust_proxy_hops > 0`. In that case every `X-Forwarded-For` field is read as one
+/// comma-separated list in header order and its Nth entry from the right is used (each
+/// trusted proxy appends one entry); a short list or a value that does not parse falls
+/// back to the peer. `X-Real-IP` is never consulted. Missing both yields `None`; callers
+/// that need a key collapse to `127.0.0.1`.
 pub(crate) fn resolve_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     trust_proxy_hops: u8,
 ) -> Option<IpAddr> {
     if trust_proxy_hops > 0
-        && let Some(value) = headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-        && let Some(ip) = forwarded_entry(value, trust_proxy_hops)
+        && let Some(ip) = forwarded_entry(headers, trust_proxy_hops)
     {
         return Some(ip);
     }
     peer.map(|addr| addr.ip())
 }
 
-/// Nth-from-right entry of an `X-Forwarded-For` list, ignoring blank entries.
-fn forwarded_entry(value: &str, hops: u8) -> Option<IpAddr> {
+/// Nth-from-right entry across every `X-Forwarded-For` field, ignoring blank entries.
+///
+/// Reading only the first field would let a client-supplied value outrank the entry a
+/// trusted proxy appended in a later field.
+fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
     let index = usize::from(hops).checked_sub(1)?;
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .rev()
-        .nth(index)?
-        .parse()
-        .ok()
+    let mut entries: Vec<&str> = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        let value = value.to_str().ok()?;
+        entries.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty()),
+        );
+    }
+    entries.into_iter().rev().nth(index)?.parse().ok()
 }
 
 /// Fallback rate-limit/audit key when no client address can be resolved.
@@ -437,6 +441,22 @@ mod tests {
         assert_eq!(
             client_ip(&headers, peer("10.0.0.1:4000").0, 3),
             "203.0.113.1"
+        );
+    }
+
+    #[test]
+    fn client_ip_reads_every_repeated_forwarded_field_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        headers.append("x-forwarded-for", "198.51.100.4".parse().unwrap());
+        // A proxy appended the second field, so only that field is trusted at one hop.
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 1),
+            "198.51.100.4"
+        );
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 2),
+            "203.0.113.9"
         );
     }
 

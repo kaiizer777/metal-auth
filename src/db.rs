@@ -12,7 +12,7 @@
 //! migration versions that no longer exist and sqlx fails closed. Drop that database — there is
 //! no upgrade path.
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use std::time::Duration;
 
 #[cfg(feature = "mysql")]
@@ -57,7 +57,7 @@ pub use mysql::MySqlStore;
 #[cfg(feature = "mongodb")]
 pub use mongo::MongoStore;
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);

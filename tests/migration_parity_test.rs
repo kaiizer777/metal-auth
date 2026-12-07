@@ -4,8 +4,9 @@
 //!
 //! Declared representation boundaries, mapped rather than asserted equal: `UUID ≡ BINARY(16)`,
 //! `TIMESTAMPTZ ≡ DATETIME(6)`, `BYTEA ≡ VARBINARY(n)`, `JSONB ≡ JSON`, server-minted PostgreSQL
-//! ids vs application-supplied MySQL ids, and MySQL's UCA collation treating canonically-equivalent
-//! accents as one email where PostgreSQL compares lowercased bytes (documented, not asserted).
+//! ids vs application-supplied MySQL ids, and byte-wise email equality in both trees: a
+//! `LOWER(email)` functional unique index over a binary collation, so case folds while accents,
+//! ß/ss and fullwidth forms stay distinct.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -132,7 +133,7 @@ fn parse_table(dialect: Dialect, tokens: &[&str], schema: &mut Schema) {
         match head.as_str() {
             "CONSTRAINT" => match tokens[2].to_ascii_uppercase().as_str() {
                 "UNIQUE" => register_index(schema, tokens[1], &table, tokens[3], true),
-                "FOREIGN" => fk(schema, &table, tokens[4], tokens[6], tokens.get(9).copied()),
+                "FOREIGN" => fk(schema, &table, tokens[4], tokens[6], &tokens[5..]),
                 "PRIMARY" => parsed.primary_key = column_list(tokens[3]),
                 "CHECK" => {}
                 other => panic!("unsupported constraint `{other}` in `{table}`"),
@@ -142,7 +143,7 @@ fn parse_table(dialect: Dialect, tokens: &[&str], schema: &mut Schema) {
             }
             "KEY" => register_index(schema, tokens[1], &table, tokens[2], false),
             "PRIMARY" => parsed.primary_key = column_list(tokens[2]),
-            "FOREIGN" => fk(schema, &table, tokens[2], tokens[4], tokens.get(7).copied()),
+            "FOREIGN" => fk(schema, &table, tokens[2], tokens[4], &tokens[3..]),
             _ => {
                 let (column, primary) = parse_column(dialect, &tokens, &table, schema);
                 if primary {
@@ -199,8 +200,7 @@ fn parse_column(
             }
             "REFERENCES" => {
                 let (from, target) = (format!("({name})"), tokens[at + 1]);
-                let on_delete = tokens.get(at + 4).copied();
-                fk(schema, table, &from, target, on_delete);
+                fk(schema, table, &from, target, &tokens[at..]);
                 at += 5;
             }
             "ON" => at += 3,
@@ -221,27 +221,56 @@ fn parse_index(tokens: &[&str], mut at: usize, unique: bool, schema: &mut Schema
         .split_once('(')
         .unwrap_or_else(|| panic!("index `{name}` has no column list: `{target}`"));
 
-    let mut index_columns = Vec::new();
-    let mut case_folded = false;
-    for expression in column_list(&format!("({columns}")) {
-        match expression
-            .strip_prefix("lower(")
-            .and_then(|inner| inner.strip_suffix(')'))
-        {
-            Some(inner) => {
-                case_folded = true;
-                index_columns.push(inner.trim().to_ascii_lowercase());
-            }
-            None => index_columns.push(expression),
-        }
-    }
-    let index = Index::new(table, index_columns, unique, case_folded);
-    insert_index(schema, &name, index);
+    let (columns, case_folded) = index_columns(columns.strip_suffix(')').unwrap_or(columns));
+    insert_index(
+        schema,
+        &name,
+        Index::new(table, columns, unique, case_folded),
+    );
 }
 
 fn register_index(schema: &mut Schema, name: &str, table: &str, columns: &str, unique: bool) {
-    let index = Index::new(table, column_list(columns), unique, false);
-    insert_index(schema, name, index);
+    let (columns, case_folded) = index_columns(unwrap_parens(columns));
+    insert_index(
+        schema,
+        name,
+        Index::new(table, columns, unique, case_folded),
+    );
+}
+
+/// Index columns with expression parentheses and a wrapping `lower(...)` unwrapped to the bare
+/// column, plus whether any part is a case-folding expression.
+fn index_columns(definition: &str) -> (Vec<String>, bool) {
+    let mut case_folded = false;
+    let columns = split(definition, |c| c == ',')
+        .into_iter()
+        .map(|expression| {
+            let bare = unwrap_parens(expression);
+            let lowered = bare.to_ascii_lowercase();
+            match lowered
+                .strip_prefix("lower(")
+                .and_then(|inner| inner.strip_suffix(')'))
+            {
+                Some(inner) => {
+                    case_folded = true;
+                    inner.to_string()
+                }
+                None => lowered,
+            }
+        })
+        .collect();
+    (columns, case_folded)
+}
+
+fn unwrap_parens(expression: &str) -> &str {
+    let mut expression = expression.trim();
+    while let Some(inner) = expression
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+    {
+        expression = inner.trim();
+    }
+    expression
 }
 
 fn insert_index(schema: &mut Schema, name: &str, index: Index) {
@@ -249,13 +278,24 @@ fn insert_index(schema: &mut Schema, name: &str, index: Index) {
     assert!(replaced.is_none(), "duplicate index `{name}`");
 }
 
-fn fk(schema: &mut Schema, table: &str, from: &str, to: &str, on_delete: Option<&str>) {
+fn fk(schema: &mut Schema, table: &str, from: &str, to: &str, tail: &[&str]) {
     let from = column_list(from)[0].clone();
     let (to_table, to_column) = split_qualified(to);
-    let on_delete = on_delete.map_or("NO ACTION".to_string(), |word| word.to_ascii_uppercase());
+    let on_delete = delete_action(tail);
     schema.foreign_keys.insert(format!(
         "foreign key {table}.{from} -> {to_table}({to_column}) ON DELETE {on_delete}"
     ));
+}
+
+/// The whole action after `DELETE`, so `SET NULL` is not truncated to `SET`.
+fn delete_action(tail: &[&str]) -> String {
+    let at = tail
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case("delete"));
+    match at.and_then(|at| tail.get(at + 1..)) {
+        Some(action) if !action.is_empty() => action.join(" ").to_ascii_uppercase(),
+        _ => "NO ACTION".to_string(),
+    }
 }
 
 // ── Comparison ───────────────────────────────────────────────────────────────
@@ -503,6 +543,14 @@ fn postgres_and_mysql_trees_are_in_parity() {
         assert_eq!(schema.indexes.len(), 17, "{tree} indexes");
         assert_eq!(schema.foreign_keys.len(), 7, "{tree} foreign keys");
         assert_eq!(columns, 55, "{tree} columns");
+        // Pins the action parse: a swallowed action would also read as `NO ACTION`.
+        assert!(
+            schema
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.ends_with("ON DELETE CASCADE")),
+            "{tree} foreign keys must record their CASCADE action"
+        );
     }
 }
 
@@ -541,28 +589,60 @@ fn email_uniqueness_is_case_insensitive_and_accent_sensitive() {
     for schema in [pg, my] {
         assert!(email_index(schema).unique, "uq_users_email must be unique");
         assert_eq!(email_index(schema).columns, ["email"]);
+        assert!(
+            email_index(schema).case_folded,
+            "both trees must index LOWER(email), so byte-wise equality folds case"
+        );
     }
-    assert!(
-        email_index(pg).case_folded,
-        "postgres must index LOWER(email), so byte-wise equality folds case"
-    );
-    assert!(
-        !email_index(my).case_folded,
-        "mysql folds via the column collation"
-    );
 
     let users = my.tables.get("users").expect("mysql users");
     let email = find_column(users, "email").expect("mysql users.email");
     let collation = email.collation.as_deref();
     assert_eq!(
         collation,
-        Some("utf8mb4_0900_as_ci"),
-        "mysql email collation"
+        Some("utf8mb4_0900_bin"),
+        "mysql email collation must compare bytes, not UCA weights"
     );
 
     for (name, text) in MYSQL_FILES {
-        let wrong = text.contains("utf8mb4_0900_ai_ci") || text.contains("utf8mb4_0900_as_cs");
-        assert!(!wrong, "{name}: wrong email collation");
+        let folded = text.contains("utf8mb4_0900_ai_ci") || text.contains("utf8mb4_0900_as_cs");
+        assert!(
+            !folded,
+            "{name}: email collation must not fold accents or width"
+        );
+    }
+}
+
+/// The 32-byte token-hash CHECK must exist, and mirror, in both trees.
+#[test]
+fn token_hash_length_checks_are_mirrored() {
+    let expected = [
+        ("verification_tokens", "chk_vt_token_hash_len", "token_hash"),
+        (
+            "password_reset_tokens",
+            "chk_prt_token_hash_len",
+            "token_hash",
+        ),
+        (
+            "totp_used_codes",
+            "chk_totp_used_codes_hash_len",
+            "code_hash",
+        ),
+        (
+            "two_factor_tokens",
+            "chk_two_factor_tokens_hash_len",
+            "token_hash",
+        ),
+    ];
+    for (table, constraint, column) in expected {
+        let declaration = format!("CONSTRAINT {constraint} CHECK (OCTET_LENGTH({column}) = 32)")
+            .to_ascii_uppercase();
+        for (tree, files) in [("postgres", &PG_FILES[..]), ("mysql", &MYSQL_FILES[..])] {
+            let present = files
+                .iter()
+                .any(|(_, text)| text.to_ascii_uppercase().contains(&declaration));
+            assert!(present, "{tree} `{table}` is missing `{declaration}`");
+        }
     }
 }
 
@@ -637,6 +717,24 @@ fn comparator_rejects_an_index_that_exists_in_one_tree_only() {
     let problems = compare(&postgres, &mysql);
     let named = problems.iter().any(|p| p.contains("idx_postgres_only"));
     assert!(named, "one-sided index must fail loudly: {problems:?}");
+}
+
+#[test]
+fn comparator_rejects_a_different_on_delete_action() {
+    let postgres_sql = "CREATE TABLE IF NOT EXISTS t (id UUID PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS c (id UUID PRIMARY KEY, t_id UUID REFERENCES t(id) ON DELETE SET NULL);";
+    let mysql_sql = "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS c (id BINARY(16) NOT NULL PRIMARY KEY,
+            CONSTRAINT fk_c FOREIGN KEY (t_id) REFERENCES t(id) ON DELETE SET DEFAULT)";
+    let postgres = parse(Dialect::Postgres, &[("postgres", postgres_sql)]);
+    let mysql = parse(Dialect::MySql, &[("mysql", mysql_sql)]);
+    let problems = compare(&postgres, &mysql);
+    let set_null = problems.iter().any(|p| p.contains("ON DELETE SET NULL"));
+    let set_default = problems.iter().any(|p| p.contains("ON DELETE SET DEFAULT"));
+    assert!(
+        set_null && set_default,
+        "both actions must be compared in full, not just their first token: {problems:?}"
+    );
 }
 
 #[test]

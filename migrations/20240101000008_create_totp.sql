@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS totp_used_codes (
     CONSTRAINT chk_totp_used_codes_hash_len CHECK (octet_length(code_hash) = 32)
 );
 
--- Replay lookup and per-user TTL pruning both seek on this composite.
+-- Per-user TTL pruning seeks on this composite; replay protection is the unique
+-- (user_id, code_hash) key above.
 CREATE INDEX IF NOT EXISTS idx_totp_used_codes_user_used
     ON totp_used_codes (user_id, used_at);
 

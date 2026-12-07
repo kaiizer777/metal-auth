@@ -738,6 +738,9 @@ async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() 
         .expect("fetch accented email")
         .expect("accented user present");
     assert_eq!(fetched.id, distinct.id);
+
+    let _ = store.users().delete_user(distinct.id).await;
+    let _ = store.users().delete_user(user.id).await;
 }
 
 #[tokio::test]

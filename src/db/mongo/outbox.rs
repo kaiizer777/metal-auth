@@ -1,6 +1,9 @@
 //! MongoDB implementation of [`OutboxStore`].
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bson::{DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
@@ -8,6 +11,7 @@ use mongodb::{
     ClientSession, Database,
     options::{FindOneAndUpdateOptions, ReturnDocument},
 };
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
@@ -57,12 +61,12 @@ pub async fn insert_outbox(
 /// Atomically claims up to `batch_size` pending or expired outbox records.
 ///
 /// Stops at `budget` and returns everything claimed so far: a claimed record is already
-/// leased, so discarding it would delay its delivery until the lease expires. The one claim
-/// in flight at the deadline may still have leased a record; it is reclaimed after
-/// `lock_duration`.
+/// leased, so discarding it would delay its delivery until the lease expires. Each claim runs
+/// on a detached task, so the one in flight at the deadline still completes; a record it
+/// leases is reclaimed after `lock_duration`.
 pub async fn claim_pending_outbox(
     db: &Database,
-    mut session: Option<&mut ClientSession>,
+    session: Option<Arc<Mutex<ClientSession>>>,
     batch_size: u32,
     lock_duration: Duration,
     budget: Duration,
@@ -75,7 +79,6 @@ pub async fn claim_pending_outbox(
     let lock_chrono =
         chrono::Duration::from_std(lock_duration).unwrap_or(chrono::Duration::seconds(60));
 
-    let coll = db.collection::<EmailOutboxDoc>(EMAIL_OUTBOX_COLLECTION);
     let options = FindOneAndUpdateOptions::builder()
         .sort(doc! { "next_retry_at": 1, "_id": 1 })
         .return_document(ReturnDocument::After)
@@ -106,7 +109,7 @@ pub async fn claim_pending_outbox(
         };
 
         if !claimed_ids.is_empty() {
-            claim_filter.insert("_id", doc! { "$nin": &claimed_ids });
+            claim_filter.insert("_id", doc! { "$nin": claimed_ids.clone() });
         }
 
         let claim_update = doc! {
@@ -116,18 +119,30 @@ pub async fn claim_pending_outbox(
             },
         };
 
-        let claim = match session.as_deref_mut() {
-            Some(s) => coll
-                .find_one_and_update(claim_filter, claim_update)
-                .with_options(options.clone())
-                .session(&mut *s),
-            None => coll
-                .find_one_and_update(claim_filter, claim_update)
-                .with_options(options.clone()),
+        let db = db.clone();
+        let session = session.clone();
+        let options = options.clone();
+        let claim = async move {
+            let coll = db.collection::<EmailOutboxDoc>(EMAIL_OUTBOX_COLLECTION);
+            match session {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    coll.find_one_and_update(claim_filter, claim_update)
+                        .with_options(options)
+                        .session(&mut *guard)
+                        .await
+                }
+                None => {
+                    coll.find_one_and_update(claim_filter, claim_update)
+                        .with_options(options)
+                        .await
+                }
+            }
+            .map_err(AppError::from)
         };
 
-        let result = match tokio::time::timeout(remaining, claim).await {
-            Ok(result) => result.map_err(AppError::from)?,
+        let result = match tokio::time::timeout(remaining, tokio::spawn(claim)).await {
+            Ok(joined) => joined.map_err(super::task_terminated)??,
             Err(_) => break,
         };
 

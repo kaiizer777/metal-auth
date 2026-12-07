@@ -739,8 +739,9 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         Some(dispatcher),
         store,
     )
-    .ok()?;
-    let router = metal_auth::handler::create_router(state.clone()).ok()?;
+    .expect("setup_mysql_test_app: create test app state");
+    let router = metal_auth::handler::create_router(state.clone())
+        .expect("setup_mysql_test_app: create router");
 
     Some(TestApp {
         router,
@@ -971,8 +972,9 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         Some(dispatcher),
         store,
     )
-    .ok()?;
-    let router = metal_auth::handler::create_router(state.clone()).ok()?;
+    .expect("setup_mongo_test_app: create test app state");
+    let router = metal_auth::handler::create_router(state.clone())
+        .expect("setup_mongo_test_app: create router");
     let guard = Arc::new(MongoTestGuard::new(client, db_name));
 
     Some(TestApp {

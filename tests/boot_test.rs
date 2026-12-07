@@ -674,8 +674,8 @@ async fn state_auth_config_is_derived_from_config() {
         ..test_config()
     };
     let state = AppState::new(pool.clone(), cfg).expect("valid AppState");
-    assert_eq!(state.auth_config.as_ref(), &auth);
-    assert_eq!(state.auth_config.as_ref(), &state.config.auth);
+    assert_eq!(state.auth_config().as_ref(), &auth);
+    assert_eq!(state.auth_config().as_ref(), &state.config.auth);
 }
 
 #[tokio::test]

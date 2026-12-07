@@ -60,7 +60,8 @@ pub struct AppState {
     pub pool: PgPool,
     pub store: Arc<dyn DatabaseStore>,
     pub config: Config,
-    pub auth_config: Arc<AppConfig>,
+    /// Always equal to `config.auth`; built here, never injected independently.
+    auth_config: Arc<AppConfig>,
     pub auth_service: Arc<AuthServiceImpl>,
     pub email_dispatcher: Option<Arc<EmailDispatcher>>,
     pub session_service: Arc<SessionService>,
@@ -262,6 +263,11 @@ impl AppState {
 
     pub fn db(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Auth settings derived from [`Config::auth`] at construction; never injected.
+    pub fn auth_config(&self) -> &Arc<AppConfig> {
+        &self.auth_config
     }
 
     pub fn store(&self) -> &Arc<dyn DatabaseStore> {

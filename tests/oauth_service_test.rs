@@ -766,7 +766,7 @@ async fn test_oauth_link_and_unlink_account_lifecycle() {
 
     // 6. User sets a password
     let valid_password = generate_test_password();
-    let password_hash = metal_auth::crypto::hash_password(&valid_password, &app.state.auth_config)
+    let password_hash = metal_auth::crypto::hash_password(&valid_password, app.state.auth_config())
         .expect("hash password");
     sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(&password_hash)

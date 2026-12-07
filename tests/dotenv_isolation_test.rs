@@ -93,6 +93,17 @@ fn child_auth_from_env_reads_environment() {
     }
 }
 
+/// Child case: `Config::from_env` reads the process environment only, so the stray
+/// `ARGON2_M_COST=100` in the working directory must not reach it.
+#[test]
+#[ignore = "invoked as an isolated child process by a_stray_dotenv_is_inert"]
+fn child_config_from_env_ignores_dotenv() {
+    match metal_auth::Config::from_env() {
+        Ok(cfg) => println!("CONFIG_FROM_ENV_M_COST:{}", cfg.auth.argon2_m_cost),
+        Err(error) => println!("CONFIG_FROM_ENV_ERR:{error:?}"),
+    }
+}
+
 #[test]
 fn a_stray_dotenv_is_inert() {
     let (dir, _guard) = isolated_dir_with_stray_dotenv();
@@ -121,5 +132,24 @@ fn a_stray_dotenv_is_inert() {
     assert!(
         output.contains("AUTH_FROM_ENV_ERR:Config"),
         "Auth::from_env must validate the process environment; got: {output}"
+    );
+
+    // 3. `Config::from_env` must read only the real environment: the file's
+    //    ARGON2_M_COST=100 is the only source of that key here, so loading it would
+    //    either fail validation or leave cost 100 instead of the default.
+    let config_from_env = child_output(
+        &dir,
+        "child_config_from_env_ignores_dotenv",
+        &[
+            ("DATABASE_URL", "postgres://localhost/test"),
+            ("BASE_URL", "https://example.com"),
+        ],
+    );
+    let output = combined(&config_from_env);
+    let default_cost = metal_auth::AppConfig::default().argon2_m_cost;
+    assert!(
+        output.contains(&format!("CONFIG_FROM_ENV_M_COST:{default_cost}")),
+        "Config::from_env must ignore the working directory's .env and keep \
+         argon2_m_cost = {default_cost}; got: {output}"
     );
 }

@@ -4,9 +4,9 @@
 //!
 //! ## Architectural Layers
 //!
-//! - **Configuration** ([`Config`], [`AppConfig`]): Infrastructure parameters (database connection pool,
-//!   CORS rules, base URLs) and OWASP-compliant authentication security bounds (Argon2id cost parameters,
-//!   password length constraints, token TTLs).
+//! - **Configuration** ([`Config`], [`AppConfig`]): the single source of runtime settings. Infrastructure
+//!   parameters (database connection pool, CORS rules, base URLs), authentication security bounds, and
+//!   proxy trust live in one [`Config`]; nothing else is read at runtime.
 //! - **Security & Cryptography** ([`crypto`]): Argon2id password hashing with timing-parity verification,
 //!   cryptographically secure token generation, and password blocklist validation.
 //! - **State & Services** ([`AppState`], [`Auth`], [`AuthService`], [`AuthServiceImpl`]): Centralized application
@@ -19,6 +19,36 @@
 //! - **Error Handling** ([`AppError`], [`ConfigError`], [`ErrorCode`], [`ErrorResponse`]): Standardized typed
 //!   error codes, field-level configuration failures, and unified JSON response envelopes.
 //! - **HTTP Routing** ([`auth_routes`]): Preconfigured Axum authentication route definitions (callers must attach [`cors_layer`](handler::cors_layer) if not using [`handler::create_router`]).
+//!
+//! ## Configuration Source
+//!
+//! [`Config`] is the only runtime settings structure. Build it in memory ([`Config::default`], field
+//! assignment, [`Config::from_lookup`]) or read the process environment with [`Config::from_env`] — the
+//! only function that reads the environment. No library call loads a `.env` file or mutates
+//! process-global state.
+//!
+//! [`Auth::new`] uses exactly the [`Config`] it is handed. [`Auth::from_env`] is the single explicit
+//! convenience for deployments configured entirely from the environment.
+//!
+//! `Config::auth.require_email_verification = false` is a named weakening mode: it lets unverified
+//! accounts log in and must be selected on purpose. The default is the secure value.
+//!
+//! ## Serving
+//!
+//! Client addresses for rate limits and audit records come from the socket peer. Serve the router
+//! with connect info so the peer is present:
+//!
+//! ```text
+//! axum::serve(
+//!     listener,
+//!     auth.into_router()
+//!         .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+//! )
+//! ```
+//!
+//! `X-Forwarded-For` is ignored unless `Config::trust_proxy_hops` is greater than zero, in which case
+//! its Nth-from-right entry (N = hops) is the client. Without connect info and without trusted hops,
+//! every request shares one collapsed `127.0.0.1` rate-limit bucket.
 //!
 //! ## Extension Boundaries
 //!

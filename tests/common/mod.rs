@@ -549,18 +549,10 @@ pub async fn setup_test_app() -> Option<TestApp> {
 /// `AppState` owns its `Config`, so settings a test depends on — TOTP rate-limit budgets in
 /// particular — must be fixed before the state is built.
 pub async fn setup_test_app_with(customize: impl FnOnce(&mut Config)) -> Option<TestApp> {
-    setup_test_app_with_auth_config_and(Arc::new(test_auth_config()), customize).await
+    setup_test_app_inner(customize).await
 }
 
-/// Initializes a live-DB test app with custom `AppConfig` and blocking email dispatcher.
-pub async fn setup_test_app_with_auth_config(auth_config: Arc<AppConfig>) -> Option<TestApp> {
-    setup_test_app_with_auth_config_and(auth_config, |_| {}).await
-}
-
-async fn setup_test_app_with_auth_config_and(
-    auth_config: Arc<AppConfig>,
-    customize: impl FnOnce(&mut Config),
-) -> Option<TestApp> {
+async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
     }
@@ -609,6 +601,9 @@ async fn setup_test_app_with_auth_config_and(
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: test_auth_config(),
+        // These suites key rate limits per simulated client via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
 
     customize(&mut cfg);
@@ -641,8 +636,8 @@ async fn setup_test_app_with_auth_config_and(
         .with_base_url("https://example.com"),
     );
 
-    let state = AppState::with_dispatcher(pool.clone(), cfg, auth_config, dispatcher)
-        .expect("create test app state");
+    let state =
+        AppState::with_dispatcher(pool.clone(), cfg, dispatcher).expect("create test app state");
     let router =
         metal_auth::handler::create_router(state.clone()).expect("create router for test app");
 
@@ -716,6 +711,9 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: test_auth_config(),
+        // These suites key rate limits per simulated client via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
 
     // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
@@ -735,7 +733,6 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
     let state = AppState::with_configs_dispatcher_and_store(
         placeholder_pool.clone(),
         cfg,
-        Arc::new(test_auth_config()),
         Some(dispatcher),
         store,
     )
@@ -949,6 +946,9 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: test_auth_config(),
+        // These suites key rate limits per simulated client via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
 
     // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
@@ -968,7 +968,6 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
     let state = AppState::with_configs_dispatcher_and_store(
         placeholder_pool.clone(),
         cfg,
-        Arc::new(test_auth_config()),
         Some(dispatcher),
         store,
     )

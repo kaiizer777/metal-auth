@@ -90,8 +90,11 @@ fn forwarded_entry(value: &str, hops: u8) -> Option<IpAddr> {
         .ok()
 }
 
-/// Rate-limit/audit key form of [`resolve_client_ip`], collapsed to `127.0.0.1` when
-/// neither a peer nor a trusted forwarded entry exists.
+/// Fallback rate-limit/audit key when no client address can be resolved.
+pub(crate) const COLLAPSED_CLIENT_IP: &str = "127.0.0.1";
+
+/// Rate-limit/audit key form of [`resolve_client_ip`], collapsed to
+/// [`COLLAPSED_CLIENT_IP`] when neither a peer nor a trusted forwarded entry exists.
 pub(crate) fn client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -99,7 +102,7 @@ pub(crate) fn client_ip(
 ) -> String {
     resolve_client_ip(headers, peer, trust_proxy_hops)
         .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
+        .unwrap_or_else(|| COLLAPSED_CLIENT_IP.to_string())
 }
 
 /// Refuse a config whose TOTP encryption key is absent or unusable.

@@ -11,7 +11,7 @@ use crate::{
     auth::models::LoginResponse,
     db::models::OAuthAccount,
     error::{AppError, truncate_for_log},
-    handler::{PeerAddr, resolve_client_ip},
+    handler::{PeerAddr, client_ip, resolve_client_ip},
     middleware::{AuthUser, csrf_middleware, require_auth},
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
@@ -146,11 +146,6 @@ fn clear_state_cookie(resp: &mut Response, state: &AppState, provider: &str) {
     );
 }
 
-fn rate_limit_ip(headers: &HeaderMap, peer: PeerAddr, state: &AppState) -> String {
-    resolve_client_ip(headers, peer.0, state.config.trust_proxy_hops)
-        .map_or_else(|| "127.0.0.1".to_string(), |ip| ip.to_string())
-}
-
 fn check_redirect_url(redirect_url: Option<String>) -> Result<Option<String>, AppError> {
     match redirect_url {
         Some(url) if url.len() > MAX_REDIRECT_URL_LEN => Err(AppError::ValidationError(format!(
@@ -236,7 +231,7 @@ pub async fn oauth_initiate(
     peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
-    let rate_ip = rate_limit_ip(&headers, peer, &state);
+    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
@@ -276,7 +271,7 @@ pub async fn oauth_link_initiate(
     peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
-    let rate_ip = rate_limit_ip(&headers, peer, &state);
+    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
@@ -381,10 +376,10 @@ async fn handle_callback_internal(
         return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
     }
 
-    let resolved_ip = resolve_client_ip(headers, peer, state.config.trust_proxy_hops);
-    let rate_ip = resolved_ip.map_or_else(|| "127.0.0.1".to_string(), |ip| ip.to_string());
-    let client_ip = resolved_ip.map(|ip| ip.to_string());
-    let client_ip = client_ip.as_deref();
+    let rate_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
+    let logged_ip =
+        resolve_client_ip(headers, peer, state.config.trust_proxy_hops).map(|ip| ip.to_string());
+    let logged_ip = logged_ip.as_deref();
 
     if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "callback") {
         return resp;
@@ -395,17 +390,17 @@ async fn handle_callback_internal(
         .and_then(|v| v.to_str().ok());
 
     if let Some(err) = params.error {
-        log_callback_failure(provider, "provider_error", client_ip, user_agent, Some(err));
+        log_callback_failure(provider, "provider_error", logged_ip, user_agent, Some(err));
         return oauth_error_response(state, provider, AppError::OAuthProviderError);
     }
 
     let Some(code) = params.code.filter(|c| !c.trim().is_empty()) else {
-        log_callback_failure(provider, "code_invalid", client_ip, user_agent, None);
+        log_callback_failure(provider, "code_invalid", logged_ip, user_agent, None);
         return oauth_error_response(state, provider, AppError::OAuthCodeInvalid);
     };
 
     let Some(state_param) = params.state.filter(|s| !s.trim().is_empty()) else {
-        log_callback_failure(provider, "state_invalid", client_ip, user_agent, None);
+        log_callback_failure(provider, "state_invalid", logged_ip, user_agent, None);
         return oauth_error_response(state, provider, AppError::OAuthStateInvalid);
     };
 
@@ -423,7 +418,7 @@ async fn handle_callback_internal(
             state_param,
             cookie_header,
             session_type,
-            client_ip,
+            logged_ip,
             user_agent,
         )
         .await
@@ -554,7 +549,7 @@ pub async fn link_account(
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
-    let rate_ip = rate_limit_ip(&headers, peer, &state);
+    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "link") {
         return resp;
     }

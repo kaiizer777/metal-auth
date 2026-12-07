@@ -50,6 +50,13 @@ pub struct AuthHandlerState {
     pub totp_service: Arc<TotpService>,
 }
 
+impl AuthHandlerState {
+    /// Proxy hops the mounted config trusts; a bare router trusts none.
+    fn trust_proxy_hops(&self) -> u8 {
+        self.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops)
+    }
+}
+
 /// Axum attaches the route's derived `Allow` header to this response. Setting it here
 /// would shadow that value, so this handler must never advertise a method set.
 pub(crate) async fn method_not_allowed() -> impl IntoResponse {
@@ -247,8 +254,7 @@ pub async fn signup(
         return service_error_response(e);
     }
 
-    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
-    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
     if let Some(limiter) = &state.rate_limiter {
@@ -301,8 +307,7 @@ pub async fn login(
         return service_error_response(e);
     }
 
-    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
-    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -545,8 +550,7 @@ pub async fn logout(
     headers: HeaderMap,
     peer: PeerAddr,
 ) -> Response {
-    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
-    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -613,8 +617,7 @@ pub async fn verify_email(
     peer: PeerAddr,
     body: Result<Json<VerifyEmailRequest>, JsonRejection>,
 ) -> Response {
-    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
-    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     if let Some(limiter) = &state.rate_limiter {
         match limiter.check_ip(&client_ip) {
             Ok(()) => {}
@@ -662,8 +665,7 @@ pub async fn request_password_reset(
         return service_error_response(e);
     }
 
-    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
-    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
     if let Some(limiter) = &state.rate_limiter {
@@ -713,8 +715,7 @@ pub async fn reset_password(
     peer: PeerAddr,
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
-    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
-    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     if let Some(limiter) = &state.rate_limiter {
         match limiter.check_ip(&client_ip) {
             Ok(()) => {}

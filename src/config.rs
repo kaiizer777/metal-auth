@@ -2776,7 +2776,7 @@ mod tests {
     }
 
     #[test]
-    fn app_config_from_env_defaults() {
+    fn app_config_from_lookup_defaults() {
         let cfg = AppConfig::from_lookup(|_| Err(std::env::VarError::NotPresent))
             .expect("load default env config");
         let expected = AppConfig::default();

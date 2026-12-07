@@ -50,21 +50,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `trust_proxy_hops: u8`, so every `Config` literal must set both; `MAX_CONNECTIONS` and
   `TRUST_PROXY_HOPS` are now environment keys read by `Config::from_env`.
 - **Breaking:** the library no longer loads `.env` files. `Config::from_env` reads the process
-  environment only, `AppConfig::from_env` is removed, and `Auth::from_env` is the single explicit
-  environment entry point. Deployments that relied on the library reading a file must load it
-  themselves; `dotenvy` is now a dev-dependency only.
+  environment only, `AppConfig::from_env` is removed, and `Auth::from_env` is the single
+  environment-based `Auth` constructor. Deployments that relied on the library reading a file
+  must load it themselves; `dotenvy` is now a dev-dependency only.
 - **Breaking:** auth settings come from the caller's `Config`. `Auth::with_optional_email_sender`
   and `Auth::with_config_and_sender` are removed, `AppState::with_auth_config`,
   `AppState::with_auth_service`, and `AppState::with_email_dispatcher` are removed, and the
-  remaining constructors no longer take an `Arc<AppConfig>`.
+  remaining `Auth` and `AppState` constructors no longer take an `Arc<AppConfig>`.
 - **Breaking:** handlers take the always-succeeding `PeerAddr` extractor, and the client address is
   the socket peer unless `Config::trust_proxy_hops` is set. `X-Real-IP` is no longer read, and a
   forwarded header is honoured only as its Nth-from-right entry with `N = trust_proxy_hops`.
 - **Breaking:** every store operation, on a `MongoStore` and inside an open transaction, now
   completes or fails with `DatabaseUnavailable` within the same 5s budget as the SQL pools'
   acquire timeout. A legitimately slower bulk operation is therefore aborted instead of running
-  unbounded; a commit that trips the budget is reported as unavailable even though the server may
-  already have applied it.
+  unbounded. The budget bounds the wait for a result, not the server's execution: any write that
+  trips it, commit included, is reported as unavailable even though the server may already have
+  applied it.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

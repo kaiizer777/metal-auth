@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -51,7 +51,8 @@ pub use models::*;
 /// The driver exposes no checkout bound (`waitQueueTimeoutMS` is unsupported), so a whole
 /// call is bounded instead; a caller that needs longer must not get it silently. Applies to
 /// every [`MongoStore`] call and, through [`MongoTx::operation_budget`], to every transaction
-/// body operation including commit and rollback. A commit that trips the budget reports
+/// body operation including commit and rollback. The budget bounds the wait for a result, not
+/// the server's execution: a write that trips it, commit included, reports
 /// `DatabaseUnavailable` even though the server may already have applied it.
 async fn bounded<F, T>(future: F) -> Result<T, AppError>
 where
@@ -66,13 +67,15 @@ where
 {
     match tokio::time::timeout(budget, future).await {
         Ok(result) => result,
-        Err(_) => Err(AppError::DatabaseUnavailable(crate::db::DbError::new(
-            format!(
-                "mongodb operation exceeded the {}ms budget",
-                budget.as_millis()
-            ),
-        ))),
+        Err(_) => Err(budget_elapsed(budget)),
     }
+}
+
+fn budget_elapsed(budget: Duration) -> AppError {
+    AppError::DatabaseUnavailable(crate::db::DbError::new(format!(
+        "mongodb operation exceeded the {}ms budget",
+        budget.as_millis()
+    )))
 }
 
 /// Returns true if the MongoDB error represents a duplicate key error (code 11000).
@@ -411,9 +414,13 @@ impl OutboxStore for MongoStore {
         batch_size: u32,
         lock_duration: Duration,
     ) -> Result<Vec<EmailOutbox>, AppError> {
-        bounded(async move {
-            outbox::claim_pending_outbox(&self.db, None, batch_size, lock_duration).await
-        })
+        outbox::claim_pending_outbox(
+            &self.db,
+            None,
+            batch_size,
+            lock_duration,
+            crate::db::DEFAULT_ACQUIRE_TIMEOUT,
+        )
         .await
     }
 
@@ -673,6 +680,21 @@ impl MongoTx {
     fn with_operation_budget(mut self, budget: Duration) -> Self {
         self.operation_budget = budget;
         self
+    }
+
+    /// Aborts the open transaction and only then releases the session. A failed or timed-out
+    /// abort leaves both in place so [`Drop`] can attempt the cleanup again.
+    async fn abort(&mut self) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        if let Some(s) = &self.session {
+            let mut session = s.lock().await;
+            session.abort_transaction().await.map_err(AppError::from)?;
+        }
+        self.active.store(false, Ordering::SeqCst);
+        let _ = self.session.take();
+        Ok(())
     }
 }
 
@@ -1175,27 +1197,36 @@ impl OutboxStore for MongoTx {
         batch_size: u32,
         lock_duration: Duration,
     ) -> Result<Vec<EmailOutbox>, AppError> {
-        bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
-                Some(s) => {
-                    let mut guard = s.lock().await;
-                    outbox::claim_pending_outbox(
-                        &self.db,
-                        Some(&mut *guard),
-                        batch_size,
-                        lock_duration,
-                    )
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let deadline = Instant::now() + self.operation_budget;
+        match &self.session {
+            Some(s) => {
+                let mut guard = tokio::time::timeout(self.operation_budget, s.lock())
                     .await
-                }
-                None => {
-                    outbox::claim_pending_outbox(&self.db, None, batch_size, lock_duration).await
-                }
+                    .map_err(|_| budget_elapsed(self.operation_budget))?;
+                let budget = deadline.saturating_duration_since(Instant::now());
+                outbox::claim_pending_outbox(
+                    &self.db,
+                    Some(&mut guard),
+                    batch_size,
+                    lock_duration,
+                    budget,
+                )
+                .await
             }
-        })
-        .await
+            None => {
+                outbox::claim_pending_outbox(
+                    &self.db,
+                    None,
+                    batch_size,
+                    lock_duration,
+                    self.operation_budget,
+                )
+                .await
+            }
+        }
     }
 
     async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
@@ -1666,17 +1697,7 @@ impl StoreTx for MongoTx {
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), AppError> {
-        bounded_with(self.operation_budget, async move {
-            if !self.active.swap(false, Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            if let Some(s) = self.session.take() {
-                let mut session = s.lock().await;
-                session.abort_transaction().await.map_err(AppError::from)?;
-            }
-            Ok(())
-        })
-        .await
+        bounded_with(self.operation_budget, async move { self.abort().await }).await
     }
 }
 
@@ -1763,5 +1784,68 @@ mod tests {
         }
 
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn failed_abort_retains_the_session_for_the_drop_fallback() {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .unwrap();
+        // No transaction started, so the abort fails without any network round trip.
+        let session = client.start_session().await.unwrap();
+        let mut tx = MongoTx::session(client.database("test_db"), session);
+
+        assert!(tx.abort().await.is_err(), "abort must report the failure");
+        assert!(
+            tx.active.load(Ordering::SeqCst),
+            "a failed abort stays active"
+        );
+        assert!(
+            tx.session.is_some(),
+            "a failed abort must retain the session so Drop can retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_timeout_retains_the_session_for_the_drop_fallback() {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .unwrap();
+        let session = client.start_session().await.unwrap();
+        let session = Arc::new(Mutex::new(session));
+        // Hold the session lock so the abort cannot start before its budget elapses.
+        let guard = session.lock().await;
+        let mut tx = MongoTx {
+            db: client.database("test_db"),
+            session: Some(Arc::clone(&session)),
+            active: Arc::new(AtomicBool::new(true)),
+            operation_budget: Duration::from_millis(5),
+        };
+
+        let abort = tokio::time::timeout(Duration::from_millis(50), tx.abort()).await;
+        assert!(abort.is_err(), "the locked session must stall the abort");
+
+        assert!(
+            tx.active.load(Ordering::SeqCst),
+            "a timed-out abort stays active"
+        );
+        assert!(
+            tx.session.is_some(),
+            "a timed-out abort must retain the session so Drop can retry"
+        );
+        drop(guard);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn completed_abort_releases_the_session() {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .unwrap();
+        let mut tx = MongoTx::standalone(client.database("test_db"));
+
+        tx.abort().await.expect("standalone abort");
+        assert!(!tx.active.load(Ordering::SeqCst));
+        assert!(tx.session.is_none());
     }
 }

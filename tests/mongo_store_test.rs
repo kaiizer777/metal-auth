@@ -17,6 +17,7 @@ use metal_auth::{
                 EmailOutboxDoc, OAuthAccountDoc, PasswordResetTokenDoc, SessionDoc, TotpSecretDoc,
                 TotpUsedCodeDoc, TwoFactorTokenDoc, UserDoc, VerificationTokenDoc,
             },
+            outbox::claim_pending_outbox,
         },
     },
     error::DbError,
@@ -27,7 +28,7 @@ use mongodb::{
 };
 use uuid::Uuid;
 
-async fn get_test_mongo_store() -> Option<MongoStore> {
+async fn test_mongo_client() -> (Client, String) {
     dotenvy::dotenv().ok();
     let url = std::env::var("MONGODB_URI")
         .or_else(|_| std::env::var("MONGODB_URL"))
@@ -38,9 +39,6 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
         panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = std::env::var("MONGO_DATABASE").unwrap_or_else(|_| "metal_auth_test".to_string());
-    let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
 
     let mut client_options = mongodb::options::ClientOptions::parse(&url)
         .await
@@ -49,6 +47,14 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
     let client = Client::with_options(client_options)
         .expect("mongo_store_test: client build failed; a failure, not a skip");
+    (client, db_name)
+}
+
+async fn get_test_mongo_store() -> Option<MongoStore> {
+    let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let (client, db_name) = test_mongo_client().await;
     let db = client.database(&db_name);
     db.run_command(doc! { "ping": 1 })
         .await
@@ -823,6 +829,58 @@ async fn test_mongo_outbox_lifecycle() {
         .await
         .expect("clean sent outbox");
     assert!(cleaned >= 1);
+}
+
+#[tokio::test]
+async fn claim_pending_outbox_returns_rows_claimed_before_the_budget_elapses() {
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .expect("mongo_store_test: ping failed; a failure, not a skip");
+
+    let coll = db.collection::<EmailOutboxDoc>(EMAIL_OUTBOX_COLLECTION);
+    let prefix = format!("partial_claim_{}", Uuid::new_v4());
+    let now = Utc::now();
+    let docs: Vec<EmailOutboxDoc> = (0..2000)
+        .map(|i| EmailOutboxDoc {
+            id: bson::Uuid::from(Uuid::new_v4()),
+            recipient: format!("{prefix}_{i}@example.com"),
+            email_type: "verification".into(),
+            payload: serde_json::json!({ "i": i }),
+            status: OUTBOX_STATUS_PENDING.into(),
+            retry_count: 0,
+            next_retry_at: bson::DateTime::from_chrono(now - chrono::Duration::seconds(1)),
+            created_at: bson::DateTime::from_chrono(now),
+            sent_at: None,
+            error_log: None,
+        })
+        .collect();
+    coll.insert_many(&docs)
+        .await
+        .expect("seed pending outbox rows");
+
+    let claimed = claim_pending_outbox(
+        &db,
+        None,
+        2000,
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    )
+    .await
+    .expect("an elapsed budget returns the claims made so far, not an error");
+    assert!(
+        !claimed.is_empty(),
+        "rows claimed before the budget elapsed must not be discarded"
+    );
+    assert!(
+        claimed.len() < 2000,
+        "the budget must stop the batch instead of running it unbounded"
+    );
+
+    coll.delete_many(doc! { "recipient": { "$regex": format!("^{prefix}_") } })
+        .await
+        .expect("clean up seeded rows");
 }
 
 #[tokio::test]

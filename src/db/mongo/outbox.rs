@@ -1,6 +1,6 @@
 //! MongoDB implementation of [`OutboxStore`].
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bson::{DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
@@ -55,16 +55,23 @@ pub async fn insert_outbox(
 }
 
 /// Atomically claims up to `batch_size` pending or expired outbox records.
+///
+/// Stops at `budget` and returns everything claimed so far: a claimed record is already
+/// leased, so discarding it would delay its delivery until the lease expires. The one claim
+/// in flight at the deadline may still have leased a record; it is reclaimed after
+/// `lock_duration`.
 pub async fn claim_pending_outbox(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     batch_size: u32,
     lock_duration: Duration,
+    budget: Duration,
 ) -> Result<Vec<EmailOutbox>, AppError> {
     if batch_size == 0 {
         return Ok(Vec::new());
     }
 
+    let deadline = Instant::now() + budget;
     let lock_chrono =
         chrono::Duration::from_std(lock_duration).unwrap_or(chrono::Duration::seconds(60));
 
@@ -78,6 +85,10 @@ pub async fn claim_pending_outbox(
     let mut claimed_items = Vec::with_capacity(batch_size as usize);
 
     for _ in 0..batch_size {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let now = Utc::now();
         let next_retry = now + lock_chrono;
 
@@ -105,20 +116,20 @@ pub async fn claim_pending_outbox(
             },
         };
 
-        let result = match session.as_deref_mut() {
-            Some(s) => {
-                coll.find_one_and_update(claim_filter, claim_update)
-                    .with_options(options.clone())
-                    .session(&mut *s)
-                    .await
-            }
-            None => {
-                coll.find_one_and_update(claim_filter, claim_update)
-                    .with_options(options.clone())
-                    .await
-            }
-        }
-        .map_err(AppError::from)?;
+        let claim = match session.as_deref_mut() {
+            Some(s) => coll
+                .find_one_and_update(claim_filter, claim_update)
+                .with_options(options.clone())
+                .session(&mut *s),
+            None => coll
+                .find_one_and_update(claim_filter, claim_update)
+                .with_options(options.clone()),
+        };
+
+        let result = match tokio::time::timeout(remaining, claim).await {
+            Ok(result) => result.map_err(AppError::from)?,
+            Err(_) => break,
+        };
 
         match result {
             Some(doc) => {

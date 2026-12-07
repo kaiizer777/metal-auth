@@ -61,11 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the socket peer unless `Config::trust_proxy_hops` is set. `X-Real-IP` is no longer read, and a
   forwarded header is honoured only as its Nth-from-right entry with `N = trust_proxy_hops`.
 - **Breaking:** every store operation, on a `MongoStore` and inside an open transaction, now
-  completes or fails with `DatabaseUnavailable` within the same 5s budget as the SQL pools'
-  acquire timeout. A legitimately slower bulk operation is therefore aborted instead of running
-  unbounded. The budget bounds the wait for a result, not the server's execution: any write that
-  trips it, commit included, is reported as unavailable even though the server may already have
-  applied it.
+  returns to the caller within the same 5s budget as the SQL pools' acquire timeout, reporting
+  `DatabaseUnavailable` when it elapses. The driver future itself is never dropped: it runs to
+  completion on its own task, because a driver call cancelled mid-await can leave session or
+  transaction state inconsistent for the next request on the same client. The budget therefore
+  bounds the caller's wait, not the server's execution: any write that trips it, commit included,
+  is reported as unavailable even though the server may already have applied it.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

@@ -56,34 +56,20 @@ pub use models::*;
 /// `DatabaseUnavailable` even though the server may already have applied it.
 async fn bounded<F, T>(future: F) -> Result<T, AppError>
 where
-    F: std::future::Future<Output = Result<T, AppError>>,
+    F: std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+    T: Send + 'static,
 {
     bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, future).await
 }
 
-async fn bounded_with<F, T>(budget: Duration, future: F) -> Result<T, AppError>
-where
-    F: std::future::Future<Output = Result<T, AppError>>,
-{
-    match tokio::time::timeout(budget, future).await {
-        Ok(result) => result,
-        Err(_) => Err(budget_elapsed(budget)),
-    }
-}
-
-fn budget_elapsed(budget: Duration) -> AppError {
-    AppError::DatabaseUnavailable(crate::db::DbError::new(format!(
-        "mongodb operation exceeded the {}ms budget",
-        budget.as_millis()
-    )))
-}
-
-/// Bounds the caller's wait without dropping an unfinished driver future.
+/// Applies `budget` to the caller's await without ever dropping the driver future.
 ///
-/// The driver documents dropped operation futures as unsupported, so a session- or
-/// transaction-backed call is spawned and only its `JoinHandle` is timed out. The task keeps
-/// polling to completion after the caller receives `DatabaseUnavailable`.
-async fn bounded_detached<F, T>(budget: Duration, future: F) -> Result<T, AppError>
+/// The driver documents dropped operation futures as unsupported, and a dropped call can leave
+/// session or transaction state inconsistent for the next request on the same client. The
+/// operation therefore runs to completion on its own task and only the `JoinHandle` wait is
+/// timed out: a call that trips the budget returns `DatabaseUnavailable` while the task keeps
+/// polling, so the caller's operation data must be owned rather than borrowed from `self`.
+async fn bounded_with<F, T>(budget: Duration, future: F) -> Result<T, AppError>
 where
     F: std::future::Future<Output = Result<T, AppError>> + Send + 'static,
     T: Send + 'static,
@@ -93,6 +79,13 @@ where
         Ok(Err(err)) => Err(task_terminated(err)),
         Err(_) => Err(budget_elapsed(budget)),
     }
+}
+
+fn budget_elapsed(budget: Duration) -> AppError {
+    AppError::DatabaseUnavailable(crate::db::DbError::new(format!(
+        "mongodb operation exceeded the {}ms budget",
+        budget.as_millis()
+    )))
 }
 
 fn task_terminated(err: tokio::task::JoinError) -> AppError {
@@ -223,24 +216,32 @@ pub async fn init_mongo_store(cfg: &Config) -> Result<MongoStore, AppError> {
 #[async_trait]
 impl UserStore for MongoStore {
     async fn create_user(&self, email: &str, password_hash: &str) -> Result<User, AppError> {
-        bounded(async move { auth::create_user(&self.db, None, email, password_hash).await }).await
+        let db = self.db.clone();
+        let email = email.to_owned();
+        let password_hash = password_hash.to_owned();
+        bounded(async move { auth::create_user(&db, None, &email, &password_hash).await }).await
     }
 
     async fn get_user_by_id(&self, id: Uuid) -> Result<Option<User>, AppError> {
-        bounded(async move { auth::get_user_by_id(&self.db, None, id).await }).await
+        let db = self.db.clone();
+        bounded(async move { auth::get_user_by_id(&db, None, id).await }).await
     }
 
     async fn get_user_by_email(&self, email: &str) -> Result<Option<User>, AppError> {
-        bounded(async move { auth::get_user_by_email(&self.db, None, email).await }).await
+        let db = self.db.clone();
+        let email = email.to_owned();
+        bounded(async move { auth::get_user_by_email(&db, None, &email).await }).await
     }
 
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), AppError> {
-        bounded(async move { auth::set_email_verified(&self.db, None, user_id, verified).await })
-            .await
+        let db = self.db.clone();
+        bounded(async move { auth::set_email_verified(&db, None, user_id, verified).await }).await
     }
 
     async fn update_password_hash(&self, user_id: Uuid, new_hash: &str) -> Result<(), AppError> {
-        bounded(async move { auth::update_password_hash(&self.db, None, user_id, new_hash).await })
+        let db = self.db.clone();
+        let new_hash = new_hash.to_owned();
+        bounded(async move { auth::update_password_hash(&db, None, user_id, &new_hash).await })
             .await
     }
 
@@ -248,7 +249,7 @@ impl UserStore for MongoStore {
         let db = self.db.clone();
         let client = self.client.clone();
         let is_replica_set = self.is_replica_set;
-        bounded_detached(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
+        bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
             if is_replica_set {
                 let mut session = client.start_session().await.map_err(AppError::from)?;
                 session
@@ -286,14 +287,18 @@ impl SessionStore for MongoStore {
         csrf_token: Option<&str>,
         absolute_expires_at: DateTime<Utc>,
     ) -> Result<Session, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_owned();
+        let session_type = session_type.to_owned();
+        let csrf_token = csrf_token.map(str::to_owned);
         bounded(async move {
             session::create_session(
-                &self.db,
+                &db,
                 None,
                 user_id,
-                token_hash,
-                session_type,
-                csrf_token,
+                &token_hash,
+                &session_type,
+                csrf_token.as_deref(),
                 absolute_expires_at,
             )
             .await
@@ -305,7 +310,9 @@ impl SessionStore for MongoStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<Session>, AppError> {
-        bounded(async move { session::get_session_by_token_hash(&self.db, None, token_hash).await })
+        let db = self.db.clone();
+        let token_hash = token_hash.to_owned();
+        bounded(async move { session::get_session_by_token_hash(&db, None, &token_hash).await })
             .await
     }
 
@@ -314,10 +321,9 @@ impl SessionStore for MongoStore {
         session_id: Uuid,
         last_active_at: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        bounded(
-            async move { session::touch_session(&self.db, None, session_id, last_active_at).await },
-        )
-        .await
+        let db = self.db.clone();
+        bounded(async move { session::touch_session(&db, None, session_id, last_active_at).await })
+            .await
     }
 
     async fn rotate_session(
@@ -327,13 +333,16 @@ impl SessionStore for MongoStore {
         new_csrf_token: Option<&str>,
         last_active_at: DateTime<Utc>,
     ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let new_token_hash = new_token_hash.to_owned();
+        let new_csrf_token = new_csrf_token.map(str::to_owned);
         bounded(async move {
             session::rotate_session(
-                &self.db,
+                &db,
                 None,
                 session_id,
-                new_token_hash,
-                new_csrf_token,
+                &new_token_hash,
+                new_csrf_token.as_deref(),
                 last_active_at,
             )
             .await
@@ -342,24 +351,29 @@ impl SessionStore for MongoStore {
     }
 
     async fn delete_session(&self, session_id: Uuid) -> Result<(), AppError> {
-        bounded(async move { session::delete_session(&self.db, None, session_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { session::delete_session(&db, None, session_id).await }).await
     }
 
     async fn delete_by_token_hash(&self, token_hash: &str) -> Result<bool, AppError> {
-        bounded(async move { session::delete_by_token_hash(&self.db, None, token_hash).await })
-            .await
+        let db = self.db.clone();
+        let token_hash = token_hash.to_owned();
+        bounded(async move { session::delete_by_token_hash(&db, None, &token_hash).await }).await
     }
 
     async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64, AppError> {
-        bounded(async move { session::delete_user_sessions(&self.db, None, user_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { session::delete_user_sessions(&db, None, user_id).await }).await
     }
 
     async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<Session>, AppError> {
-        bounded(async move { session::list_user_sessions(&self.db, None, user_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { session::list_user_sessions(&db, None, user_id).await }).await
     }
 
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
-        bounded(async move { session::delete_expired_sessions(&self.db, None).await }).await
+        let db = self.db.clone();
+        bounded(async move { session::delete_expired_sessions(&db, None).await }).await
     }
 }
 
@@ -371,8 +385,10 @@ impl TokenStore for MongoStore {
         token_hash: &[u8],
         expires_at: DateTime<Utc>,
     ) -> Result<VerificationToken, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
         bounded(async move {
-            auth::create_verification_token(&self.db, None, user_id, token_hash, expires_at).await
+            auth::create_verification_token(&db, None, user_id, &token_hash, expires_at).await
         })
         .await
     }
@@ -381,8 +397,9 @@ impl TokenStore for MongoStore {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<VerificationToken>, AppError> {
-        bounded(async move { auth::consume_verification_token(&self.db, None, token_hash).await })
-            .await
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
+        bounded(async move { auth::consume_verification_token(&db, None, &token_hash).await }).await
     }
 
     async fn create_password_reset_token(
@@ -391,8 +408,10 @@ impl TokenStore for MongoStore {
         token_hash: &[u8],
         expires_at: DateTime<Utc>,
     ) -> Result<PasswordResetToken, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
         bounded(async move {
-            auth::create_password_reset_token(&self.db, None, user_id, token_hash, expires_at).await
+            auth::create_password_reset_token(&db, None, user_id, &token_hash, expires_at).await
         })
         .await
     }
@@ -401,22 +420,22 @@ impl TokenStore for MongoStore {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<PasswordResetToken>, AppError> {
-        bounded(async move { auth::consume_password_reset_token(&self.db, None, token_hash).await })
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
+        bounded(async move { auth::consume_password_reset_token(&db, None, &token_hash).await })
             .await
     }
 
     async fn delete_user_password_reset_tokens(&self, user_id: Uuid) -> Result<u64, AppError> {
-        bounded(
-            async move { auth::delete_user_password_reset_tokens(&self.db, None, user_id).await },
-        )
-        .await
+        let db = self.db.clone();
+        bounded(async move { auth::delete_user_password_reset_tokens(&db, None, user_id).await })
+            .await
     }
 
     async fn delete_verification_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError> {
-        bounded(
-            async move { auth::delete_verification_tokens_for_user(&self.db, None, user_id).await },
-        )
-        .await
+        let db = self.db.clone();
+        bounded(async move { auth::delete_verification_tokens_for_user(&db, None, user_id).await })
+            .await
     }
 }
 
@@ -428,9 +447,12 @@ impl OutboxStore for MongoStore {
         email_type: &str,
         payload: serde_json::Value,
     ) -> Result<EmailOutbox, AppError> {
-        bounded(async move {
-            outbox::insert_outbox(&self.db, None, recipient, email_type, payload).await
-        })
+        let db = self.db.clone();
+        let recipient = recipient.to_owned();
+        let email_type = email_type.to_owned();
+        bounded(
+            async move { outbox::insert_outbox(&db, None, &recipient, &email_type, payload).await },
+        )
         .await
     }
 
@@ -450,7 +472,8 @@ impl OutboxStore for MongoStore {
     }
 
     async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
-        bounded(async move { outbox::mark_outbox_sent(&self.db, None, id).await }).await
+        let db = self.db.clone();
+        bounded(async move { outbox::mark_outbox_sent(&db, None, id).await }).await
     }
 
     async fn record_outbox_retry(
@@ -460,30 +483,30 @@ impl OutboxStore for MongoStore {
         next_retry_at: DateTime<Utc>,
         error_log: &str,
     ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let error_log = error_log.to_owned();
         bounded(async move {
-            outbox::record_outbox_retry(&self.db, None, id, retry_count, next_retry_at, error_log)
-                .await
+            outbox::record_outbox_retry(&db, None, id, retry_count, next_retry_at, &error_log).await
         })
         .await
     }
 
     async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
-        bounded(async move { outbox::mark_outbox_failed(&self.db, None, id, error_log).await })
-            .await
+        let db = self.db.clone();
+        let error_log = error_log.to_owned();
+        bounded(async move { outbox::mark_outbox_failed(&db, None, id, &error_log).await }).await
     }
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
-        bounded(
-            async move { outbox::cleanup_sent_outbox(&self.db, None, retention_duration).await },
-        )
-        .await
+        let db = self.db.clone();
+        bounded(async move { outbox::cleanup_sent_outbox(&db, None, retention_duration).await })
+            .await
     }
 
     async fn recover_stale_processing(&self, stale_duration: Duration) -> Result<u64, AppError> {
-        bounded(
-            async move { outbox::recover_stale_processing(&self.db, None, stale_duration).await },
-        )
-        .await
+        let db = self.db.clone();
+        bounded(async move { outbox::recover_stale_processing(&db, None, stale_duration).await })
+            .await
     }
 }
 
@@ -494,14 +517,16 @@ impl OAuthStore for MongoStore {
         provider_id: &str,
         provider_user_id: &str,
     ) -> Result<Option<OAuthAccount>, AppError> {
-        bounded(
-            async move { oauth::get_account(&self.db, None, provider_id, provider_user_id).await },
-        )
-        .await
+        let db = self.db.clone();
+        let provider_id = provider_id.to_owned();
+        let provider_user_id = provider_user_id.to_owned();
+        bounded(async move { oauth::get_account(&db, None, &provider_id, &provider_user_id).await })
+            .await
     }
 
     async fn list_accounts_for_user(&self, user_id: Uuid) -> Result<Vec<OAuthAccount>, AppError> {
-        bounded(async move { oauth::list_accounts_for_user(&self.db, None, user_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { oauth::list_accounts_for_user(&db, None, user_id).await }).await
     }
 
     async fn link_account(
@@ -511,30 +536,28 @@ impl OAuthStore for MongoStore {
         provider_user_id: &str,
         email: &str,
     ) -> Result<OAuthAccount, AppError> {
+        let db = self.db.clone();
+        let provider_id = provider_id.to_owned();
+        let provider_user_id = provider_user_id.to_owned();
+        let email = email.to_owned();
         bounded(async move {
-            oauth::link_account(
-                &self.db,
-                None,
-                user_id,
-                provider_id,
-                provider_user_id,
-                email,
-            )
-            .await
+            oauth::link_account(&db, None, user_id, &provider_id, &provider_user_id, &email).await
         })
         .await
     }
 
     async fn unlink_account(&self, user_id: Uuid, provider_id: &str) -> Result<bool, AppError> {
-        bounded(async move { oauth::unlink_account(&self.db, None, user_id, provider_id).await })
-            .await
+        let db = self.db.clone();
+        let provider_id = provider_id.to_owned();
+        bounded(async move { oauth::unlink_account(&db, None, user_id, &provider_id).await }).await
     }
 }
 
 #[async_trait]
 impl TotpStore for MongoStore {
     async fn get_secret(&self, user_id: Uuid) -> Result<Option<TotpSecret>, AppError> {
-        bounded(async move { totp::get_secret(&self.db, None, user_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { totp::get_secret(&db, None, user_id).await }).await
     }
 
     async fn upsert_secret(
@@ -543,27 +566,34 @@ impl TotpStore for MongoStore {
         encrypted_secret: &[u8],
         backup_codes: serde_json::Value,
     ) -> Result<TotpSecret, AppError> {
+        let db = self.db.clone();
+        let encrypted_secret = encrypted_secret.to_vec();
         bounded(async move {
-            totp::upsert_secret(&self.db, None, user_id, encrypted_secret, backup_codes).await
+            totp::upsert_secret(&db, None, user_id, &encrypted_secret, backup_codes).await
         })
         .await
     }
 
     async fn enable_totp(&self, user_id: Uuid) -> Result<bool, AppError> {
-        bounded(async move { totp::enable_totp(&self.db, None, user_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { totp::enable_totp(&db, None, user_id).await }).await
     }
 
     async fn disable_totp(&self, user_id: Uuid) -> Result<bool, AppError> {
-        bounded(async move { totp::disable_totp(&self.db, None, user_id).await }).await
+        let db = self.db.clone();
+        bounded(async move { totp::disable_totp(&db, None, user_id).await }).await
     }
 
     async fn record_used_code(&self, user_id: Uuid, code_hash: &[u8]) -> Result<bool, AppError> {
-        bounded(async move { totp::record_used_code(&self.db, None, user_id, code_hash).await })
-            .await
+        let db = self.db.clone();
+        let code_hash = code_hash.to_vec();
+        bounded(async move { totp::record_used_code(&db, None, user_id, &code_hash).await }).await
     }
 
     async fn is_code_used(&self, user_id: Uuid, code_hash: &[u8]) -> Result<bool, AppError> {
-        bounded(async move { totp::is_code_used(&self.db, None, user_id, code_hash).await }).await
+        let db = self.db.clone();
+        let code_hash = code_hash.to_vec();
+        bounded(async move { totp::is_code_used(&db, None, user_id, &code_hash).await }).await
     }
 
     async fn create_two_factor_token(
@@ -573,13 +603,16 @@ impl TotpStore for MongoStore {
         credential_hash: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<TwoFactorToken, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
+        let credential_hash = credential_hash.to_owned();
         bounded(async move {
             totp::create_two_factor_token(
-                &self.db,
+                &db,
                 None,
                 user_id,
-                token_hash,
-                credential_hash,
+                &token_hash,
+                &credential_hash,
                 expires_at,
             )
             .await
@@ -591,23 +624,25 @@ impl TotpStore for MongoStore {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<TwoFactorToken>, AppError> {
-        bounded(async move { totp::consume_two_factor_token(&self.db, None, token_hash).await })
-            .await
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
+        bounded(async move { totp::consume_two_factor_token(&db, None, &token_hash).await }).await
     }
 
     async fn delete_two_factor_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError> {
-        bounded(
-            async move { totp::delete_two_factor_tokens_for_user(&self.db, None, user_id).await },
-        )
-        .await
+        let db = self.db.clone();
+        bounded(async move { totp::delete_two_factor_tokens_for_user(&db, None, user_id).await })
+            .await
     }
 
     async fn prune_expired_two_factor_tokens(&self) -> Result<u64, AppError> {
-        bounded(async move { totp::prune_expired_two_factor_tokens(&self.db, None).await }).await
+        let db = self.db.clone();
+        bounded(async move { totp::prune_expired_two_factor_tokens(&db, None).await }).await
     }
 
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError> {
-        bounded(async move { totp::prune_used_codes(&self.db, None, max_age).await }).await
+        let db = self.db.clone();
+        bounded(async move { totp::prune_used_codes(&db, None, max_age).await }).await
     }
 }
 
@@ -642,25 +677,26 @@ impl DatabaseStore for MongoStore {
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {
-        bounded(async move {
-            if !self.is_replica_set {
-                if !self.allow_non_transactional_standalone {
+        let this = self.clone();
+        bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
+            if !this.is_replica_set {
+                if !this.allow_non_transactional_standalone {
                     return Err(AppError::TransactionNotSupported);
                 }
-                return Ok(Box::new(MongoTx::standalone(self.db.clone())) as Box<dyn StoreTx>);
+                return Ok(Box::new(MongoTx::standalone(this.db.clone())) as Box<dyn StoreTx>);
             }
 
-            let mut session = self.client.start_session().await.map_err(AppError::from)?;
+            let mut session = this.client.start_session().await.map_err(AppError::from)?;
             session.start_transaction().await.map_err(AppError::from)?;
-            Ok(Box::new(MongoTx::session(self.db.clone(), session)) as Box<dyn StoreTx>)
+            Ok(Box::new(MongoTx::session(this.db.clone(), session)) as Box<dyn StoreTx>)
         })
         .await
     }
 
     async fn ping(&self) -> Result<(), AppError> {
+        let db = self.db.clone();
         bounded(async move {
-            self.db
-                .run_command(doc! { "ping": 1 })
+            db.run_command(doc! { "ping": 1 })
                 .await
                 .map_err(AppError::from)?;
             Ok(())
@@ -729,96 +765,112 @@ impl Drop for MongoTx {
 #[async_trait]
 impl UserStore for MongoTx {
     async fn create_user(&self, email: &str, password_hash: &str) -> Result<User, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let email = email.to_owned();
+        let password_hash = password_hash.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::create_user(&self.db, Some(&mut *guard), email, password_hash).await
+                    auth::create_user(&db, Some(&mut *guard), &email, &password_hash).await
                 }
-                None => auth::create_user(&self.db, None, email, password_hash).await,
+                None => auth::create_user(&db, None, &email, &password_hash).await,
             }
         })
         .await
     }
 
     async fn get_user_by_id(&self, id: Uuid) -> Result<Option<User>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::get_user_by_id(&self.db, Some(&mut *guard), id).await
+                    auth::get_user_by_id(&db, Some(&mut *guard), id).await
                 }
-                None => auth::get_user_by_id(&self.db, None, id).await,
+                None => auth::get_user_by_id(&db, None, id).await,
             }
         })
         .await
     }
 
     async fn get_user_by_email(&self, email: &str) -> Result<Option<User>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let email = email.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::get_user_by_email(&self.db, Some(&mut *guard), email).await
+                    auth::get_user_by_email(&db, Some(&mut *guard), &email).await
                 }
-                None => auth::get_user_by_email(&self.db, None, email).await,
+                None => auth::get_user_by_email(&db, None, &email).await,
             }
         })
         .await
     }
 
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::set_email_verified(&self.db, Some(&mut *guard), user_id, verified).await
+                    auth::set_email_verified(&db, Some(&mut *guard), user_id, verified).await
                 }
-                None => auth::set_email_verified(&self.db, None, user_id, verified).await,
+                None => auth::set_email_verified(&db, None, user_id, verified).await,
             }
         })
         .await
     }
 
     async fn update_password_hash(&self, user_id: Uuid, new_hash: &str) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let new_hash = new_hash.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::update_password_hash(&self.db, Some(&mut *guard), user_id, new_hash).await
+                    auth::update_password_hash(&db, Some(&mut *guard), user_id, &new_hash).await
                 }
-                None => auth::update_password_hash(&self.db, None, user_id, new_hash).await,
+                None => auth::update_password_hash(&db, None, user_id, &new_hash).await,
             }
         })
         .await
     }
 
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::delete_user(&self.db, Some(&mut *guard), user_id).await
+                    auth::delete_user(&db, Some(&mut *guard), user_id).await
                 }
-                None => auth::delete_user(&self.db, None, user_id).await,
+                None => auth::delete_user(&db, None, user_id).await,
             }
         })
         .await
@@ -835,32 +887,37 @@ impl SessionStore for MongoTx {
         csrf_token: Option<&str>,
         absolute_expires_at: DateTime<Utc>,
     ) -> Result<Session, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_owned();
+        let session_type = session_type.to_owned();
+        let csrf_token = csrf_token.map(str::to_owned);
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     session::create_session(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         user_id,
-                        token_hash,
-                        session_type,
-                        csrf_token,
+                        &token_hash,
+                        &session_type,
+                        csrf_token.as_deref(),
                         absolute_expires_at,
                     )
                     .await
                 }
                 None => {
                     session::create_session(
-                        &self.db,
+                        &db,
                         None,
                         user_id,
-                        token_hash,
-                        session_type,
-                        csrf_token,
+                        &token_hash,
+                        &session_type,
+                        csrf_token.as_deref(),
                         absolute_expires_at,
                     )
                     .await
@@ -874,17 +931,19 @@ impl SessionStore for MongoTx {
         &self,
         token_hash: &str,
     ) -> Result<Option<Session>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::get_session_by_token_hash(&self.db, Some(&mut *guard), token_hash)
-                        .await
+                    session::get_session_by_token_hash(&db, Some(&mut *guard), &token_hash).await
                 }
-                None => session::get_session_by_token_hash(&self.db, None, token_hash).await,
+                None => session::get_session_by_token_hash(&db, None, &token_hash).await,
             }
         })
         .await
@@ -895,17 +954,18 @@ impl SessionStore for MongoTx {
         session_id: Uuid,
         last_active_at: DateTime<Utc>,
     ) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::touch_session(&self.db, Some(&mut *guard), session_id, last_active_at)
-                        .await
+                    session::touch_session(&db, Some(&mut *guard), session_id, last_active_at).await
                 }
-                None => session::touch_session(&self.db, None, session_id, last_active_at).await,
+                None => session::touch_session(&db, None, session_id, last_active_at).await,
             }
         })
         .await
@@ -918,30 +978,34 @@ impl SessionStore for MongoTx {
         new_csrf_token: Option<&str>,
         last_active_at: DateTime<Utc>,
     ) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let new_token_hash = new_token_hash.to_owned();
+        let new_csrf_token = new_csrf_token.map(str::to_owned);
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     session::rotate_session(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         session_id,
-                        new_token_hash,
-                        new_csrf_token,
+                        &new_token_hash,
+                        new_csrf_token.as_deref(),
                         last_active_at,
                     )
                     .await
                 }
                 None => {
                     session::rotate_session(
-                        &self.db,
+                        &db,
                         None,
                         session_id,
-                        new_token_hash,
-                        new_csrf_token,
+                        &new_token_hash,
+                        new_csrf_token.as_deref(),
                         last_active_at,
                     )
                     .await
@@ -952,80 +1016,91 @@ impl SessionStore for MongoTx {
     }
 
     async fn delete_session(&self, session_id: Uuid) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::delete_session(&self.db, Some(&mut *guard), session_id).await
+                    session::delete_session(&db, Some(&mut *guard), session_id).await
                 }
-                None => session::delete_session(&self.db, None, session_id).await,
+                None => session::delete_session(&db, None, session_id).await,
             }
         })
         .await
     }
 
     async fn delete_by_token_hash(&self, token_hash: &str) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::delete_by_token_hash(&self.db, Some(&mut *guard), token_hash).await
+                    session::delete_by_token_hash(&db, Some(&mut *guard), &token_hash).await
                 }
-                None => session::delete_by_token_hash(&self.db, None, token_hash).await,
+                None => session::delete_by_token_hash(&db, None, &token_hash).await,
             }
         })
         .await
     }
 
     async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::delete_user_sessions(&self.db, Some(&mut *guard), user_id).await
+                    session::delete_user_sessions(&db, Some(&mut *guard), user_id).await
                 }
-                None => session::delete_user_sessions(&self.db, None, user_id).await,
+                None => session::delete_user_sessions(&db, None, user_id).await,
             }
         })
         .await
     }
 
     async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<Session>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::list_user_sessions(&self.db, Some(&mut *guard), user_id).await
+                    session::list_user_sessions(&db, Some(&mut *guard), user_id).await
                 }
-                None => session::list_user_sessions(&self.db, None, user_id).await,
+                None => session::list_user_sessions(&db, None, user_id).await,
             }
         })
         .await
     }
 
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::delete_expired_sessions(&self.db, Some(&mut *guard)).await
+                    session::delete_expired_sessions(&db, Some(&mut *guard)).await
                 }
-                None => session::delete_expired_sessions(&self.db, None).await,
+                None => session::delete_expired_sessions(&db, None).await,
             }
         })
         .await
@@ -1040,24 +1115,27 @@ impl TokenStore for MongoTx {
         token_hash: &[u8],
         expires_at: DateTime<Utc>,
     ) -> Result<VerificationToken, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     auth::create_verification_token(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         user_id,
-                        token_hash,
+                        &token_hash,
                         expires_at,
                     )
                     .await
                 }
                 None => {
-                    auth::create_verification_token(&self.db, None, user_id, token_hash, expires_at)
+                    auth::create_verification_token(&db, None, user_id, &token_hash, expires_at)
                         .await
                 }
             }
@@ -1069,16 +1147,19 @@ impl TokenStore for MongoTx {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<VerificationToken>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::consume_verification_token(&self.db, Some(&mut *guard), token_hash).await
+                    auth::consume_verification_token(&db, Some(&mut *guard), &token_hash).await
                 }
-                None => auth::consume_verification_token(&self.db, None, token_hash).await,
+                None => auth::consume_verification_token(&db, None, &token_hash).await,
             }
         })
         .await
@@ -1090,27 +1171,28 @@ impl TokenStore for MongoTx {
         token_hash: &[u8],
         expires_at: DateTime<Utc>,
     ) -> Result<PasswordResetToken, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     auth::create_password_reset_token(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         user_id,
-                        token_hash,
+                        &token_hash,
                         expires_at,
                     )
                     .await
                 }
                 None => {
-                    auth::create_password_reset_token(
-                        &self.db, None, user_id, token_hash, expires_at,
-                    )
-                    .await
+                    auth::create_password_reset_token(&db, None, user_id, &token_hash, expires_at)
+                        .await
                 }
             }
         })
@@ -1121,51 +1203,55 @@ impl TokenStore for MongoTx {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<PasswordResetToken>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::consume_password_reset_token(&self.db, Some(&mut *guard), token_hash)
-                        .await
+                    auth::consume_password_reset_token(&db, Some(&mut *guard), &token_hash).await
                 }
-                None => auth::consume_password_reset_token(&self.db, None, token_hash).await,
+                None => auth::consume_password_reset_token(&db, None, &token_hash).await,
             }
         })
         .await
     }
 
     async fn delete_user_password_reset_tokens(&self, user_id: Uuid) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::delete_user_password_reset_tokens(&self.db, Some(&mut *guard), user_id)
-                        .await
+                    auth::delete_user_password_reset_tokens(&db, Some(&mut *guard), user_id).await
                 }
-                None => auth::delete_user_password_reset_tokens(&self.db, None, user_id).await,
+                None => auth::delete_user_password_reset_tokens(&db, None, user_id).await,
             }
         })
         .await
     }
 
     async fn delete_verification_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    auth::delete_verification_tokens_for_user(&self.db, Some(&mut *guard), user_id)
-                        .await
+                    auth::delete_verification_tokens_for_user(&db, Some(&mut *guard), user_id).await
                 }
-                None => auth::delete_verification_tokens_for_user(&self.db, None, user_id).await,
+                None => auth::delete_verification_tokens_for_user(&db, None, user_id).await,
             }
         })
         .await
@@ -1180,23 +1266,21 @@ impl OutboxStore for MongoTx {
         email_type: &str,
         payload: serde_json::Value,
     ) -> Result<EmailOutbox, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let recipient = recipient.to_owned();
+        let email_type = email_type.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::insert_outbox(
-                        &self.db,
-                        Some(&mut *guard),
-                        recipient,
-                        email_type,
-                        payload,
-                    )
-                    .await
+                    outbox::insert_outbox(&db, Some(&mut *guard), &recipient, &email_type, payload)
+                        .await
                 }
-                None => outbox::insert_outbox(&self.db, None, recipient, email_type, payload).await,
+                None => outbox::insert_outbox(&db, None, &recipient, &email_type, payload).await,
             }
         })
         .await
@@ -1221,16 +1305,18 @@ impl OutboxStore for MongoTx {
     }
 
     async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::mark_outbox_sent(&self.db, Some(&mut *guard), id).await
+                    outbox::mark_outbox_sent(&db, Some(&mut *guard), id).await
                 }
-                None => outbox::mark_outbox_sent(&self.db, None, id).await,
+                None => outbox::mark_outbox_sent(&db, None, id).await,
             }
         })
         .await
@@ -1243,31 +1329,34 @@ impl OutboxStore for MongoTx {
         next_retry_at: DateTime<Utc>,
         error_log: &str,
     ) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let error_log = error_log.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     outbox::record_outbox_retry(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         id,
                         retry_count,
                         next_retry_at,
-                        error_log,
+                        &error_log,
                     )
                     .await
                 }
                 None => {
                     outbox::record_outbox_retry(
-                        &self.db,
+                        &db,
                         None,
                         id,
                         retry_count,
                         next_retry_at,
-                        error_log,
+                        &error_log,
                     )
                     .await
                 }
@@ -1277,50 +1366,55 @@ impl OutboxStore for MongoTx {
     }
 
     async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let error_log = error_log.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::mark_outbox_failed(&self.db, Some(&mut *guard), id, error_log).await
+                    outbox::mark_outbox_failed(&db, Some(&mut *guard), id, &error_log).await
                 }
-                None => outbox::mark_outbox_failed(&self.db, None, id, error_log).await,
+                None => outbox::mark_outbox_failed(&db, None, id, &error_log).await,
             }
         })
         .await
     }
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::cleanup_sent_outbox(&self.db, Some(&mut *guard), retention_duration)
-                        .await
+                    outbox::cleanup_sent_outbox(&db, Some(&mut *guard), retention_duration).await
                 }
-                None => outbox::cleanup_sent_outbox(&self.db, None, retention_duration).await,
+                None => outbox::cleanup_sent_outbox(&db, None, retention_duration).await,
             }
         })
         .await
     }
 
     async fn recover_stale_processing(&self, stale_duration: Duration) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::recover_stale_processing(&self.db, Some(&mut *guard), stale_duration)
-                        .await
+                    outbox::recover_stale_processing(&db, Some(&mut *guard), stale_duration).await
                 }
-                None => outbox::recover_stale_processing(&self.db, None, stale_duration).await,
+                None => outbox::recover_stale_processing(&db, None, stale_duration).await,
             }
         })
         .await
@@ -1334,33 +1428,39 @@ impl OAuthStore for MongoTx {
         provider_id: &str,
         provider_user_id: &str,
     ) -> Result<Option<OAuthAccount>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let provider_id = provider_id.to_owned();
+        let provider_user_id = provider_user_id.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    oauth::get_account(&self.db, Some(&mut *guard), provider_id, provider_user_id)
+                    oauth::get_account(&db, Some(&mut *guard), &provider_id, &provider_user_id)
                         .await
                 }
-                None => oauth::get_account(&self.db, None, provider_id, provider_user_id).await,
+                None => oauth::get_account(&db, None, &provider_id, &provider_user_id).await,
             }
         })
         .await
     }
 
     async fn list_accounts_for_user(&self, user_id: Uuid) -> Result<Vec<OAuthAccount>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    oauth::list_accounts_for_user(&self.db, Some(&mut *guard), user_id).await
+                    oauth::list_accounts_for_user(&db, Some(&mut *guard), user_id).await
                 }
-                None => oauth::list_accounts_for_user(&self.db, None, user_id).await,
+                None => oauth::list_accounts_for_user(&db, None, user_id).await,
             }
         })
         .await
@@ -1373,33 +1473,31 @@ impl OAuthStore for MongoTx {
         provider_user_id: &str,
         email: &str,
     ) -> Result<OAuthAccount, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let provider_id = provider_id.to_owned();
+        let provider_user_id = provider_user_id.to_owned();
+        let email = email.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     oauth::link_account(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         user_id,
-                        provider_id,
-                        provider_user_id,
-                        email,
+                        &provider_id,
+                        &provider_user_id,
+                        &email,
                     )
                     .await
                 }
                 None => {
-                    oauth::link_account(
-                        &self.db,
-                        None,
-                        user_id,
-                        provider_id,
-                        provider_user_id,
-                        email,
-                    )
-                    .await
+                    oauth::link_account(&db, None, user_id, &provider_id, &provider_user_id, &email)
+                        .await
                 }
             }
         })
@@ -1407,16 +1505,19 @@ impl OAuthStore for MongoTx {
     }
 
     async fn unlink_account(&self, user_id: Uuid, provider_id: &str) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let provider_id = provider_id.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    oauth::unlink_account(&self.db, Some(&mut *guard), user_id, provider_id).await
+                    oauth::unlink_account(&db, Some(&mut *guard), user_id, &provider_id).await
                 }
-                None => oauth::unlink_account(&self.db, None, user_id, provider_id).await,
+                None => oauth::unlink_account(&db, None, user_id, &provider_id).await,
             }
         })
         .await
@@ -1426,16 +1527,18 @@ impl OAuthStore for MongoTx {
 #[async_trait]
 impl TotpStore for MongoTx {
     async fn get_secret(&self, user_id: Uuid) -> Result<Option<TotpSecret>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::get_secret(&self.db, Some(&mut *guard), user_id).await
+                    totp::get_secret(&db, Some(&mut *guard), user_id).await
                 }
-                None => totp::get_secret(&self.db, None, user_id).await,
+                None => totp::get_secret(&db, None, user_id).await,
             }
         })
         .await
@@ -1447,25 +1550,27 @@ impl TotpStore for MongoTx {
         encrypted_secret: &[u8],
         backup_codes: serde_json::Value,
     ) -> Result<TotpSecret, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let encrypted_secret = encrypted_secret.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     totp::upsert_secret(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         user_id,
-                        encrypted_secret,
+                        &encrypted_secret,
                         backup_codes,
                     )
                     .await
                 }
                 None => {
-                    totp::upsert_secret(&self.db, None, user_id, encrypted_secret, backup_codes)
-                        .await
+                    totp::upsert_secret(&db, None, user_id, &encrypted_secret, backup_codes).await
                 }
             }
         })
@@ -1473,64 +1578,74 @@ impl TotpStore for MongoTx {
     }
 
     async fn enable_totp(&self, user_id: Uuid) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::enable_totp(&self.db, Some(&mut *guard), user_id).await
+                    totp::enable_totp(&db, Some(&mut *guard), user_id).await
                 }
-                None => totp::enable_totp(&self.db, None, user_id).await,
+                None => totp::enable_totp(&db, None, user_id).await,
             }
         })
         .await
     }
 
     async fn disable_totp(&self, user_id: Uuid) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::disable_totp(&self.db, Some(&mut *guard), user_id).await
+                    totp::disable_totp(&db, Some(&mut *guard), user_id).await
                 }
-                None => totp::disable_totp(&self.db, None, user_id).await,
+                None => totp::disable_totp(&db, None, user_id).await,
             }
         })
         .await
     }
 
     async fn record_used_code(&self, user_id: Uuid, code_hash: &[u8]) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let code_hash = code_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::record_used_code(&self.db, Some(&mut *guard), user_id, code_hash).await
+                    totp::record_used_code(&db, Some(&mut *guard), user_id, &code_hash).await
                 }
-                None => totp::record_used_code(&self.db, None, user_id, code_hash).await,
+                None => totp::record_used_code(&db, None, user_id, &code_hash).await,
             }
         })
         .await
     }
 
     async fn is_code_used(&self, user_id: Uuid, code_hash: &[u8]) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let code_hash = code_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::is_code_used(&self.db, Some(&mut *guard), user_id, code_hash).await
+                    totp::is_code_used(&db, Some(&mut *guard), user_id, &code_hash).await
                 }
-                None => totp::is_code_used(&self.db, None, user_id, code_hash).await,
+                None => totp::is_code_used(&db, None, user_id, &code_hash).await,
             }
         })
         .await
@@ -1543,30 +1658,34 @@ impl TotpStore for MongoTx {
         credential_hash: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<TwoFactorToken, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
+        let credential_hash = credential_hash.to_owned();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
                     totp::create_two_factor_token(
-                        &self.db,
+                        &db,
                         Some(&mut *guard),
                         user_id,
-                        token_hash,
-                        credential_hash,
+                        &token_hash,
+                        &credential_hash,
                         expires_at,
                     )
                     .await
                 }
                 None => {
                     totp::create_two_factor_token(
-                        &self.db,
+                        &db,
                         None,
                         user_id,
-                        token_hash,
-                        credential_hash,
+                        &token_hash,
+                        &credential_hash,
                         expires_at,
                     )
                     .await
@@ -1580,65 +1699,73 @@ impl TotpStore for MongoTx {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<TwoFactorToken>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::consume_two_factor_token(&self.db, Some(&mut *guard), token_hash).await
+                    totp::consume_two_factor_token(&db, Some(&mut *guard), &token_hash).await
                 }
-                None => totp::consume_two_factor_token(&self.db, None, token_hash).await,
+                None => totp::consume_two_factor_token(&db, None, &token_hash).await,
             }
         })
         .await
     }
 
     async fn delete_two_factor_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::delete_two_factor_tokens_for_user(&self.db, Some(&mut *guard), user_id)
-                        .await
+                    totp::delete_two_factor_tokens_for_user(&db, Some(&mut *guard), user_id).await
                 }
-                None => totp::delete_two_factor_tokens_for_user(&self.db, None, user_id).await,
+                None => totp::delete_two_factor_tokens_for_user(&db, None, user_id).await,
             }
         })
         .await
     }
 
     async fn prune_expired_two_factor_tokens(&self) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::prune_expired_two_factor_tokens(&self.db, Some(&mut *guard)).await
+                    totp::prune_expired_two_factor_tokens(&db, Some(&mut *guard)).await
                 }
-                None => totp::prune_expired_two_factor_tokens(&self.db, None).await,
+                None => totp::prune_expired_two_factor_tokens(&db, None).await,
             }
         })
         .await
     }
 
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            if !self.active.load(Ordering::SeqCst) {
-                return Err(AppError::Internal);
-            }
-            match &self.session {
+            match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    totp::prune_used_codes(&self.db, Some(&mut *guard), max_age).await
+                    totp::prune_used_codes(&db, Some(&mut *guard), max_age).await
                 }
-                None => totp::prune_used_codes(&self.db, None, max_age).await,
+                None => totp::prune_used_codes(&db, None, max_age).await,
             }
         })
         .await
@@ -1681,7 +1808,7 @@ impl StoreTx for MongoTx {
             return Ok(());
         };
         let active = Arc::clone(&self.active);
-        let result = bounded_detached(budget, async move {
+        let result = bounded_with(budget, async move {
             if !active.load(Ordering::SeqCst) {
                 return Err(AppError::Internal);
             }
@@ -1706,7 +1833,7 @@ impl StoreTx for MongoTx {
             self.active.store(false, Ordering::SeqCst);
             return Ok(());
         };
-        let result = bounded_detached(budget, async move {
+        let result = bounded_with(budget, async move {
             let mut guard = session.lock().await;
             guard.abort_transaction().await.map_err(AppError::from)
         })
@@ -1801,6 +1928,66 @@ mod tests {
             ),
             other => panic!("expected the transaction budget to elapse, got {other:?}"),
         }
+
+        drop(listener);
+    }
+
+    // The budget bounds the caller's wait only: the operation itself must keep running, because
+    // a driver future dropped mid-await leaves session and transaction state inconsistent.
+    #[tokio::test]
+    async fn bounded_operation_never_drops_an_unfinished_future() {
+        struct Alive(Arc<AtomicBool>);
+
+        impl Drop for Alive {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let inner = Arc::clone(&alive);
+        let result: Result<(), AppError> = bounded_with(Duration::from_millis(5), async move {
+            let _alive = Alive(inner);
+            std::future::pending::<Result<(), AppError>>().await
+        })
+        .await;
+
+        assert!(matches!(result, Err(AppError::DatabaseUnavailable(_))));
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "a bounded operation must be driven to completion, not dropped when its budget elapses"
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_body_timeout_keeps_the_pinned_session() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("silent listener");
+        let url = format!(
+            "mongodb://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let client = Client::with_uri_str(&url).await.expect("lazy client");
+        let driver_session = client.start_session().await.expect("lazy session");
+        let session = Arc::new(Mutex::new(driver_session));
+
+        let tx = MongoTx {
+            db: client.database("test_db"),
+            session: Some(Arc::clone(&session)),
+            active: Arc::new(AtomicBool::new(true)),
+            operation_budget: Duration::from_millis(5),
+        };
+
+        let result = tx.get_user_by_id(Uuid::new_v4()).await;
+        assert!(matches!(result, Err(AppError::DatabaseUnavailable(_))));
+        assert_eq!(
+            Arc::strong_count(&session),
+            3,
+            "the timed-out body must keep its own session reference alive"
+        );
+        assert!(
+            session.try_lock().is_err(),
+            "the driver future must still own the session instead of being dropped mid-await"
+        );
 
         drop(listener);
     }

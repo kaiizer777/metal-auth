@@ -530,4 +530,71 @@ mod tests {
         let resp3 = router.call(req3).await.unwrap();
         assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
     }
+
+    // Pins the `ConnectInfo<SocketAddr>` extension key the server inserts. `PeerAddr` reads
+    // that extension directly (it never goes through axum's `ConnectInfo` extractor), so a
+    // wrong key or a missing extension collapses every peer into one bucket and this fails;
+    // `MockConnectInfo` is deliberately not used for the same reason.
+    #[tokio::test]
+    async fn router_keys_rate_limits_by_the_connect_info_peer() {
+        let cfg = Config {
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            ..valid_config()
+        };
+        assert_eq!(cfg.trust_proxy_hops, 0);
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        let mut router = create_router(state).unwrap();
+
+        let login = |peer: [u8; 4], email: &'static str| {
+            let body = format!(r#"{{"email":"{email}","password":"WrongPass_1!"}}"#);
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/auth/login")
+                .header("content-type", "application/json")
+                // One spoofed value for every request: if the header outranked the peer,
+                // all three would share its bucket.
+                .header("x-forwarded-for", "203.0.113.9")
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((peer, 4000))));
+            req
+        };
+
+        let first = router
+            .call(login([10, 0, 0, 1], "first@example.com"))
+            .await
+            .unwrap();
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the first peer must be admitted"
+        );
+
+        let other = router
+            .call(login([10, 0, 0, 2], "second@example.com"))
+            .await
+            .unwrap();
+        assert_ne!(
+            other.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "a different peer must get its own bucket"
+        );
+
+        let again = router
+            .call(login([10, 0, 0, 1], "third@example.com"))
+            .await
+            .unwrap();
+        assert_eq!(
+            again.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the first peer's bucket must be exhausted"
+        );
+    }
 }

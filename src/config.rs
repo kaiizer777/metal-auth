@@ -1262,12 +1262,6 @@ impl AppConfig {
             require_email_verification,
         )
     }
-
-    /// Load `AppConfig` from environment variables, falling back to defaults.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        dotenvy::dotenv().ok();
-        Self::from_lookup(|k| std::env::var(k))
-    }
 }
 
 fn parse_env_from_str<T>(

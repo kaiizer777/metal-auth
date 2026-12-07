@@ -1259,7 +1259,6 @@ mod tests {
         let app_state = AppState::with_configs_and_dispatcher(
             pool,
             config,
-            Arc::new(AppConfig::default()),
             // Worker-free, like `create_test_state`: the default dispatcher would spawn the
             // production outbox worker against whatever the lazy pool resolves to.
             Some(Arc::new(EmailDispatcher::new_blocking(

@@ -90,7 +90,7 @@ pub fn create_router(state: AppState) -> Result<Router, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, Config};
+    use crate::config::Config;
     use crate::error::ConfigError;
     use axum::{
         body::Body,
@@ -142,8 +142,7 @@ mod tests {
 
     fn state_with_config(cfg: Config) -> AppState {
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-            .expect("valid test AppState")
+        AppState::with_configs_and_dispatcher(pool, cfg, None).expect("valid test AppState")
     }
 
     /// Returns the reported `reason`, asserting the failure names the TOTP key setting.
@@ -163,9 +162,7 @@ mod tests {
         let cfg = valid_config();
 
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         let _router: Router = create_router(state).unwrap();
     }
 
@@ -304,9 +301,7 @@ mod tests {
         };
 
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         let mut router = create_router(state).unwrap();
 
         let req = Request::builder()
@@ -323,9 +318,7 @@ mod tests {
     async fn test_create_router_mounts_session_routes_with_require_auth() {
         let cfg = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         let mut router = create_router(state).unwrap();
 
         let req = Request::builder()
@@ -360,9 +353,7 @@ mod tests {
     async fn test_session_mutating_routes_require_auth() {
         let cfg = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         let mut router = create_router(state).unwrap();
 
         let req = Request::builder()
@@ -379,9 +370,7 @@ mod tests {
     async fn test_oauth_routes_mounted_under_auth_and_api_auth() {
         let cfg = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         let mut router = create_router(state).unwrap();
 
         // 1. Canonical /auth/oauth/accounts requires authentication

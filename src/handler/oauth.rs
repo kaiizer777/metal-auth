@@ -809,17 +809,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth_initiate_then_callback_pass_single_attempt_budget() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -836,17 +833,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_link_account_enforces_oauth_rate_limit() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let ip = "203.0.113.7";
         state
@@ -892,17 +886,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth_initiate_rate_limit_includes_retry_after() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let ip = "203.0.113.11";
         state
@@ -931,17 +922,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth_callback_rate_limit_includes_retry_after() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let ip = "203.0.113.12";
         state

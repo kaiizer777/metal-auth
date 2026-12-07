@@ -358,6 +358,12 @@ fn compare(pg: &Schema, my: &Schema) -> Vec<String> {
         report.diff(name, "target table", &pg_index.table, &my_index.table);
         report.diff(name, "columns", &pg_index.columns, &my_index.columns);
         report.diff(name, "unique", &pg_index.unique, &my_index.unique);
+        report.diff(
+            name,
+            "case folded",
+            &pg_index.case_folded,
+            &my_index.case_folded,
+        );
     }
     for name in my.indexes.keys().filter(|n| !pg.indexes.contains_key(*n)) {
         report.only(&format!("index `{name}`"), "mysql");

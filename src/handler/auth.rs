@@ -24,7 +24,7 @@ use crate::{
     config::Config,
     db::models::Session,
     error::{AppError, ErrorCode, ErrorResponse},
-    handler::{require_totp_key, untrusted_client_ip},
+    handler::{PeerAddr, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
         SessionService,
@@ -210,15 +210,6 @@ pub(crate) fn attach_login_cookies(
     Ok(response)
 }
 
-/// Extract client IP from proxy headers, falling back to 127.0.0.1.
-///
-/// Spoofable unless a trusted proxy strips these headers; audit/rate-limit use only.
-pub(crate) fn extract_client_ip(headers: &HeaderMap) -> String {
-    untrusted_client_ip(headers)
-        .unwrap_or("127.0.0.1")
-        .to_string()
-}
-
 /// Construct an HTTP 429 response, carrying `Retry-After` only for a lockout.
 ///
 /// The auth routes pass a cooldown to every limiter call, so their window rejections are
@@ -244,6 +235,7 @@ fn rate_limit_response(rejection: RateLimitRejection) -> Response {
 pub async fn signup(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<SignupRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -255,7 +247,8 @@ pub async fn signup(
         return service_error_response(e);
     }
 
-    let client_ip = extract_client_ip(&headers);
+    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
     let normalized_email = req.email.trim().to_lowercase();
 
     if let Some(limiter) = &state.rate_limiter {
@@ -296,6 +289,7 @@ pub async fn signup(
 pub async fn login(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -307,7 +301,8 @@ pub async fn login(
         return service_error_response(e);
     }
 
-    let client_ip = extract_client_ip(&headers);
+    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -545,8 +540,13 @@ async fn issue_session_after_gate(
 /// POST /auth/logout
 ///
 /// Revokes session on server side and clears the session cookie.
-pub async fn logout(State(state): State<AuthHandlerState>, headers: HeaderMap) -> Response {
-    let client_ip = extract_client_ip(&headers);
+pub async fn logout(
+    State(state): State<AuthHandlerState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Response {
+    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -610,9 +610,11 @@ pub async fn logout(State(state): State<AuthHandlerState>, headers: HeaderMap) -
 pub async fn verify_email(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<VerifyEmailRequest>, JsonRejection>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
+    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
     if let Some(limiter) = &state.rate_limiter {
         match limiter.check_ip(&client_ip) {
             Ok(()) => {}
@@ -648,6 +650,7 @@ pub async fn verify_email(
 pub async fn request_password_reset(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<PasswordResetRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -659,7 +662,8 @@ pub async fn request_password_reset(
         return service_error_response(e);
     }
 
-    let client_ip = extract_client_ip(&headers);
+    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
     let normalized_email = req.email.trim().to_lowercase();
 
     if let Some(limiter) = &state.rate_limiter {
@@ -706,9 +710,11 @@ pub async fn request_password_reset(
 pub async fn reset_password(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
+    let trust_proxy_hops = state.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer.0, trust_proxy_hops);
     if let Some(limiter) = &state.rate_limiter {
         match limiter.check_ip(&client_ip) {
             Ok(()) => {}
@@ -833,7 +839,13 @@ mod tests {
             password: String::new(),
         };
 
-        let resp = login(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = login(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -849,7 +861,13 @@ mod tests {
             password: format!("s_{}", uuid::Uuid::new_v4().simple())[..5].to_string(),
         };
 
-        let resp = signup(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = signup(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -864,7 +882,13 @@ mod tests {
             token: "not-a-valid-hex-token".to_string(),
         };
 
-        let resp = verify_email(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = verify_email(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -879,7 +903,13 @@ mod tests {
             email: "invalid-email".to_string(),
         };
 
-        let resp = request_password_reset(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -895,7 +925,13 @@ mod tests {
             new_password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
 
-        let resp = reset_password(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = reset_password(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -906,7 +942,7 @@ mod tests {
     #[tokio::test]
     async fn logout_handler_returns_no_content() {
         let state = create_test_state();
-        let resp = logout(State(state), HeaderMap::new()).await;
+        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
@@ -926,7 +962,7 @@ mod tests {
             axum::http::HeaderValue::from_static("Bearer test-token"),
         );
 
-        let resp = logout(State(state), headers).await;
+        let resp = logout(State(state), headers, PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -1030,21 +1066,39 @@ mod tests {
             email: " User@Example.COM ".to_string(),
             password: "wrong-password".to_string(),
         };
-        let _ = login(State(state.clone()), HeaderMap::new(), Ok(Json(payload1))).await;
+        let _ = login(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload1)),
+        )
+        .await;
 
         // Second attempt with "user@example.com"
         let payload2 = LoginRequest {
             email: "user@example.com".to_string(),
             password: "wrong-password".to_string(),
         };
-        let _ = login(State(state.clone()), HeaderMap::new(), Ok(Json(payload2))).await;
+        let _ = login(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload2)),
+        )
+        .await;
 
         // Third attempt exceeds max_attempts (2) and activates cooldown
         let payload3 = LoginRequest {
             email: "USER@EXAMPLE.COM".to_string(),
             password: "wrong-password".to_string(),
         };
-        let resp = login(State(state), HeaderMap::new(), Ok(Json(payload3))).await;
+        let resp = login(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload3)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
 
@@ -1087,25 +1141,39 @@ mod tests {
             password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
 
-        let mut headers1 = HeaderMap::new();
-        headers1.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
-        let _ = signup(State(state.clone()), headers1, Ok(Json(payload.clone()))).await;
+        let first_peer = PeerAddr(Some("198.51.100.1:4000".parse().unwrap()));
+        let _ = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(payload.clone())),
+        )
+        .await;
 
         // Distinct IP with the same email must be rate limited by account key
-        let mut headers2 = HeaderMap::new();
-        headers2.insert("x-forwarded-for", "198.51.100.2".parse().unwrap());
-        let resp = signup(State(state.clone()), headers2, Ok(Json(payload))).await;
+        let second_peer = PeerAddr(Some("198.51.100.2:4000".parse().unwrap()));
+        let resp = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            second_peer,
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
 
         // Same original IP with a different email must be rate limited by IP key
-        let mut headers3 = HeaderMap::new();
-        headers3.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
         let payload_other = SignupRequest {
             email: "other@example.com".to_string(),
             password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
-        let resp_ip = signup(State(state), headers3, Ok(Json(payload_other))).await;
+        let resp_ip = signup(
+            State(state),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(payload_other)),
+        )
+        .await;
         assert_eq!(resp_ip.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp_ip.headers().contains_key(header::RETRY_AFTER));
     }
@@ -1133,11 +1201,18 @@ mod tests {
         let _ = verify_email(
             State(state.clone()),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(payload.clone())),
         )
         .await;
 
-        let resp = verify_email(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = verify_email(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
@@ -1157,15 +1232,24 @@ mod tests {
             email: "target@example.com".to_string(),
         };
 
-        let mut headers1 = HeaderMap::new();
-        headers1.insert("x-forwarded-for", "198.51.100.10".parse().unwrap());
-        let _ =
-            request_password_reset(State(state.clone()), headers1, Ok(Json(payload.clone()))).await;
+        let first_peer = PeerAddr(Some("198.51.100.10:4000".parse().unwrap()));
+        let _ = request_password_reset(
+            State(state.clone()),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(payload.clone())),
+        )
+        .await;
 
         // Distinct IP with same email must hit reset_account rate limit
-        let mut headers2 = HeaderMap::new();
-        headers2.insert("x-forwarded-for", "198.51.100.11".parse().unwrap());
-        let resp = request_password_reset(State(state), headers2, Ok(Json(payload))).await;
+        let second_peer = PeerAddr(Some("198.51.100.11:4000".parse().unwrap()));
+        let resp = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            second_peer,
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
@@ -1194,11 +1278,18 @@ mod tests {
         let _ = reset_password(
             State(state.clone()),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(payload.clone())),
         )
         .await;
 
-        let resp = reset_password(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = reset_password(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
@@ -1211,7 +1302,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "sid=mock_session_id".parse().unwrap());
-        let resp = logout(State(state), headers).await;
+        let resp = logout(State(state), headers, PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
         let cookies: Vec<_> = resp
@@ -1240,7 +1331,7 @@ mod tests {
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
-        let resp = logout(State(state), HeaderMap::new()).await;
+        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!resp.headers().contains_key(header::SET_COOKIE));
     }
@@ -1309,7 +1400,13 @@ mod tests {
             password: format!("s_{}", uuid::Uuid::new_v4().simple())[..5].to_string(),
         };
 
-        let resp = signup(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = signup(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(limiter.entry_count(), 0);
     }
@@ -1324,7 +1421,13 @@ mod tests {
             email: "invalid-email".to_string(),
         };
 
-        let resp = request_password_reset(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(limiter.entry_count(), 0);
     }

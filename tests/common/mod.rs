@@ -602,7 +602,8 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
             ..metal_auth::TotpConfig::default()
         },
         auth: test_auth_config(),
-        trust_proxy_hops: 0,
+        // These suites key rate limits per simulated client via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
 
     customize(&mut cfg);
@@ -711,7 +712,8 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
             ..metal_auth::TotpConfig::default()
         },
         auth: test_auth_config(),
-        trust_proxy_hops: 0,
+        // These suites key rate limits per simulated client via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
 
     // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
@@ -945,7 +947,8 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
             ..metal_auth::TotpConfig::default()
         },
         auth: test_auth_config(),
-        trust_proxy_hops: 0,
+        // These suites key rate limits per simulated client via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
 
     // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an

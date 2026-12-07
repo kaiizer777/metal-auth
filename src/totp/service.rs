@@ -1048,7 +1048,10 @@ mod tests {
         crypto::hash_password,
         db::DbPoolOptions,
         email::EmailDispatcher,
-        handler::auth::{AuthHandlerState, login},
+        handler::{
+            PeerAddr,
+            auth::{AuthHandlerState, login},
+        },
         session::SessionService,
         totp::crypto::{TOTP_STEP_SECS, current_totp_counter, generate_totp},
     };
@@ -2705,6 +2708,7 @@ mod tests {
         let response = login(
             State(handler_state_with_config(&ctx, &keyless)),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(LoginRequest { email, password })),
         )
         .await;
@@ -2784,6 +2788,7 @@ mod tests {
         let response = login(
             State(handler_state(&ctx)),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(LoginRequest { email, password })),
         )
         .await;
@@ -2864,6 +2869,7 @@ mod tests {
         let attempt = tokio::spawn(login(
             State(handler_state(&ctx)),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(LoginRequest { email, password })),
         ));
 
@@ -2976,6 +2982,7 @@ mod tests {
         let response = login(
             State(handler_state(&ctx)),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(LoginRequest { email, password })),
         )
         .await;
@@ -3011,6 +3018,7 @@ mod tests {
         let response = login(
             State(handler_state(&ctx)),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(LoginRequest { email, password })),
         )
         .await;

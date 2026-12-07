@@ -156,3 +156,62 @@ fn zero_max_connections_fails_validation() {
         })
     ));
 }
+
+#[tokio::test]
+async fn forwarded_header_is_ignored_until_a_proxy_hop_is_trusted() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use metal_auth::{AppState, RateLimitConfig, TotpConfig};
+    use tower::ServiceExt;
+
+    let cfg = Config {
+        // One login attempt per window, so a second attempt is rejected only by the
+        // shared bucket if the forwarded header was ignored.
+        rate_limit: RateLimitConfig {
+            enabled: true,
+            max_attempts: 1,
+            window_secs: 60,
+            login_cooldown_secs: 300,
+        },
+        totp: TotpConfig {
+            encryption_key: Some("00".repeat(32)),
+            ..TotpConfig::default()
+        },
+        ..Config::default()
+    };
+    assert_eq!(cfg.trust_proxy_hops, 0);
+
+    let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+    let state = AppState::with_configs_and_dispatcher(pool, cfg, None).expect("valid state");
+    let router = metal_auth::handler::create_router(state).expect("router");
+
+    let login = |forwarded: &'static str, email: &'static str| {
+        let body = format!(r#"{{"email":"{email}","password":"WrongPass_1!"}}"#);
+        Request::builder()
+            .method("POST")
+            .uri("/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::from(body))
+            .expect("request")
+    };
+
+    let first = router
+        .clone()
+        .oneshot(login("203.0.113.1", "first@example.com"))
+        .await
+        .expect("first response");
+    let second = router
+        .oneshot(login("203.0.113.2", "second@example.com"))
+        .await
+        .expect("second response");
+
+    assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        second.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "distinct X-Forwarded-For values must share the peer bucket when hops = 0"
+    );
+}

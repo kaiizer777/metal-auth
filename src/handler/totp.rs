@@ -20,9 +20,13 @@ use uuid::Uuid;
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
     error::AppError,
-    handler::auth::{
-        attach_login_cookies, extract_client_ip, json_rejection_response, method_not_allowed,
-        service_error_response,
+    handler::{
+        PeerAddr,
+        auth::{
+            attach_login_cookies, json_rejection_response, method_not_allowed,
+            service_error_response,
+        },
+        client_ip,
     },
     middleware::{
         auth::{AuthUser, require_auth},
@@ -115,8 +119,9 @@ pub async fn totp_enroll(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
+    peer: PeerAddr,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     let user_agent = user_agent(&headers);
 
     if let Err(rejection) = state
@@ -156,6 +161,7 @@ pub async fn totp_confirm(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<ConfirmTotpRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -163,7 +169,7 @@ pub async fn totp_confirm(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
 
     if let Err(rejection) = state
         .rate_limiter
@@ -204,6 +210,7 @@ pub async fn totp_confirm(
 pub async fn totp_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<TwoFactorChallengeRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -211,7 +218,7 @@ pub async fn totp_backup(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     let user_id = match challenge_user_id(&state, &client_ip, &request.challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => return rejection.into_response(&client_ip),
@@ -250,6 +257,7 @@ pub async fn totp_disable(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<DisableTotpRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -266,7 +274,7 @@ pub async fn totp_disable(
         FreshAuthProof::TotpCode(_) => "totp_code",
     };
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
 
     if let Err(rejection) = state
         .rate_limiter
@@ -408,6 +416,7 @@ async fn challenge_user_id(
 pub async fn totp_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<TwoFactorChallengeRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -415,7 +424,7 @@ pub async fn totp_verify(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     let user_id = match challenge_user_id(&state, &client_ip, &request.challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => return rejection.into_response(&client_ip),

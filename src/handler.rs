@@ -1,4 +1,10 @@
-use axum::{Router, http::HeaderMap};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::{
+    Router,
+    extract::{ConnectInfo, FromRequestParts},
+    http::{HeaderMap, request::Parts},
+};
 use tower_http::trace::TraceLayer;
 
 use crate::{
@@ -24,19 +30,76 @@ async fn fallback_not_found() -> AppError {
     AppError::NotFound
 }
 
-/// Best-effort client IP for audit logs and rate-limit keys only.
+/// Socket peer address of the current request, if the server provides connect info.
 ///
-/// `X-Forwarded-For`/`X-Real-IP` are client-controlled unless an
-/// upstream proxy strips them, so treat the result as untrusted: never use it
-/// for auth decisions. Takes the leftmost entry (original client per convention)
-/// and falls back to `None` when no header is present.
-pub(crate) fn untrusted_client_ip(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or(s).trim())
-        .filter(|s| !s.is_empty())
+/// Populated by `into_make_service_with_connect_info::<SocketAddr>()`. Never rejects:
+/// a router mounted without connect info yields `None`, so the caller falls back
+/// instead of failing the request.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for PeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
+}
+
+/// Client address for audit logs and rate-limit keys.
+///
+/// The socket peer is the only source a client cannot forge, so it wins unless
+/// `trust_proxy_hops > 0`. In that case `X-Forwarded-For` is read and its Nth entry
+/// from the right is used (each trusted proxy appends one entry); a short list or a
+/// value that does not parse falls back to the peer. `X-Real-IP` is never consulted.
+/// Missing both yields `None`; callers that need a key collapse to `127.0.0.1`.
+pub(crate) fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy_hops: u8,
+) -> Option<IpAddr> {
+    if trust_proxy_hops > 0
+        && let Some(value) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        && let Some(ip) = forwarded_entry(value, trust_proxy_hops)
+    {
+        return Some(ip);
+    }
+    peer.map(|addr| addr.ip())
+}
+
+/// Nth-from-right entry of an `X-Forwarded-For` list, ignoring blank entries.
+fn forwarded_entry(value: &str, hops: u8) -> Option<IpAddr> {
+    let index = usize::from(hops).checked_sub(1)?;
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .rev()
+        .nth(index)?
+        .parse()
+        .ok()
+}
+
+/// Rate-limit/audit key form of [`resolve_client_ip`], collapsed to `127.0.0.1` when
+/// neither a peer nor a trusted forwarded entry exists.
+pub(crate) fn client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy_hops: u8,
+) -> String {
+    resolve_client_ip(headers, peer, trust_proxy_hops)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 /// Refuse a config whose TOTP encryption key is absent or unusable.
@@ -331,22 +394,89 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn untrusted_client_ip_takes_leftmost_entry() {
-        use axum::http::HeaderValue;
+    fn peer(addr: &str) -> PeerAddr {
+        PeerAddr(Some(addr.parse().expect("test peer address")))
+    }
+
+    fn forwarded(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("1.2.3.4, 5.6.7.8"),
+        headers.insert("x-forwarded-for", value.parse().expect("header value"));
+        headers
+    }
+
+    #[test]
+    fn client_ip_defaults_to_peer_and_ignores_forwarded_header() {
+        let headers = forwarded("203.0.113.9");
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 0),
+            "10.0.0.1",
+            "hops=0 must never read the client-supplied header"
         );
-        assert_eq!(untrusted_client_ip(&headers), Some("1.2.3.4"));
+    }
 
-        let empty = HeaderMap::new();
-        assert_eq!(untrusted_client_ip(&empty), None);
+    #[test]
+    fn client_ip_ignores_forwarded_header_without_a_peer() {
+        let headers = forwarded("203.0.113.9");
+        assert_eq!(client_ip(&headers, None, 0), "127.0.0.1");
+    }
 
-        let mut blank = HeaderMap::new();
-        blank.insert("x-real-ip", HeaderValue::from_static("   "));
-        assert_eq!(untrusted_client_ip(&blank), None);
+    #[test]
+    fn client_ip_takes_nth_entry_from_the_right() {
+        let headers = forwarded("203.0.113.1, 203.0.113.2, 203.0.113.3");
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 1),
+            "203.0.113.3"
+        );
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 2),
+            "203.0.113.2"
+        );
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 3),
+            "203.0.113.1"
+        );
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_peer_when_list_is_short() {
+        let headers = forwarded("203.0.113.1");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000").0, 2), "10.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_peer_on_unparsable_entry() {
+        let headers = forwarded("203.0.113.1, nonsense");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000").0, 1), "10.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_skips_blank_forwarded_entries() {
+        let headers = forwarded("203.0.113.1, , 203.0.113.2");
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 1),
+            "203.0.113.2"
+        );
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000").0, 2),
+            "203.0.113.1"
+        );
+    }
+
+    #[test]
+    fn client_ip_handles_ipv6() {
+        let headers = forwarded("2001:db8::1");
+        assert_eq!(client_ip(&headers, None, 1), "2001:db8::1");
+        assert_eq!(
+            client_ip(&HeaderMap::new(), peer("[2001:db8::2]:4000").0, 0),
+            "2001:db8::2"
+        );
+    }
+
+    #[test]
+    fn client_ip_ignores_x_real_ip() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "203.0.113.9".parse().expect("header value"));
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000").0, 5), "10.0.0.1");
     }
 
     #[tokio::test]

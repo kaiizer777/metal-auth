@@ -338,6 +338,8 @@ mod tests {
             rate_limit: crate::config::RateLimitConfig::default(),
             oauth: crate::config::OAuthConfig::default(),
             totp: crate::config::TotpConfig::default(),
+            auth: Default::default(),
+            trust_proxy_hops: 0,
         }
     }
 

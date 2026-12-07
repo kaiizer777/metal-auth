@@ -30,6 +30,8 @@ async fn test_auth_new_fails_on_invalid_auth_env_config() {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
 
     let res = Auth::new(cfg).await;

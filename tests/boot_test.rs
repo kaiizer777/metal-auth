@@ -41,6 +41,8 @@ fn test_config() -> Config {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     }
 }
 

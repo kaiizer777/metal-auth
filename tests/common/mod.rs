@@ -609,6 +609,8 @@ async fn setup_test_app_with_auth_config_and(
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
 
     customize(&mut cfg);
@@ -716,6 +718,8 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
 
     // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
@@ -949,6 +953,8 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
 
     // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an

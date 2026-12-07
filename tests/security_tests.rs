@@ -49,6 +49,8 @@ fn create_test_router() -> axum::Router {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(std::time::Duration::from_millis(500))
@@ -88,6 +90,8 @@ fn create_failing_db_router() -> axum::Router {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
@@ -152,6 +156,8 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let state = AppState::new(pool.clone(), cfg).expect("failed to create app state with live DB");
     let router = create_router(state.clone()).expect("failed to create router for live DB test");

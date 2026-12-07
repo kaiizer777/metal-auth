@@ -123,6 +123,8 @@ fn test_mongo_config_validation_requires_database() {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let err = cfg.validate().unwrap_err();
     assert!(matches!(

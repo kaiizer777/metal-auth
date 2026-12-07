@@ -61,6 +61,8 @@ fn test_mysql_pool_options_conversion() {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let opts = DbPoolOptions::from(&cfg);
     assert_eq!(opts.max_connections, 30);

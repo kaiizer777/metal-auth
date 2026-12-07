@@ -135,6 +135,8 @@ mod tests {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()
             },
+            auth: Default::default(),
+            trust_proxy_hops: 0,
         }
     }
 

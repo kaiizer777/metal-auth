@@ -1,7 +1,5 @@
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-
-CREATE TABLE users (
-    id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+CREATE TABLE IF NOT EXISTS users (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     email           VARCHAR(255) NOT NULL,
     password_hash   TEXT NOT NULL,
     email_verified  BOOLEAN NOT NULL DEFAULT FALSE,
@@ -9,7 +7,9 @@ CREATE TABLE users (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE UNIQUE INDEX idx_users_email_lower ON users (LOWER(email));
+-- PG equality is byte-wise, so folding the case here is the one expression that serves both
+-- the uniqueness constraint and `WHERE LOWER(email) = LOWER($1)`. Accents stay significant.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users (LOWER(email));
 
 CREATE OR REPLACE FUNCTION set_updated_at()
 RETURNS TRIGGER AS $$
@@ -19,7 +19,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER trigger_users_updated_at
+CREATE OR REPLACE TRIGGER trigger_users_updated_at
 BEFORE UPDATE ON users
 FOR EACH ROW
 EXECUTE FUNCTION set_updated_at();

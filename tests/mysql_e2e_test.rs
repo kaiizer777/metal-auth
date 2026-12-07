@@ -18,9 +18,9 @@ async fn get_test_mysql_pool() -> Option<MySqlPool> {
     let url = std::env::var("MYSQL_DATABASE_URL")
         .or_else(|_| std::env::var("MYSQL_URL"))
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
     if !url.starts_with("mysql://") {
-        return None;
+        panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
     }
     let opts = DbPoolOptions {
         max_connections: 10,
@@ -29,7 +29,10 @@ async fn get_test_mysql_pool() -> Option<MySqlPool> {
         max_retries: 1,
         ..Default::default()
     };
-    init_mysql_pool_with_options(&url, opts).await.ok()
+    let pool = init_mysql_pool_with_options(&url, opts)
+        .await
+        .expect("mysql_e2e_test: connect or migrate failed; a failure, not a skip");
+    Some(pool)
 }
 
 #[tokio::test]

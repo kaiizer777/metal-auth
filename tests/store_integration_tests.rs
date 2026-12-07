@@ -699,6 +699,51 @@ async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() {
+    let app = setup_test_app().await.expect("test app initialization");
+    let store = app.state.store();
+
+    let suffix = Uuid::new_v4();
+    let plain = format!("jose_{suffix}@example.com");
+    let user = store
+        .users()
+        .create_user(&plain, "hash")
+        .await
+        .expect("create plain user");
+
+    let collision = store
+        .users()
+        .create_user(&plain.to_uppercase(), "hash")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(collision, metal_auth::AppError::EmailAlreadyExists),
+        "the LOWER(email) unique index must fold case, got {:?}",
+        collision
+    );
+
+    let accented = format!("josé_{suffix}@example.com");
+    let distinct = store
+        .users()
+        .create_user(&accented, "hash")
+        .await
+        .expect("accent-sensitive equality must not collapse jose and josé");
+    assert_ne!(distinct.id, user.id);
+    assert_eq!(distinct.email, accented);
+
+    let fetched = store
+        .users()
+        .get_user_by_email(&accented)
+        .await
+        .expect("fetch accented email")
+        .expect("accented user present");
+    assert_eq!(fetched.id, distinct.id);
+
+    let _ = store.users().delete_user(distinct.id).await;
+    let _ = store.users().delete_user(user.id).await;
+}
+
+#[tokio::test]
 async fn test_store_backend_and_ping() {
     let app = setup_test_app().await.expect("test app initialization");
     let store = app.state.store();
@@ -819,9 +864,9 @@ async fn get_mysql_store() -> Option<metal_auth::MySqlStore> {
     }
     let url = std::env::var("MYSQL_DATABASE_URL")
         .or_else(|_| std::env::var("MYSQL_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
     if !url.starts_with("mysql://") {
-        return None;
+        panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
     }
     let opts = metal_auth::db::DbPoolOptions {
         max_connections: 5,
@@ -832,7 +877,7 @@ async fn get_mysql_store() -> Option<metal_auth::MySqlStore> {
     };
     let pool = metal_auth::db::init_mysql_pool_with_options(&url, opts)
         .await
-        .ok()?;
+        .expect("get_mysql_store: connect or migrate failed; a failure, not a skip");
     Some(metal_auth::MySqlStore::new(pool))
 }
 
@@ -942,28 +987,31 @@ async fn get_mongo_store() -> Option<common::MongoTestFixture> {
     let url = std::env::var("MONGODB_URI")
         .or_else(|_| std::env::var("MONGODB_URL"))
         .or_else(|_| std::env::var("MONGO_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
     if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-        return None;
+        panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = common::mongo_test_database_name();
     let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+    let mut client_options = mongodb::options::ClientOptions::parse(&url)
+        .await
+        .expect("store_integration: connect failed; a failure, not a skip");
     client_options.connect_timeout = Some(Duration::from_secs(3));
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = mongodb::Client::with_options(client_options).ok()?;
+    let client = mongodb::Client::with_options(client_options)
+        .expect("store_integration: client build failed; a failure, not a skip");
     let db = client.database(&db_name);
     db.run_command(mongodb::bson::doc! { "ping": 1 })
         .await
-        .ok()?;
+        .expect("store_integration: ping failed; a failure, not a skip");
 
     let hello_doc = db
         .run_command(mongodb::bson::doc! { "hello": 1 })
         .await
-        .ok()?;
+        .expect("store_integration: hello failed; a failure, not a skip");
     let is_replica_set = hello_doc.contains_key("setName")
         || hello_doc
             .get_str("msg")

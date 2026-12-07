@@ -15,9 +15,9 @@ async fn get_test_mysql_pool() -> Option<MySqlPool> {
     let url = std::env::var("MYSQL_DATABASE_URL")
         .or_else(|_| std::env::var("MYSQL_URL"))
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
     if !url.starts_with("mysql://") {
-        return None;
+        panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
     }
     let opts = DbPoolOptions {
         max_connections: 10,
@@ -26,7 +26,10 @@ async fn get_test_mysql_pool() -> Option<MySqlPool> {
         max_retries: 1,
         ..Default::default()
     };
-    init_mysql_pool_with_options(&url, opts).await.ok()
+    let pool = init_mysql_pool_with_options(&url, opts)
+        .await
+        .expect("mysql_store_test: connect or migrate failed; a failure, not a skip");
+    Some(pool)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -537,6 +540,53 @@ async fn test_mysql_case_insensitive_email() {
         .expect("fetch by uppercase email")
         .expect("user found via case-insensitive lookup");
     assert_eq!(fetched.id, user.id);
+}
+
+#[tokio::test]
+async fn test_mysql_email_uniqueness_is_case_insensitive_and_accent_sensitive() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!(
+            "skipping test_mysql_email_uniqueness_is_case_insensitive_and_accent_sensitive: MYSQL_URL not set"
+        );
+        return;
+    };
+    let store = MySqlStore::new(pool);
+
+    let suffix = Uuid::new_v4();
+    let plain = format!("jose_{suffix}@example.com");
+    let user = store
+        .users()
+        .create_user(&plain, "hash")
+        .await
+        .expect("create plain user");
+
+    let collision = store
+        .users()
+        .create_user(&plain.to_uppercase(), "hash")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(collision, metal_auth::AppError::EmailAlreadyExists),
+        "the unique index must fold case, got {:?}",
+        collision
+    );
+
+    let accented = format!("josé_{suffix}@example.com");
+    let distinct = store
+        .users()
+        .create_user(&accented, "hash")
+        .await
+        .expect("accent-sensitive collation must not collapse jose and josé");
+    assert_ne!(distinct.id, user.id);
+    assert_eq!(distinct.email, accented);
+
+    let fetched = store
+        .users()
+        .get_user_by_email(&accented)
+        .await
+        .expect("fetch accented email")
+        .expect("accented user present");
+    assert_eq!(fetched.id, distinct.id);
 }
 
 #[tokio::test]

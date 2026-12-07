@@ -658,7 +658,8 @@ async fn setup_test_app_with_auth_config_and(
 }
 
 /// Initializes a live MySQL test app with the Argon2 floor and capturing email sender.
-/// Returns `None` if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset or unreachable.
+/// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset, not a `mysql://` URL, or the
+/// database cannot be reached or migrated.
 ///
 /// # Note on `app.pool`
 /// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
@@ -672,9 +673,9 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
     }
     let url = std::env::var("MYSQL_DATABASE_URL")
         .or_else(|_| std::env::var("MYSQL_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
     if !url.starts_with("mysql://") {
-        return None;
+        panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
     }
 
     let opts = metal_auth::db::DbPoolOptions {
@@ -686,7 +687,7 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
     };
     let pool = metal_auth::db::init_mysql_pool_with_options(&url, opts)
         .await
-        .ok()?;
+        .expect("setup_mysql_test_app: connect or migrate failed; a failure, not a skip");
     let store: Arc<dyn metal_auth::DatabaseStore> = Arc::new(metal_auth::MySqlStore::new(pool));
 
     let cfg = Config {
@@ -738,8 +739,9 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         Some(dispatcher),
         store,
     )
-    .ok()?;
-    let router = metal_auth::handler::create_router(state.clone()).ok()?;
+    .expect("setup_mysql_test_app: create test app state");
+    let router = metal_auth::handler::create_router(state.clone())
+        .expect("setup_mysql_test_app: create router");
 
     Some(TestApp {
         router,
@@ -863,7 +865,8 @@ impl MongoTestFixture {
 }
 
 /// Initializes a live MongoDB test app with the Argon2 floor and capturing email sender.
-/// Returns `None` if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset or unreachable.
+/// Panics if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset, not a `mongodb://` URL,
+/// or the server cannot be reached.
 ///
 /// # Note on `app.pool`
 /// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
@@ -878,28 +881,31 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
     let url = std::env::var("MONGODB_URI")
         .or_else(|_| std::env::var("MONGODB_URL"))
         .or_else(|_| std::env::var("MONGO_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
     if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-        return None;
+        panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = mongo_test_database_name();
     let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+    let mut client_options = mongodb::options::ClientOptions::parse(&url)
+        .await
+        .expect("setup_mongo_test_app: connect failed; a failure, not a skip");
     client_options.connect_timeout = Some(Duration::from_secs(3));
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = mongodb::Client::with_options(client_options).ok()?;
+    let client = mongodb::Client::with_options(client_options)
+        .expect("setup_mongo_test_app: client build failed; a failure, not a skip");
     let db = client.database(&db_name);
     db.run_command(mongodb::bson::doc! { "ping": 1 })
         .await
-        .ok()?;
+        .expect("setup_mongo_test_app: ping failed; a failure, not a skip");
 
     let hello_doc = db
         .run_command(mongodb::bson::doc! { "hello": 1 })
         .await
-        .ok()?;
+        .expect("setup_mongo_test_app: hello failed; a failure, not a skip");
     let is_replica_set = hello_doc.contains_key("setName")
         || hello_doc
             .get_str("msg")
@@ -966,8 +972,9 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         Some(dispatcher),
         store,
     )
-    .ok()?;
-    let router = metal_auth::handler::create_router(state.clone()).ok()?;
+    .expect("setup_mongo_test_app: create test app state");
+    let router = metal_auth::handler::create_router(state.clone())
+        .expect("setup_mongo_test_app: create router");
     let guard = Arc::new(MongoTestGuard::new(client, db_name));
 
     Some(TestApp {

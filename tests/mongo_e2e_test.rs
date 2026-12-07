@@ -18,23 +18,31 @@ async fn get_test_mongo_store() -> Option<common::MongoTestFixture> {
         .or_else(|_| std::env::var("MONGODB_URL"))
         .or_else(|_| std::env::var("MONGO_URL"))
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
     if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-        return None;
+        panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = common::mongo_test_database_name();
     let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let mut client_options = mongodb::options::ClientOptions::parse(&url).await.ok()?;
+    let mut client_options = mongodb::options::ClientOptions::parse(&url)
+        .await
+        .expect("mongo_e2e_test: connect failed; a failure, not a skip");
     client_options.connect_timeout = Some(Duration::from_secs(3));
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
-    let client = Client::with_options(client_options).ok()?;
+    let client = Client::with_options(client_options)
+        .expect("mongo_e2e_test: client build failed; a failure, not a skip");
     let db = client.database(&db_name);
-    db.run_command(doc! { "ping": 1 }).await.ok()?;
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .expect("mongo_e2e_test: ping failed; a failure, not a skip");
 
-    let hello_doc = db.run_command(doc! { "hello": 1 }).await.ok()?;
+    let hello_doc = db
+        .run_command(doc! { "hello": 1 })
+        .await
+        .expect("mongo_e2e_test: hello failed; a failure, not a skip");
     let is_replica_set = hello_doc.contains_key("setName")
         || hello_doc
             .get_str("msg")

@@ -33,9 +33,9 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
         .or_else(|_| std::env::var("MONGODB_URL"))
         .or_else(|_| std::env::var("MONGO_URL"))
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
     if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-        return None;
+        panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = std::env::var("MONGO_DATABASE").unwrap_or_else(|_| "metal_auth_test".to_string());
     let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")

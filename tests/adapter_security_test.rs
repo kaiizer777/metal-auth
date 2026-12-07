@@ -119,9 +119,9 @@ mod mongo_security {
             .or_else(|_| std::env::var("MONGODB_URL"))
             .or_else(|_| std::env::var("MONGO_URL"))
             .or_else(|_| std::env::var("DATABASE_URL"))
-            .ok()?;
+            .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
         if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-            return None;
+            panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
         }
         let db_name = std::env::var("MONGO_DATABASE")
             .or_else(|_| std::env::var("MONGODB_DATABASE"))
@@ -302,9 +302,9 @@ mod mysql_security {
         let url = std::env::var("MYSQL_DATABASE_URL")
             .or_else(|_| std::env::var("MYSQL_URL"))
             .or_else(|_| std::env::var("DATABASE_URL"))
-            .ok()?;
+            .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
         if !url.starts_with("mysql://") {
-            return None;
+            panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
         }
         let opts = DbPoolOptions {
             max_connections: 10,

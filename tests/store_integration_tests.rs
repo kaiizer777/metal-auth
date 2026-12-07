@@ -861,9 +861,9 @@ async fn get_mysql_store() -> Option<metal_auth::MySqlStore> {
     }
     let url = std::env::var("MYSQL_DATABASE_URL")
         .or_else(|_| std::env::var("MYSQL_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
     if !url.starts_with("mysql://") {
-        return None;
+        panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
     }
     let opts = metal_auth::db::DbPoolOptions {
         max_connections: 5,
@@ -984,9 +984,9 @@ async fn get_mongo_store() -> Option<common::MongoTestFixture> {
     let url = std::env::var("MONGODB_URI")
         .or_else(|_| std::env::var("MONGODB_URL"))
         .or_else(|_| std::env::var("MONGO_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
     if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-        return None;
+        panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = common::mongo_test_database_name();
     let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")

@@ -658,7 +658,8 @@ async fn setup_test_app_with_auth_config_and(
 }
 
 /// Initializes a live MySQL test app with the Argon2 floor and capturing email sender.
-/// Returns `None` if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset or unreachable.
+/// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset or not a `mysql://` URL;
+/// returns `None` only when the URL is unreachable.
 ///
 /// # Note on `app.pool`
 /// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
@@ -672,9 +673,9 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
     }
     let url = std::env::var("MYSQL_DATABASE_URL")
         .or_else(|_| std::env::var("MYSQL_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MYSQL_DATABASE_URL unset for the mysql target"));
     if !url.starts_with("mysql://") {
-        return None;
+        panic!("MYSQL_DATABASE_URL must be a mysql:// URL for the mysql target");
     }
 
     let opts = metal_auth::db::DbPoolOptions {
@@ -863,7 +864,8 @@ impl MongoTestFixture {
 }
 
 /// Initializes a live MongoDB test app with the Argon2 floor and capturing email sender.
-/// Returns `None` if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset or unreachable.
+/// Panics if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset or not a `mongodb://`
+/// URL; returns `None` only when the server is unreachable.
 ///
 /// # Note on `app.pool`
 /// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
@@ -878,9 +880,9 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
     let url = std::env::var("MONGODB_URI")
         .or_else(|_| std::env::var("MONGODB_URL"))
         .or_else(|_| std::env::var("MONGO_URL"))
-        .ok()?;
+        .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
     if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
-        return None;
+        panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = mongo_test_database_name();
     let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")

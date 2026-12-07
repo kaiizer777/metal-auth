@@ -65,6 +65,8 @@ async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let state = AppState::new(pool.clone(), cfg).expect("failed to create app state");
     let router = create_router(state.clone()).expect("failed to create router");

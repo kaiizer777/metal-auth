@@ -11,7 +11,7 @@ use crate::{
     auth::models::LoginResponse,
     db::models::OAuthAccount,
     error::{AppError, truncate_for_log},
-    handler::untrusted_client_ip,
+    handler::{PeerAddr, client_ip, resolve_client_ip},
     middleware::{AuthUser, csrf_middleware, require_auth},
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
@@ -155,32 +155,31 @@ fn check_redirect_url(redirect_url: Option<String>) -> Result<Option<String>, Ap
     }
 }
 
-fn oauth_rate_limit_key(headers: &HeaderMap, provider: &str, op: &str) -> String {
-    let ip = untrusted_client_ip(headers).unwrap_or("127.0.0.1");
+fn oauth_rate_limit_key(ip: &str, provider: &str, op: &str) -> String {
     rate_limit_key(&format!("oauth:{op}:{provider}"), ip)
 }
 
 fn check_oauth_rate_limit(
     state: &AppState,
-    headers: &HeaderMap,
+    ip: &str,
     provider: &str,
     op: &str,
 ) -> Result<(), AppError> {
     if !state.config.rate_limit.enabled {
         return Ok(());
     }
-    let key = oauth_rate_limit_key(headers, provider, op);
+    let key = oauth_rate_limit_key(ip, provider, op);
     state.rate_limiter.check_rate_limit(&key)
 }
 
 fn enforce_oauth_rate_limit(
     state: &AppState,
-    headers: &HeaderMap,
+    ip: &str,
     provider: &str,
     op: &str,
 ) -> Option<Response> {
-    if let Err(err) = check_oauth_rate_limit(state, headers, provider, op) {
-        let key = oauth_rate_limit_key(headers, provider, op);
+    if let Err(err) = check_oauth_rate_limit(state, ip, provider, op) {
+        let key = oauth_rate_limit_key(ip, provider, op);
         let mut resp = oauth_error_response(state, provider, err);
         if let Some(secs) = state.rate_limiter.remaining_cooldown(&key) {
             resp.headers_mut()
@@ -229,13 +228,15 @@ pub async fn oauth_initiate(
     State(state): State<AppState>,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
+    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate") {
         return resp;
     }
 
@@ -267,13 +268,15 @@ pub async fn oauth_link_initiate(
     }: AuthUser,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
+    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "initiate") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate") {
         return resp;
     }
 
@@ -302,6 +305,7 @@ pub async fn oauth_callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     let params = CallbackParams {
@@ -311,7 +315,7 @@ pub async fn oauth_callback(
         error: query.error.as_deref(),
         session_type: query.session_type.as_deref(),
     };
-    handle_callback_internal(&state, &headers, params).await
+    handle_callback_internal(&state, &headers, peer.0, params).await
 }
 
 /// POST /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
@@ -323,6 +327,7 @@ pub async fn oauth_callback_post(
     State(state): State<AppState>,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Form(form): Form<AppleCallbackForm>,
 ) -> Response {
     let params = CallbackParams {
@@ -332,7 +337,7 @@ pub async fn oauth_callback_post(
         error: form.error.as_deref(),
         session_type: None,
     };
-    handle_callback_internal(&state, &headers, params).await
+    handle_callback_internal(&state, &headers, peer.0, params).await
 }
 
 struct CallbackParams<'a> {
@@ -363,6 +368,7 @@ fn log_callback_failure(
 async fn handle_callback_internal(
     state: &AppState,
     headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
     params: CallbackParams<'_>,
 ) -> Response {
     let provider = params.provider;
@@ -370,27 +376,31 @@ async fn handle_callback_internal(
         return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Some(resp) = enforce_oauth_rate_limit(state, headers, provider, "callback") {
+    let rate_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
+    let logged_ip =
+        resolve_client_ip(headers, peer, state.config.trust_proxy_hops).map(|ip| ip.to_string());
+    let logged_ip = logged_ip.as_deref();
+
+    if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "callback") {
         return resp;
     }
 
-    let client_ip = untrusted_client_ip(headers);
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok());
 
     if let Some(err) = params.error {
-        log_callback_failure(provider, "provider_error", client_ip, user_agent, Some(err));
+        log_callback_failure(provider, "provider_error", logged_ip, user_agent, Some(err));
         return oauth_error_response(state, provider, AppError::OAuthProviderError);
     }
 
     let Some(code) = params.code.filter(|c| !c.trim().is_empty()) else {
-        log_callback_failure(provider, "code_invalid", client_ip, user_agent, None);
+        log_callback_failure(provider, "code_invalid", logged_ip, user_agent, None);
         return oauth_error_response(state, provider, AppError::OAuthCodeInvalid);
     };
 
     let Some(state_param) = params.state.filter(|s| !s.trim().is_empty()) else {
-        log_callback_failure(provider, "state_invalid", client_ip, user_agent, None);
+        log_callback_failure(provider, "state_invalid", logged_ip, user_agent, None);
         return oauth_error_response(state, provider, AppError::OAuthStateInvalid);
     };
 
@@ -408,7 +418,7 @@ async fn handle_callback_internal(
             state_param,
             cookie_header,
             session_type,
-            client_ip,
+            logged_ip,
             user_agent,
         )
         .await
@@ -533,12 +543,14 @@ pub async fn link_account(
     AuthUser { user_id, .. }: AuthUser,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    peer: PeerAddr,
     Json(req): Json<LinkRequest>,
 ) -> Response {
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &headers, &provider, "link") {
+    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "link") {
         return resp;
     }
     let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
@@ -809,44 +821,33 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth_initiate_then_callback_pass_single_attempt_budget() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            header::HeaderValue::from_static("203.0.113.9"),
-        );
-        check_oauth_rate_limit(&state, &headers, "google", "initiate").unwrap();
-        check_oauth_rate_limit(&state, &headers, "google", "callback").unwrap();
+        check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate").unwrap();
+        check_oauth_rate_limit(&state, "203.0.113.9", "google", "callback").unwrap();
         assert!(matches!(
-            check_oauth_rate_limit(&state, &headers, "google", "initiate"),
+            check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate"),
             Err(AppError::RateLimitExceeded)
         ));
     }
 
     #[tokio::test]
     async fn test_link_account_enforces_oauth_rate_limit() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let ip = "203.0.113.7";
         state
@@ -854,11 +855,6 @@ mod tests {
             .check_rate_limit(&rate_limit_key("oauth:link:google", ip))
             .unwrap();
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            header::HeaderValue::from_static("203.0.113.7"),
-        );
         let resp = link_account(
             State(state),
             AuthUser {
@@ -867,7 +863,8 @@ mod tests {
                 session_type: "cookie".to_string(),
             },
             Path("google".to_string()),
-            headers,
+            HeaderMap::new(),
+            PeerAddr(Some("203.0.113.7:4000".parse().unwrap())),
             Json(LinkRequest {
                 code: "code".to_string(),
                 state: "state".to_string(),
@@ -892,17 +889,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth_initiate_rate_limit_includes_retry_after() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let ip = "203.0.113.11";
         state
@@ -910,12 +904,11 @@ mod tests {
             .check_rate_limit(&rate_limit_key("oauth:initiate:google", ip))
             .unwrap();
 
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", header::HeaderValue::from_static(ip));
         let resp = oauth_initiate(
             State(state),
             Path("google".to_string()),
-            headers,
+            HeaderMap::new(),
+            PeerAddr(Some(format!("{ip}:4000").parse().unwrap())),
             Query(InitiateQuery { redirect_url: None }),
         )
         .await;
@@ -931,17 +924,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_oauth_callback_rate_limit_includes_retry_after() {
-        use crate::config::{AppConfig, Config};
+        use crate::config::Config;
         use sqlx::PgPool;
-        use std::sync::Arc;
 
         let mut cfg = Config::default();
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, cfg, Arc::new(AppConfig::default()), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
 
         let ip = "203.0.113.12";
         state
@@ -949,12 +939,11 @@ mod tests {
             .check_rate_limit(&rate_limit_key("oauth:callback:google", ip))
             .unwrap();
 
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", header::HeaderValue::from_static(ip));
         let resp = oauth_callback(
             State(state),
             Path("google".to_string()),
-            headers,
+            HeaderMap::new(),
+            PeerAddr(Some(format!("{ip}:4000").parse().unwrap())),
             Query(CallbackQuery {
                 code: Some("code".to_string()),
                 state: Some("state".to_string()),

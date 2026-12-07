@@ -159,6 +159,7 @@ jobs:
       - run: cargo test --locked --test boot_test -- --test-threads=1
       - run: cargo test --locked --test email_test -- --test-threads=1
       - run: cargo test --locked --test env_config_test -- --test-threads=1
+      - run: cargo test --locked --test dotenv_isolation_test -- --test-threads=1
       - run: cargo test --locked --test security_tests -- --test-threads=1
       - run: cargo test --locked --test oauth_service_test -- --test-threads=1
       - run: cargo test --locked --test oauth_security_test -- --test-threads=1

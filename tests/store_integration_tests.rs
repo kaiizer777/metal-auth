@@ -820,6 +820,8 @@ fn mysql_test_config() -> metal_auth::Config {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     }
 }
 

@@ -12,7 +12,7 @@
 //! migration versions that no longer exist and sqlx fails closed. Drop that database — there is
 //! no upgrade path.
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use std::time::Duration;
 
 #[cfg(feature = "mysql")]
@@ -57,7 +57,7 @@ pub use mysql::MySqlStore;
 #[cfg(feature = "mongodb")]
 pub use mongo::MongoStore;
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -340,6 +340,8 @@ mod tests {
             rate_limit: crate::config::RateLimitConfig::default(),
             oauth: crate::config::OAuthConfig::default(),
             totp: crate::config::TotpConfig::default(),
+            auth: Default::default(),
+            trust_proxy_hops: 0,
         };
         let opts = DbPoolOptions::from(&cfg);
         assert_eq!(opts.max_connections, 50);

@@ -117,7 +117,9 @@ pub struct Config {
     pub allowed_headers: Vec<String>,
 
     // DB pool
+    /// Maximum pooled connections. Env key: `MAX_CONNECTIONS`. Default: 25.
     pub max_connections: u32,
+    /// Minimum pooled connections. Not settable from the environment.
     pub min_connections: u32,
 
     // Phase 2: email hook dispatch
@@ -147,6 +149,17 @@ pub struct Config {
 
     // Phase 7: TOTP two-factor authentication
     pub totp: TotpConfig,
+
+    /// Auth-specific runtime settings. The only auth settings services read.
+    pub auth: AppConfig,
+
+    /// Count of reverse proxies you control that append to `X-Forwarded-For`.
+    ///
+    /// `0` (default) ignores forwarded headers entirely: the socket peer is the only
+    /// client address. Set `N` only when exactly `N` trusted proxies sit in front of
+    /// this service, so the Nth entry from the right of `X-Forwarded-For` was written
+    /// by your own proxy. Env key: `TRUST_PROXY_HOPS`. Default: 0.
+    pub trust_proxy_hops: u8,
 }
 
 impl std::fmt::Debug for Config {
@@ -174,6 +187,8 @@ impl std::fmt::Debug for Config {
             .field("rate_limit", &self.rate_limit)
             .field("oauth", &self.oauth)
             .field("totp", &self.totp)
+            .field("auth", &self.auth)
+            .field("trust_proxy_hops", &self.trust_proxy_hops)
             .finish()
     }
 }
@@ -347,6 +362,7 @@ impl Config {
         self.rate_limit.validate()?;
         self.oauth.validate()?;
         self.totp.validate()?;
+        self.auth.validate()?;
         // The callback clears the state cookie after setting the session cookie;
         // a shared name deletes the fresh session.
         if self.oauth.state_cookie_name == self.session.cookie_name {
@@ -358,8 +374,12 @@ impl Config {
         Ok(())
     }
 
+    /// Reads configuration from the process environment only.
+    ///
+    /// No `.env` file is read and no process-global state is mutated: the caller owns
+    /// both the environment and the resulting [`Config`]. Use [`Config::from_lookup`]
+    /// to derive the same shape from another source.
     pub fn from_env() -> Result<Self, ConfigError> {
-        dotenvy::dotenv().ok();
         Self::from_lookup(|k| std::env::var(k))
     }
 
@@ -984,6 +1004,11 @@ impl Config {
             )?,
         };
 
+        let max_connections =
+            parse_env_from_str(&lookup, "MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS)?;
+        let trust_proxy_hops = parse_env_from_str(&lookup, "TRUST_PROXY_HOPS", 0)?;
+        let auth = AppConfig::from_lookup(&lookup)?;
+
         let cfg = Self {
             database_url,
             backend,
@@ -995,7 +1020,7 @@ impl Config {
                 .map(String::from)
                 .collect(),
             allowed_headers,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections,
             min_connections: DEFAULT_MIN_CONNECTIONS,
             base_url,
             email_dispatch_timeout,
@@ -1010,6 +1035,8 @@ impl Config {
             rate_limit,
             oauth,
             totp,
+            auth,
+            trust_proxy_hops,
         };
 
         cfg.validate()?;
@@ -1105,6 +1132,10 @@ pub struct AppConfig {
     /// Password reset token TTL in seconds. Range: 900–3600. Default: 900 (15 min).
     pub reset_token_ttl_secs: u64,
     /// Controls whether login is blocked for unverified email addresses. Default: true.
+    ///
+    /// Named weakening mode: `false` lets an unverified account log in, so it must be set
+    /// explicitly. The default is the only secure value. Env key:
+    /// `REQUIRE_EMAIL_VERIFICATION`.
     pub require_email_verification: bool,
 }
 
@@ -1230,12 +1261,6 @@ impl AppConfig {
             reset_token_ttl_secs,
             require_email_verification,
         )
-    }
-
-    /// Load `AppConfig` from environment variables, falling back to defaults.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        dotenvy::dotenv().ok();
-        Self::from_lookup(|k| std::env::var(k))
     }
 }
 
@@ -2037,6 +2062,8 @@ impl Default for Config {
             rate_limit: RateLimitConfig::default(),
             oauth: OAuthConfig::default(),
             totp: TotpConfig::default(),
+            auth: AppConfig::default(),
+            trust_proxy_hops: 0,
         };
         // Compiled-in defaults must stay deployable: fail fast in debug/test
         // if a future default edit stops validating.
@@ -2085,6 +2112,106 @@ mod tests {
         assert_eq!(cfg.outbox_max_retries, 5);
     }
 
+    fn lookup_with(
+        overrides: &[(&str, &str)],
+    ) -> impl Fn(&str) -> Result<String, std::env::VarError> {
+        let overrides: Vec<(String, String)> = overrides
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| match key {
+            "DATABASE_URL" => Ok("postgres://localhost/test".into()),
+            "BASE_URL" => Ok("https://example.com".into()),
+            _ => match overrides.iter().find(|(k, _)| k == key) {
+                Some((_, v)) => Ok(v.clone()),
+                None => Err(std::env::VarError::NotPresent),
+            },
+        }
+    }
+
+    #[test]
+    fn config_from_lookup_reads_max_connections_and_trust_proxy_hops() {
+        let cfg = Config::from_lookup(lookup_with(&[
+            ("MAX_CONNECTIONS", "50"),
+            ("TRUST_PROXY_HOPS", "2"),
+        ]))
+        .expect("load overridden pool and proxy settings");
+        assert_eq!(cfg.max_connections, 50);
+        assert_eq!(cfg.trust_proxy_hops, 2);
+    }
+
+    #[test]
+    fn config_from_lookup_defaults_infra_and_auth() {
+        let cfg = Config::from_lookup(lookup_with(&[])).expect("load defaults");
+        assert_eq!(cfg.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(cfg.min_connections, DEFAULT_MIN_CONNECTIONS);
+        assert_eq!(cfg.trust_proxy_hops, 0);
+        assert_eq!(cfg.auth, AppConfig::default());
+    }
+
+    #[test]
+    fn config_from_lookup_accepts_max_trust_proxy_hops() {
+        let cfg = Config::from_lookup(lookup_with(&[("TRUST_PROXY_HOPS", "255")]))
+            .expect("255 hops is representable");
+        assert_eq!(cfg.trust_proxy_hops, 255);
+    }
+
+    #[test]
+    fn config_from_lookup_rejects_non_numeric_trust_proxy_hops() {
+        assert!(matches!(
+            Config::from_lookup(lookup_with(&[("TRUST_PROXY_HOPS", "x")])),
+            Err(ConfigError::InvalidValue {
+                field: "TRUST_PROXY_HOPS",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_from_lookup_rejects_zero_max_connections() {
+        assert!(matches!(
+            Config::from_lookup(lookup_with(&[("MAX_CONNECTIONS", "0")])),
+            Err(ConfigError::InvalidValue {
+                field: "max_connections",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_from_lookup_derives_auth_settings() {
+        let cfg = Config::from_lookup(lookup_with(&[
+            ("ARGON2_M_COST", "20000"),
+            ("REQUIRE_EMAIL_VERIFICATION", "false"),
+        ]))
+        .expect("load overridden auth settings");
+        assert_eq!(cfg.auth.argon2_m_cost, 20000);
+        assert!(!cfg.auth.require_email_verification);
+    }
+
+    #[test]
+    fn config_validate_propagates_invalid_auth_settings() {
+        let cfg = Config {
+            auth: AppConfig {
+                argon2_m_cost: 1,
+                ..AppConfig::default()
+            },
+            ..test_infra_config()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "argon2_m_cost",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_default_validates() {
+        assert!(Config::default().validate().is_ok());
+    }
+
     fn test_infra_config() -> Config {
         Config {
             database_url: "postgres://localhost/test".into(),
@@ -2109,6 +2236,8 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             oauth: OAuthConfig::default(),
             totp: TotpConfig::default(),
+            auth: Default::default(),
+            trust_proxy_hops: 0,
         }
     }
 
@@ -2647,7 +2776,7 @@ mod tests {
     }
 
     #[test]
-    fn app_config_from_env_defaults() {
+    fn app_config_from_lookup_defaults() {
         let cfg = AppConfig::from_lookup(|_| Err(std::env::VarError::NotPresent))
             .expect("load default env config");
         let expected = AppConfig::default();

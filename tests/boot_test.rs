@@ -41,6 +41,8 @@ fn test_config() -> Config {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     }
 }
 
@@ -659,53 +661,51 @@ async fn test_auth_new_fails_with_config_error_on_missing_scheme() {
 }
 
 #[tokio::test]
-async fn test_state_with_auth_config_propagates_error() {
+async fn state_auth_config_is_derived_from_config() {
     let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
-    let cfg = test_config();
-    let state = AppState::new(pool.clone(), cfg.clone()).unwrap();
+    let auth = AppConfig {
+        argon2_m_cost: 19456,
+        argon2_t_cost: 2,
+        argon2_p_cost: 1,
+        ..AppConfig::default()
+    };
+    let cfg = Config {
+        auth: auth.clone(),
+        ..test_config()
+    };
+    let state = AppState::new(pool.clone(), cfg).expect("valid AppState");
+    assert_eq!(state.auth_config().as_ref(), &auth);
+    assert_eq!(state.auth_config().as_ref(), &state.config.auth);
+}
 
-    let valid_config = std::sync::Arc::new(AppConfig::default());
-    assert!(state.clone().with_auth_config(valid_config.clone()).is_ok());
+#[tokio::test]
+async fn invalid_auth_config_is_rejected_by_every_constructor() {
+    let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+    let invalid = || Config {
+        auth: AppConfig {
+            argon2_m_cost: 100,
+            ..AppConfig::default()
+        },
+        ..test_config()
+    };
 
-    let invalid_config = std::sync::Arc::new(AppConfig {
-        argon2_m_cost: 100,
-        ..Default::default()
-    });
-    let err = state.with_auth_config(invalid_config.clone());
-    assert!(matches!(err, Err(AppError::Config(_))));
+    assert!(matches!(
+        AppState::new(pool.clone(), invalid()),
+        Err(AppError::Config(_))
+    ));
+    assert!(matches!(
+        AppState::with_configs_and_dispatcher(pool.clone(), invalid(), None),
+        Err(AppError::Config(_))
+    ));
 
-    let dispatcher = std::sync::Arc::new(EmailDispatcher::new(None, cfg.email_dispatch_timeout));
-
-    // Test with_dispatcher fallibility
-    assert!(
-        AppState::with_dispatcher(
-            pool.clone(),
-            cfg.clone(),
-            valid_config.clone(),
-            dispatcher.clone()
-        )
-        .is_ok()
-    );
-    let err_disp = AppState::with_dispatcher(
-        pool.clone(),
-        cfg.clone(),
-        invalid_config.clone(),
-        dispatcher.clone(),
-    );
-    assert!(matches!(err_disp, Err(AppError::Config(_))));
-
-    // Test with_configs_and_dispatcher fallibility
-    assert!(
-        AppState::with_configs_and_dispatcher(
-            pool.clone(),
-            cfg.clone(),
-            valid_config,
-            Some(dispatcher),
-        )
-        .is_ok()
-    );
-    let err_cfgs = AppState::with_configs_and_dispatcher(pool, cfg, invalid_config, None);
-    assert!(matches!(err_cfgs, Err(AppError::Config(_))));
+    let dispatcher = std::sync::Arc::new(EmailDispatcher::new(
+        None,
+        std::time::Duration::from_secs(1),
+    ));
+    assert!(matches!(
+        AppState::with_dispatcher(pool, invalid(), dispatcher),
+        Err(AppError::Config(_))
+    ));
 }
 
 #[tokio::test]

@@ -1032,7 +1032,10 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
             .expect("third charge after equal-keys dual"),
         RateHitOutcome::Exceeded { .. }
     ));
-    shared.reset_rate_key(&dual_eq).await.expect("clear dual_eq");
+    shared
+        .reset_rate_key(&dual_eq)
+        .await
+        .expect("clear dual_eq");
 
     // Evaluation precedes capacity: an at-max first key rejects as
     // FirstRejected(Exceeded) even when the second new key cannot claim

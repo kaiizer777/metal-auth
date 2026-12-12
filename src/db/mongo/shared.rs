@@ -596,9 +596,7 @@ pub async fn record_rate_hits_dual(
         return Ok(DualRateHitOutcome::FirstRejected(rejection));
     }
     if !equal_keys {
-        if let Some(rejection) =
-            preview_rejection(second_row.as_ref(), second, preview_now_us)
-        {
+        if let Some(rejection) = preview_rejection(second_row.as_ref(), second, preview_now_us) {
             return Ok(DualRateHitOutcome::SecondRejected(rejection));
         }
     }

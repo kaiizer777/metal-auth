@@ -1288,7 +1288,7 @@ async fn initiate_and_callback(app: &TestApp, provider: &str, code: &str) -> Tes
 }
 
 #[tokio::test]
-async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
+async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejected_unverified() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
 

@@ -1213,12 +1213,17 @@ impl OAuthService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use async_trait::async_trait;
+    #[cfg(feature = "postgres")]
     use sqlx::PgPool;
+    #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
+    #[cfg(feature = "postgres")]
     use sqlx::{Connection, PgConnection};
 
     #[derive(Debug)]
+    #[cfg(feature = "postgres")]
     struct MockProvider {
         id: &'static str,
         user_info: UserInfo,
@@ -1226,6 +1231,7 @@ mod tests {
     }
 
     #[async_trait]
+    #[cfg(feature = "postgres")]
     impl OAuthProvider for MockProvider {
         fn id(&self) -> &'static str {
             self.id
@@ -1261,6 +1267,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     fn test_service_with_mock(user_info: UserInfo, exchange_fail: bool) -> OAuthService {
         let mut cfg = Config {
             database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
@@ -1296,6 +1303,7 @@ mod tests {
         OAuthService::with_providers(store, cfg_arc, session_service, totp_service, providers)
     }
 
+    #[cfg(feature = "postgres")]
     fn alice_user_info() -> UserInfo {
         UserInfo {
             provider_id: "google".to_string(),
@@ -1308,6 +1316,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_provider_lookup_and_not_found() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1323,6 +1332,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_get_authorization_url_sets_cookie_and_params() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1339,6 +1349,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_invalid_state_rejection() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1364,6 +1375,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_empty_code_rejection() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1393,6 +1405,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_pre_hijacking_guard_rejects_unverified_provider_email() {
         let unverified_user_info = UserInfo {
             provider_id: "google".to_string(),
@@ -1431,6 +1444,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_rejects_empty_verified_email() {
         let empty_email_user_info = UserInfo {
             provider_id: "google".to_string(),
@@ -1468,6 +1482,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_rejects_missing_email() {
         let missing_email_user_info = UserInfo {
             provider_id: "google".to_string(),
@@ -1505,6 +1520,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_identity_to_user_rejects_missing_email() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let info = UserInfo {
@@ -1522,6 +1538,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_identity_to_user_rejects_empty_email() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let info = UserInfo {
@@ -1539,6 +1556,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_identity_to_user_rejects_unverified_email() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let info = UserInfo {
@@ -1556,6 +1574,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_clear_state_cookie_and_state_mgr_accessors() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let clear_cookie = svc.clear_state_cookie();
@@ -1616,6 +1635,7 @@ mod tests {
 
     /// A verified user with an enabled factor, plus a service whose provider resolves to
     /// that user, so the callback's gate takes the challenge branch.
+    #[cfg(feature = "postgres")]
     async fn gate_user_with_enabled_factor(ctx: &OAuthDbContext) -> (Uuid, OAuthService) {
         let email = format!("totp-oauth-{}@example.com", Uuid::new_v4().simple());
         let user_id: Uuid = sqlx::query_scalar(
@@ -1656,6 +1676,7 @@ mod tests {
     /// A failed challenge mint is infrastructure, not user input: it must surface as
     /// `TwoFactorUnavailable` (503) rather than a `Database` error (500).
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn challenge_mint_failure_maps_to_two_factor_unavailable() {
         let Some(ctx) = setup_oauth_db_context().await else {
             return;
@@ -1696,8 +1717,10 @@ mod tests {
     }
 
     /// Discarding global subscriber that reports maximum interest.
+    #[cfg(feature = "postgres")]
     struct DiscardSubscriber;
 
+    #[cfg(feature = "postgres")]
     impl tracing::Subscriber for DiscardSubscriber {
         fn register_callsite(
             &self,
@@ -1737,6 +1760,7 @@ mod tests {
     /// subscriber-less thread is not cached as `Interest::never()` for the whole process.
     ///
     /// Mirrors `tests/common/mod.rs::install_global_log_sink`, which this test target cannot import.
+    #[cfg(feature = "postgres")]
     fn install_global_log_sink() {
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {
@@ -1747,6 +1771,7 @@ mod tests {
 
     /// Drive the injected mint failure the way the callback does. Returns `false` when the
     /// DB-backed suite is skipped.
+    #[cfg(feature = "postgres")]
     async fn drive_rejected_challenge_mint() -> bool {
         let Some(ctx) = setup_oauth_db_context().await else {
             return false;
@@ -1781,6 +1806,7 @@ mod tests {
     /// The mint-failure log must carry the SQLx cause: `AppError`'s display is a fixed
     /// summary, so without the source a real mint failure is undiagnosable.
     #[test]
+    #[cfg(feature = "postgres")]
     fn challenge_mint_failure_logs_the_underlying_database_error() {
         install_global_log_sink();
         let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1836,6 +1862,7 @@ mod tests {
     /// A cleanup that stalls before it can connect must not hold the dropping thread
     /// past its bound.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn cleanup_stalled_before_connecting_returns_at_the_deadline() {
         // A lazy pool never connects; `Drop` reads only its options, and the stall parks
         // the cleanup before it would use them, so this test needs no database.
@@ -1868,12 +1895,14 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     struct OAuthDbContext {
         pool: PgPool,
         config: Arc<Config>,
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(feature = "postgres")]
     async fn setup_oauth_db_context() -> Option<OAuthDbContext> {
         let guard = crate::db::DB_TEST_LOCK.lock().await;
         dotenvy::dotenv().ok();
@@ -1911,6 +1940,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "postgres")]
     fn oauth_service_over_pool(
         pool: &PgPool,
         config: Arc<Config>,
@@ -1937,6 +1967,7 @@ mod tests {
         OAuthService::with_providers(store, config, session_service, totp_service, providers)
     }
 
+    #[cfg(feature = "postgres")]
     fn extract_state_token(auth_url: &str) -> String {
         auth_url
             .split("state=")
@@ -1952,6 +1983,7 @@ mod tests {
     ///
     /// The trigger name is unique per run, so residue from a crashed run cannot block a
     /// later one, and the predicate is scoped to one freshly created user.
+    #[cfg(feature = "postgres")]
     struct RejectedChallengeInsert {
         pool: PgPool,
         trigger: String,
@@ -1962,6 +1994,7 @@ mod tests {
         deadline: Option<std::time::Duration>,
     }
 
+    #[cfg(feature = "postgres")]
     impl RejectedChallengeInsert {
         async fn install(pool: &PgPool, user_id: Uuid) -> Self {
             let trigger = format!("oauth_test_reject_challenge_{}", Uuid::new_v4().simple());
@@ -2015,6 +2048,7 @@ mod tests {
 
     /// Bound on the cleanup drops: `DROP TRIGGER` takes `ACCESS EXCLUSIVE`, so another
     /// backend holding the table would otherwise hang the test binary.
+    #[cfg(feature = "postgres")]
     const CLEANUP_TIMEOUT: &str = "5s";
 
     /// Bound on the whole cleanup — connect plus both drops — measured from thread spawn.
@@ -2026,19 +2060,23 @@ mod tests {
     /// thread, which can still drop a trigger a later test has already re-installed, so
     /// detaching must stay a last resort. Tests may override this bound via
     /// `RejectedChallengeInsert.deadline`.
+    #[cfg(feature = "postgres")]
     const CLEANUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
     /// How late the dropping frame may return after the deadline before it counts
     /// as stuck.
+    #[cfg(feature = "postgres")]
     const CLEANUP_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// How long the proof test parks the cleanup: past the test deadline, so an
     /// unbounded wait trips the elapsed assertion instead of hanging the binary.
+    #[cfg(feature = "postgres")]
     const CLEANUP_STALL: std::time::Duration = std::time::Duration::from_millis(500);
 
     /// Drop the trigger and its function in one bounded transaction.
     ///
     /// `IF EXISTS` makes a retry after a timeout safe.
+    #[cfg(feature = "postgres")]
     async fn drop_injection(
         connection: &mut PgConnection,
         statements: [String; 2],
@@ -2065,12 +2103,14 @@ mod tests {
     /// The real failure mode — a connect that neither completes nor is refused — cannot
     /// be produced deterministically against a live server, so a test hands the guard a
     /// gate instead.
+    #[cfg(feature = "postgres")]
     struct CleanupStall {
         park_for: std::time::Duration,
         released: std::sync::Mutex<Option<bool>>,
         wake: std::sync::Condvar,
     }
 
+    #[cfg(feature = "postgres")]
     impl CleanupStall {
         fn new(park_for: std::time::Duration) -> Self {
             Self {
@@ -2102,6 +2142,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     impl Drop for RejectedChallengeInsert {
         fn drop(&mut self) {
             if !self.armed {
@@ -2165,6 +2206,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     async fn reject_challenge_inserts_for(pool: &PgPool, user_id: Uuid) -> RejectedChallengeInsert {
         RejectedChallengeInsert::install(pool, user_id).await
     }

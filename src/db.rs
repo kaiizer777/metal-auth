@@ -30,7 +30,7 @@ use crate::error::AppError;
 use crate::error::ConfigError;
 
 pub mod models;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(feature = "postgres")]
 pub mod outbox;
 pub mod store;
 

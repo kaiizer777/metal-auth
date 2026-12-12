@@ -820,6 +820,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_oauth_initiate_then_callback_pass_single_attempt_budget() {
         use crate::config::Config;
         use sqlx::PgPool;
@@ -839,6 +840,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_account_enforces_oauth_rate_limit() {
         use crate::config::Config;
         use sqlx::PgPool;
@@ -888,6 +890,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_oauth_initiate_rate_limit_includes_retry_after() {
         use crate::config::Config;
         use sqlx::PgPool;
@@ -923,6 +926,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_oauth_callback_rate_limit_includes_retry_after() {
         use crate::config::Config;
         use sqlx::PgPool;

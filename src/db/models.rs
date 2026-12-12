@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ pub use crate::auth::models::UserResponse;
 /// use [`UserResponse`](crate::auth::models::UserResponse).
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct User {
@@ -59,7 +59,7 @@ pub(crate) fn is_unusable_password_hash(hash: &str) -> bool {
 /// from leaking across API responses.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct Session {
@@ -104,7 +104,7 @@ impl std::fmt::Debug for Session {
 /// from leaking across API responses.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct VerificationToken {
@@ -132,7 +132,7 @@ impl std::fmt::Debug for VerificationToken {
 /// from leaking across API responses.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct PasswordResetToken {
@@ -168,7 +168,7 @@ pub const EMAIL_TYPE_PASSWORD_RESET: &str = "password_reset";
 /// and transient network failures by capturing dispatches inside the database transaction.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct EmailOutbox {
@@ -205,7 +205,7 @@ impl std::fmt::Debug for EmailOutbox {
 /// Domain model for an external federated identity linked to a user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct OAuthAccount {
@@ -225,7 +225,7 @@ pub struct OAuthAccount {
 /// `Serialize` so neither the ciphertext nor the hashes can reach an API response.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct TotpSecret {
@@ -259,7 +259,7 @@ impl std::fmt::Debug for TotpSecret {
 /// `code_hash` is SHA-256 of `code_string || "::" || step`; the raw code is never stored.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct TotpUsedCode {
@@ -287,7 +287,7 @@ impl std::fmt::Debug for TotpUsedCode {
 /// so the hash cannot reach an API response.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
-    any(feature = "postgres", feature = "mysql", feature = "mongodb"),
+    any(feature = "postgres", feature = "mysql"),
     derive(FromRow)
 )]
 pub struct TwoFactorToken {

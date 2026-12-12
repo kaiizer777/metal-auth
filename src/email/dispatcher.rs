@@ -220,6 +220,7 @@ impl EmailDispatcher {
         self.inline_error.get().cloned()
     }
 
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
     #[cfg(any(test, feature = "test-utils"))]
     fn record_inline_error(&self, err: String) {
         // Keep the first failure: a later retry of the same batch is usually the same cause.

@@ -291,6 +291,7 @@ pub async fn run_outbox_worker_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use sqlx::PgPool;
 
     // In-memory `OutboxStore` so the claim→deliver→settle flow is covered
@@ -867,8 +868,10 @@ mod tests {
             .await;
     }
 
+    #[cfg(feature = "postgres")]
     struct HangingEmailSender;
     #[async_trait::async_trait]
+    #[cfg(feature = "postgres")]
     impl crate::email::hook::EmailSender for HangingEmailSender {
         async fn send_verification_email(
             &self,
@@ -1087,6 +1090,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    #[cfg(feature = "postgres")]
     impl crate::email::hook::EmailSender for GatedShutdownSender {
         async fn send_verification_email(
             &self,

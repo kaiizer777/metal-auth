@@ -573,6 +573,7 @@ impl SessionService {
 mod tests {
     use super::*;
     use chrono::Duration;
+    #[cfg(feature = "postgres")]
     use sqlx::PgPool;
     use std::collections::HashSet;
 
@@ -664,6 +665,7 @@ mod tests {
         assert!(now <= valid_at, "future absolute expiry must be active");
     }
 
+    #[cfg(feature = "postgres")]
     async fn live_pool() -> Option<PgPool> {
         dotenvy::dotenv().ok();
         let url = std::env::var("DATABASE_URL").ok()?;
@@ -681,6 +683,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn list_user_sessions_excludes_idle_and_absolute_expired() {
         let Some(pool) = live_pool().await else {
             eprintln!("SKIP: list_user_sessions expiry test needs DATABASE_URL");

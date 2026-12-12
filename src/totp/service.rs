@@ -286,7 +286,7 @@ impl TotpService {
     /// Verify at an explicit step counter, pruning against `reference`.
     ///
     /// Tests use the explicit counter to prove a code cannot be replayed at `T-1`/`T+1`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "postgres"))]
     async fn verify_totp_at(
         &self,
         user_id: Uuid,
@@ -310,7 +310,7 @@ impl TotpService {
     ///
     /// Production always reads the reference inside its own transaction; this seam lets a
     /// test simulate a stalled request without waiting out the acceptance window.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "postgres"))]
     async fn verify_totp_at_reference(
         &self,
         user_id: Uuid,
@@ -859,7 +859,7 @@ impl std::fmt::Debug for EnrollTotpResponse {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
     use crate::{

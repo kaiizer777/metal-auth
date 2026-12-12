@@ -552,9 +552,12 @@ impl AuthService for AuthServiceImpl {
 mod tests {
     use super::*;
     use crate::email::EmailSender;
+    #[cfg(feature = "postgres")]
     use sqlx::{PgPool, Row};
+    #[cfg(feature = "postgres")]
     use std::sync::Mutex;
 
+    #[cfg(feature = "postgres")]
     fn create_test_service() -> AuthServiceImpl {
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
         let store: Arc<dyn crate::db::DatabaseStore> =
@@ -575,6 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_auth_service_new_rejects_invalid_config() {
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
         let store: Arc<dyn crate::db::DatabaseStore> =
@@ -603,6 +607,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
+    #[cfg(feature = "postgres")]
     struct ArcCapturingSender {
         verification_calls: Arc<Mutex<Vec<VerificationEmailPayload>>>,
         reset_calls: Arc<Mutex<Vec<PasswordResetEmailPayload>>>,
@@ -611,6 +616,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    #[cfg(feature = "postgres")]
     impl EmailSender for ArcCapturingSender {
         async fn send_verification_email(
             &self,
@@ -679,6 +685,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     struct DbTestContext {
         service: AuthServiceImpl,
         pool: PgPool,
@@ -686,6 +693,7 @@ mod tests {
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(feature = "postgres")]
     impl DbTestContext {
         /// Awaits a delivery signal, reporting the outbox batch error that made delivery
         /// impossible instead of only the elapsed deadline.
@@ -701,10 +709,12 @@ mod tests {
     }
 
     // Unique generated password per call: no hard-coded credential material in tests.
+    #[cfg(feature = "postgres")]
     fn fixture_password() -> String {
         format!("Fixture-{}-Aa1!", Uuid::new_v4().simple())
     }
 
+    #[cfg(feature = "postgres")]
     async fn setup_db_context() -> Option<DbTestContext> {
         let guard = crate::db::DB_TEST_LOCK.lock().await;
         dotenvy::dotenv().ok();
@@ -752,6 +762,7 @@ mod tests {
 
     /// Returns `DATABASE_URL`, or skips loudly. In CI the variable is mandatory, so a
     /// missing value fails the run instead of silently reporting green.
+    #[cfg(feature = "postgres")]
     fn db_test_url() -> Option<String> {
         match std::env::var("DATABASE_URL") {
             Ok(url) => Some(url),
@@ -802,6 +813,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_accepts_valid_passwords() {
         let service = create_test_service();
         assert!(validate_password("correct-horse-battery-staple", &service.config).is_ok());
@@ -809,6 +821,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_counts_unicode_code_points() {
         let service = create_test_service();
         assert!(validate_password("🦀🦀🦀🦀🦀🦀🦀🦀", &service.config).is_ok());
@@ -823,6 +836,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_enforces_max_length_128() {
         let service = create_test_service();
         let exact_128 = "a".repeat(128);
@@ -845,6 +859,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_rejects_common_passwords() {
         let service = create_test_service();
         assert!(matches!(
@@ -866,6 +881,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_auth_service_trait_object_or_generic() {
         let service = create_test_service();
         async fn assert_trait<T: AuthService>(svc: &T) {
@@ -875,6 +891,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_token_replay_prevention() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -916,6 +933,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_double_consume_verification_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -962,6 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_double_consume_reset_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1021,6 +1040,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_dual_reset_tokens_leave_one_password_and_no_live_tokens() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1099,6 +1119,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_token_expiry_rejection() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1150,6 +1171,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_unverified_email_login_block() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1192,6 +1214,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_anti_enumeration_signup_and_reset() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1220,6 +1243,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_password_reset_revokes_all_tokens() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1291,6 +1315,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_replaces_prior_live_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1362,6 +1387,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_reset_issuance_leaves_single_live_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1403,6 +1429,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_verify_email_rejects_missing_user() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1455,6 +1482,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_reset_password_rejects_missing_user() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1510,6 +1538,7 @@ mod tests {
     }
 
     /// Builds a service whose dispatcher blocks inside the mailer until released.
+    #[cfg(feature = "postgres")]
     fn gated_service(ctx: &DbTestContext, sender: &GatedSender) -> AuthServiceImpl {
         let store: Arc<dyn crate::db::DatabaseStore> =
             Arc::new(crate::db::postgres::PostgresStore::new(ctx.pool.clone()));
@@ -1544,6 +1573,7 @@ mod tests {
     ///
     /// The mailer returns before the worker marks the row, and ending the test right there
     /// drops that task: the row stays leased until the next test's dispatcher claims it.
+    #[cfg(feature = "postgres")]
     async fn wait_outbox_sent(pool: &PgPool, recipient: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -1568,6 +1598,7 @@ mod tests {
     /// Regression guard for the signup request path: returning before the mailer does is
     /// the whole point. Re-awaiting the dispatch handle blocks past the 5 s guard.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_returns_before_delivery() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1597,6 +1628,7 @@ mod tests {
 
     /// Same guard for the password-reset request path.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_returns_before_delivery() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1637,6 +1669,7 @@ mod tests {
     // ─── Group B: no-DB early-return guard tests ─────────────────────────────
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_invalid_email_returns_before_db() {
         let service = create_test_service();
         let valid_password = format!("Val1d_{}", Uuid::new_v4());
@@ -1645,6 +1678,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_short_password_returns_before_db() {
         let service = create_test_service();
         // default password_min_len == 8; dynamic string with length 5 < 8
@@ -1654,6 +1688,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_invalid_email_returns_before_db() {
         let service = create_test_service();
         let res = service.request_password_reset("not-an-email").await;
@@ -1661,6 +1696,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_short_new_password_returns_before_db() {
         let service = create_test_service();
         // validate_password fires before hash_token; short pw → early return
@@ -1671,6 +1707,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_malformed_token_returns_before_db() {
         let service = create_test_service();
         // validate_password passes; hash_token rejects malformed token → InvalidToken
@@ -1716,6 +1753,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn login_and_reset_case_insensitive_lookup() {
         let Some(ctx) = setup_db_context().await else {
             return;

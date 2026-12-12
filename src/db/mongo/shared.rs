@@ -595,10 +595,10 @@ pub async fn record_rate_hits_dual(
     if let Some(rejection) = preview_rejection(first_row.as_ref(), first, preview_now_us) {
         return Ok(DualRateHitOutcome::FirstRejected(rejection));
     }
-    if !equal_keys {
-        if let Some(rejection) = preview_rejection(second_row.as_ref(), second, preview_now_us) {
-            return Ok(DualRateHitOutcome::SecondRejected(rejection));
-        }
+    if !equal_keys
+        && let Some(rejection) = preview_rejection(second_row.as_ref(), second, preview_now_us)
+    {
+        return Ok(DualRateHitOutcome::SecondRejected(rejection));
     }
 
     // Determine both keys' existence and claim every new key's slot before

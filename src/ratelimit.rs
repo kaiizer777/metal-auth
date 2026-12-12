@@ -310,6 +310,19 @@ impl RateLimiter {
         res
     }
 
+    /// Record one failed credential attempt against the account budget.
+    ///
+    /// Charges the same `account:` key as [`Self::check_account`] with the
+    /// same parameters, but callers must not gate on its result: it is a
+    /// failure counter only (see login handler). Disabled config records
+    /// nothing and touches no store.
+    pub async fn record_failed_account_attempt(
+        &self,
+        account: &str,
+    ) -> Result<(), RateLimitRejection> {
+        self.check_account(account).await
+    }
+
     /// Check the TOTP IP budget (`totp:ip:<ip>`).
     ///
     /// Runs regardless of [`RateLimitConfig::enabled`]: the Phase 5 switch must not
@@ -825,7 +838,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rate_limit_max_entries_admission_rejection() {
+    async fn test_rate_limit_max_entries_evicts_soonest_expiring() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -834,16 +847,27 @@ mod tests {
         };
         let limiter = limiter_with_capacity(config, 2);
 
-        // Fill capacity with 2 keys
-        assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        // 2.2.2.2 inserted first (soonest expiry), then 1.1.1.1 four times.
         assert!(limiter.check_ip("2.2.2.2").await.is_ok());
+        for _ in 0..4 {
+            assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        }
 
-        // Existing keys can still be accessed and evaluated
+        // New key at capacity is admitted by evicting the soonest-expiring
+        // unlocked row (2.2.2.2), not rejected.
+        assert!(limiter.check_ip("3.3.3.3").await.is_ok());
+
+        // 1.1.1.1 survived with its 4 attempts: one more admits (5th),
+        // the next trips. A restarted counter would admit 4 more.
         assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        assert!(limiter.check_ip("1.1.1.1").await.is_err());
 
-        // 3rd new key must be rejected due to capacity bounds
-        let err = limiter.check_ip("3.3.3.3").await.unwrap_err();
-        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        // 2.2.2.2 was evicted: its counter restarted at zero, so a full
+        // fresh budget of 5 admits before tripping.
+        for _ in 0..5 {
+            assert!(limiter.check_ip("2.2.2.2").await.is_ok());
+        }
+        assert!(limiter.check_ip("2.2.2.2").await.is_err());
     }
 
     #[tokio::test]
@@ -881,23 +905,36 @@ mod tests {
 
     #[tokio::test]
     async fn test_rate_limit_dual_key_rollback_on_capacity_failure() {
+        // Sequential rollback coverage no longer exists under eviction:
+        // the second key usually evicts an unlocked row instead of
+        // exhausting. The rollback code is retained for the race window
+        // and the all-locked case (see capacity_rejection test).
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        // Capacity strictly 1 entry
-        let limiter = limiter_with_capacity(config, 1);
+        let limiter = limiter_with_capacity(config, 2);
 
-        // check_dual tries to insert IP first, then account.
-        // IP succeeds (occupying the only slot), but account fails due to capacity.
-        // IP must be rolled back so the slot is released.
-        let res = limiter.check_dual("192.0.2.1", "victim@example.com").await;
-        assert!(res.is_err());
+        // Filler expires soonest (5s window vs the config's 60s).
+        assert!(limiter.allow("filler", 5, Duration::from_secs(5)).await);
 
-        // Slot must not be leaked; another single-key check should be able to acquire it
-        assert!(limiter.check_ip("192.0.2.2").await.is_ok());
+        // IP admitted filling capacity; account admission evicts the
+        // filler, not the just-inserted IP row (latest expiry).
+        assert!(
+            limiter
+                .check_dual("192.0.2.1", "victim@example.com")
+                .await
+                .is_ok()
+        );
+
+        // IP charge survived: it holds 1 attempt, so exactly 4 more
+        // admit before the max of 5 trips.
+        for _ in 0..4 {
+            assert!(limiter.check_ip("192.0.2.1").await.is_ok());
+        }
+        assert!(limiter.check_ip("192.0.2.1").await.is_err());
     }
 
     #[tokio::test]
@@ -1024,21 +1061,22 @@ mod tests {
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        // Strict capacity of 2 entries
         let limiter = limiter_with_capacity(config, 2);
 
-        // Fill capacity with 2 distinct keys
         assert!(limiter.check_ip("1.1.1.1").await.is_ok());
         assert!(limiter.check_ip("2.2.2.2").await.is_ok());
 
-        // Key 1.1.1.1 already exists: subsequent evaluations must succeed and not be rejected by max_entries
+        // Existing keys are exempt from capacity entirely.
         for _ in 0..3 {
             assert!(limiter.check_ip("1.1.1.1").await.is_ok());
         }
 
-        // 3rd new key must be rejected with CapacityExhausted
-        let res = limiter.check_ip("3.3.3.3").await;
-        assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
+        // A new key at capacity is admitted by evicting the
+        // soonest-expiring unlocked row (2.2.2.2: 1 attempt at insertion).
+        assert!(limiter.check_ip("3.3.3.3").await.is_ok());
+        // 1.1.1.1 kept its 4 attempts: one more admits, the next trips.
+        assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        assert!(limiter.check_ip("1.1.1.1").await.is_err());
     }
 
     #[tokio::test]
@@ -1081,36 +1119,47 @@ mod tests {
 
     #[tokio::test]
     async fn test_dual_key_rollback_accuracy_on_capacity_failure() {
+        // Under eviction, sequential second-key exhaustion is reachable
+        // only via the race window or all-locked rows; the rollback code
+        // in check_dual_keys is retained unchanged for those cases and
+        // is not claimed as sequentially covered here. This test proves
+        // the all-locked residue: a dual call at full locked capacity
+        // rejects CapacityExhausted and inserts nothing for the IP key.
+        let store = InMemorySharedStateStore::new();
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        // Capacity strictly 1 entry
-        let limiter = limiter_with_capacity(config, 1);
+        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
+        // Seed the only slot as locked.
+        store
+            .record_rate_hit(
+                "ip:192.0.2.99",
+                Utc::now(),
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .expect("seed locked slot");
 
-        // IP is new, account cannot be admitted -> IP rolled back
         let res = limiter.check_dual("192.0.2.1", "victim@example.com").await;
         assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
-
-        // IP slot was released: fresh IP can be admitted
-        assert!(limiter.check_ip("192.0.2.2").await.is_ok());
-
-        // Now capacity is full (192.0.2.2 occupies the only slot).
-        // 192.0.2.2 already exists. Attempt check_dual with new account.
-        // Account fails with CapacityExhausted.
-        // Existing IP 192.0.2.2 must NOT be deleted, but the attempt pushed by check_dual must be popped.
-        let res2 = limiter.check_dual("192.0.2.2", "another@example.com").await;
-        assert_eq!(res2.unwrap_err(), RateLimitRejection::CapacityExhausted);
-
-        // 192.0.2.2 still exists and the provisional attempt was popped:
-        // it holds 1 attempt, so exactly 4 more are admitted before the
-        // max of 5 trips (a failed pop would admit only 3).
-        for _ in 0..4 {
-            assert!(limiter.check_ip("192.0.2.2").await.is_ok());
-        }
-        assert!(limiter.check_ip("192.0.2.2").await.is_err());
+        assert_eq!(
+            store
+                .remaining_cooldown("ip:192.0.2.1", Utc::now())
+                .await
+                .expect("cooldown lookup"),
+            None
+        );
+        // The locked row survived: still locked out, never evicted.
+        assert!(matches!(
+            limiter.check_ip("192.0.2.99").await.unwrap_err(),
+            RateLimitRejection::Lockout(_)
+        ));
     }
 
     #[tokio::test]
@@ -1280,14 +1329,27 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_rejection_has_no_retry_after() {
+        // Genuine exhaustion requires every row locked (eviction never
+        // launders a lockout): seed the only slot locked via the store.
+        let store = InMemorySharedStateStore::new();
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = limiter_with_capacity(config, 1);
-        assert!(limiter.check_ip("192.0.2.10").await.is_ok());
+        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
+        store
+            .record_rate_hit(
+                "ip:192.0.2.10",
+                Utc::now(),
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .expect("seed locked slot");
 
         let rejection = limiter
             .check_totp_ip_limit("192.0.2.11", &totp_test_config())
@@ -1295,6 +1357,56 @@ mod tests {
             .expect_err("capacity must reject a key that was never admitted");
         assert_eq!(rejection, RateLimitRejection::CapacityExhausted);
         assert_eq!(rejection.retry_after(), None);
+    }
+
+    #[tokio::test]
+    async fn failed_account_attempt_charges_without_gating_fresh_ip() {
+        let config = RateLimitConfig {
+            enabled: true,
+            max_attempts: 2,
+            window_secs: 60,
+            login_cooldown_secs: 60,
+        };
+        let limiter = limiter_with(config);
+
+        // Failures from many distinct IPs all charge the one account row.
+        for _ in 0..2 {
+            assert!(
+                limiter
+                    .record_failed_account_attempt("victim@example.com")
+                    .await
+                    .is_ok()
+            );
+        }
+        // Third failure charge trips the account budget (result is for
+        // logging only; callers must not gate the response on it).
+        assert!(
+            limiter
+                .record_failed_account_attempt("victim@example.com")
+                .await
+                .is_err()
+        );
+        assert!(
+            limiter.check_account("victim@example.com").await.is_err(),
+            "account row itself is locked after repeated failures"
+        );
+
+        // A fresh IP is unaffected: its own budget still admits, which is
+        // what lets the victim's correct login through from a new IP.
+        assert!(limiter.check_ip("198.51.100.50").await.is_ok());
+        assert!(limiter.check_ip("198.51.100.50").await.is_ok());
+
+        // Reset-on-success lifecycle is unchanged.
+        limiter
+            .reset_account("victim@example.com")
+            .await
+            .expect("store call");
+        assert!(
+            limiter
+                .record_failed_account_attempt("victim@example.com")
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1461,6 +1573,12 @@ mod tests {
         assert!(limiter.check_rate_limit("k").await.is_ok());
         assert!(limiter.check_ip("1.1.1.1").await.is_ok());
         assert!(limiter.check_account("a@example.com").await.is_ok());
+        assert!(
+            limiter
+                .record_failed_account_attempt("a@example.com")
+                .await
+                .is_ok()
+        );
         assert!(limiter.check_dual("1.1.1.1", "a@example.com").await.is_ok());
         assert!(
             limiter
@@ -1495,6 +1613,10 @@ mod tests {
         let rejections = vec![
             limiter.check_ip("1.1.1.1").await.unwrap_err(),
             limiter.check_account("a@example.com").await.unwrap_err(),
+            limiter
+                .record_failed_account_attempt("a@example.com")
+                .await
+                .unwrap_err(),
             limiter
                 .check_totp_ip_limit("1.1.1.1", &totp)
                 .await
@@ -1587,6 +1709,12 @@ mod tests {
             cooldown: Option<Duration>,
             max_entries: usize,
         ) -> Result<RateHitOutcome, AppError> {
+            // Simulate the race-window exhaustion that eviction makes
+            // unreachable sequentially: the account (second) key always
+            // exhausts, so check_dual_keys attempts rollback below.
+            if key.starts_with("account:") {
+                return Ok(RateHitOutcome::CapacityExhausted);
+            }
             self.inner
                 .record_rate_hit(key, now, window, max_attempts, cooldown, max_entries)
                 .await
@@ -1645,6 +1773,8 @@ mod tests {
                 inner: InMemorySharedStateStore::new(),
             }),
         );
+        // The wrapper forces second-key exhaustion (race window only);
+        // both rollback branches must still surface the original rejection.
         // Newly-inserted first key: reset rollback fails.
         let res = limiter.check_dual("192.0.2.1", "victim@example.com").await;
         assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);

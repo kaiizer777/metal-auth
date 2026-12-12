@@ -237,11 +237,37 @@ async fn record_rate_hit_once(
     if newly_inserted {
         delete_expired_windows(&mut *tx, now, Some(key)).await?;
         delete_expired_consumed(&mut *tx, now).await?;
-        let count = count_windows(&mut *tx).await?;
         // Count includes the placeholder row just inserted for `key`.
-        if i128::from(count) > i128::try_from(max_entries).unwrap_or(i128::MAX) {
-            tx.rollback().await.map_err(AppError::from)?;
-            return Ok(RateHitOutcome::CapacityExhausted);
+        // Evict soonest-expiring unlocked rows (never `key`, never locked)
+        // while over cap; exhausted only if still over cap after that.
+        loop {
+            let count = count_windows(&mut *tx).await?;
+            let cap = i128::try_from(max_entries).unwrap_or(i128::MAX);
+            if i128::from(count) <= cap {
+                break;
+            }
+            let deleted: u64 = sqlx::query(
+                r#"
+                DELETE FROM rate_limit_windows
+                WHERE `key` = (
+                    SELECT `key` FROM (
+                        SELECT `key` FROM rate_limit_windows
+                        WHERE locked_until IS NULL AND `key` <> ?
+                        ORDER BY expires_at ASC, `key` ASC
+                        LIMIT 1
+                    ) AS victim
+                )
+                "#,
+            )
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::from)?
+            .rows_affected();
+            if deleted == 0 {
+                tx.rollback().await.map_err(AppError::from)?;
+                return Ok(RateHitOutcome::CapacityExhausted);
+            }
         }
     }
 

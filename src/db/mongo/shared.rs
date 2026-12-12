@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bson::{Binary, DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
-use mongodb::Database;
+use mongodb::{Database, options::FindOneOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -192,15 +192,45 @@ pub async fn record_rate_hit(
                 // Version miss: another writer won; re-read and retry.
             }
             None => {
-                // New key: prune expired rows, then refuse at capacity
-                // with nothing written for this key.
+                // New key: prune expired rows, then evict soonest-expiring
+                // unlocked rows while at capacity (never this key, never
+                // locked); refuse only when no evictable row remains.
                 delete_expired_windows(db, now).await?;
-                let count = coll
-                    .count_documents(doc! {})
-                    .await
-                    .map_err(AppError::from)?;
-                if i128::from(count) >= i128::try_from(max_entries).unwrap_or(i128::MAX) {
+                if max_entries == 0 {
                     return Ok(RateHitOutcome::CapacityExhausted);
+                }
+                loop {
+                    let count = coll
+                        .count_documents(doc! {})
+                        .await
+                        .map_err(AppError::from)?;
+                    if i128::from(count) < i128::try_from(max_entries).unwrap_or(i128::MAX) {
+                        break;
+                    }
+                    let options = FindOneOptions::builder()
+                        .sort(doc! { "expires_at": 1, "_id": 1 })
+                        .build();
+                    let filter = doc! {
+                        "locked_until": { "$eq": bson::Bson::Null },
+                        "_id": { "$ne": key },
+                    };
+                    let candidate = coll
+                        .find_one(filter)
+                        .with_options(options)
+                        .await
+                        .map_err(AppError::from)?;
+                    let Some(candidate) = candidate else {
+                        return Ok(RateHitOutcome::CapacityExhausted);
+                    };
+                    let res = coll
+                        .delete_one(doc! { "_id": candidate.key })
+                        .await
+                        .map_err(AppError::from)?;
+                    if res.deleted_count == 0 {
+                        // Concurrent deleter won; recount and pick the
+                        // next candidate rather than refusing admission.
+                        continue;
+                    }
                 }
 
                 let eval = evaluate_rate_window(&[], None, now_us, window, max_attempts, cooldown);

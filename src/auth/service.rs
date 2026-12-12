@@ -1276,6 +1276,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_failures_are_indistinguishable() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        let email = format!("oracle_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let config = Arc::clone(&ctx.service.config);
+        let password_hash = hash_password(&password, &config).unwrap();
+
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, false) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let user_id: Uuid = row.get("id");
+
+        let unusable_email = format!("oauth_{}@example.com", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true)",
+        )
+        .bind(&unusable_email)
+        .bind(crate::db::models::OAUTH_UNUSABLE_PASSWORD_HASH)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+        // No proof is minted for the formerly-correct-password case.
+        let proof = ctx.service.login_with_proof(&email, &password).await;
+        assert!(matches!(proof, Err(AppError::InvalidCredentials)));
+
+        let shape = |res: &AppResult<Uuid>| match res {
+            Err(err) => (err.status_code(), err.error_code(), err.response_message()),
+            Ok(_) => panic!("login must fail: {res:?}"),
+        };
+
+        let wrong_password = fixture_password();
+        let correct_unverified = ctx.service.login(&email, &password).await;
+        let wrong = ctx.service.login(&email, &wrong_password).await;
+        let unknown = ctx
+            .service
+            .login(&format!("nobody_{}@example.com", Uuid::new_v4()), &password)
+            .await;
+        let unusable = ctx.service.login(&unusable_email, &password).await;
+
+        let expected = shape(&correct_unverified);
+        assert_eq!(shape(&wrong), expected, "wrong password must match");
+        assert_eq!(shape(&unknown), expected, "unknown email must match");
+        assert_eq!(shape(&unusable), expected, "unusable hash must match");
+        assert!(matches!(
+            &correct_unverified,
+            Err(AppError::InvalidCredentials)
+        ));
+
+        // Verified: the same correct password succeeds, padded/mixed-case too.
+        sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+            .bind(user_id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let padded = format!("  {}  ", email.to_uppercase());
+        assert_eq!(
+            ctx.service.login(&padded, &password).await.unwrap(),
+            user_id
+        );
+    }
+
+    #[tokio::test]
     async fn test_anti_enumeration_signup_and_reset() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1336,6 +1407,18 @@ mod tests {
             outbox_row.get::<i64, _>("cnt"),
             0,
             "dummy outbox row must be rolled back"
+        );
+
+        // Mixed-case unregistered request equalises identically.
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        ctx.service
+            .request_password_reset(&ghost_email.to_uppercase())
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "mixed-case unregistered reset must run the equalising work once"
         );
 
         // Registered: no dummy work, exactly one token and one dispatch.

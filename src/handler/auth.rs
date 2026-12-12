@@ -258,7 +258,7 @@ pub async fn signup(
     let normalized_email = req.email.trim().to_lowercase();
 
     if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_dual(&client_ip, &normalized_email) {
+        match limiter.check_dual(&client_ip, &normalized_email).await {
             Ok(()) => {}
             Err(rejection) => {
                 tracing::warn!(
@@ -318,7 +318,7 @@ pub async fn login(
 
     // Pre-credential rate limit check prevents account existence timing oracles
     if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_dual(&client_ip, &normalized_email) {
+        match limiter.check_dual(&client_ip, &normalized_email).await {
             Ok(()) => {}
             Err(rejection) => {
                 tracing::warn!(
@@ -350,8 +350,10 @@ pub async fn login(
     let user_id = proof.user_id;
 
     // Reset rate limit attempts upon successful authentication for account only
-    if let Some(limiter) = &state.rate_limiter {
-        limiter.reset_account(&normalized_email);
+    if let Some(limiter) = &state.rate_limiter
+        && let Err(e) = limiter.reset_account(&normalized_email).await
+    {
+        tracing::warn!(event = "rate_limiter_reset_failed", error = %e);
     }
 
     // Second factor gate: password verified, no session until the code is accepted.
@@ -619,7 +621,7 @@ pub async fn verify_email(
 ) -> Response {
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip) {
+        match limiter.check_ip(&client_ip).await {
             Ok(()) => {}
             Err(rejection) => {
                 tracing::warn!(
@@ -669,7 +671,10 @@ pub async fn request_password_reset(
     let normalized_email = req.email.trim().to_lowercase();
 
     if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_password_reset(&client_ip, &normalized_email) {
+        match limiter
+            .check_password_reset(&client_ip, &normalized_email)
+            .await
+        {
             Ok(()) => {}
             Err(rejection) => {
                 tracing::warn!(
@@ -717,7 +722,7 @@ pub async fn reset_password(
 ) -> Response {
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip) {
+        match limiter.check_ip(&client_ip).await {
             Ok(()) => {}
             Err(rejection) => {
                 tracing::warn!(
@@ -1054,12 +1059,15 @@ mod tests {
     #[tokio::test]
     async fn login_handler_rate_limits_and_normalizes_email() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 2,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 2,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         // First attempt with " User@Example.COM "
@@ -1129,12 +1137,15 @@ mod tests {
     #[tokio::test]
     async fn signup_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let payload = SignupRequest {
@@ -1182,12 +1193,15 @@ mod tests {
     #[tokio::test]
     async fn verify_email_handler_rate_limits_ip() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let dynamic_token = format!(
@@ -1221,12 +1235,15 @@ mod tests {
     #[tokio::test]
     async fn request_password_reset_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let payload = PasswordResetRequest {
@@ -1258,12 +1275,15 @@ mod tests {
     #[tokio::test]
     async fn reset_password_handler_rate_limits_ip() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let dynamic_token = format!(
@@ -1393,8 +1413,16 @@ mod tests {
     #[tokio::test]
     async fn signup_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::new());
-        state.rate_limiter = Some(Arc::clone(&limiter));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state.rate_limiter = Some(limiter);
 
         let payload = SignupRequest {
             email: "valid@example.com".to_string(),
@@ -1402,35 +1430,88 @@ mod tests {
         };
 
         let resp = signup(
-            State(state),
+            State(state.clone()),
             HeaderMap::new(),
             PeerAddr(None),
             Ok(Json(payload)),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(limiter.entry_count(), 0);
+
+        // The invalid attempt must not have spent the single budget slot: a valid
+        // attempt is admitted by the limiter (non-429; its service outcome is
+        // DB-bound), and the next identical attempt is limited.
+        let valid = SignupRequest {
+            email: "valid@example.com".to_string(),
+            password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+        };
+        let admitted = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid.clone())),
+        )
+        .await;
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let limited = signup(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid)),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
     async fn request_password_reset_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::new());
-        state.rate_limiter = Some(Arc::clone(&limiter));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state.rate_limiter = Some(limiter);
 
         let payload = PasswordResetRequest {
             email: "invalid-email".to_string(),
         };
 
         let resp = request_password_reset(
-            State(state),
+            State(state.clone()),
             HeaderMap::new(),
             PeerAddr(None),
             Ok(Json(payload)),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(limiter.entry_count(), 0);
+
+        // The invalid attempt must not have spent the single budget slot: a valid
+        // attempt is admitted by the limiter (non-429; its service outcome is
+        // DB-bound), and the next identical attempt is limited.
+        let valid = PasswordResetRequest {
+            email: "valid@example.com".to_string(),
+        };
+        let admitted = request_password_reset(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid.clone())),
+        )
+        .await;
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let limited = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid)),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     /// Returns a real pool on the shared test schema, or skips loudly outside CI.

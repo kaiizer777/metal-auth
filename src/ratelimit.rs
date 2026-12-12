@@ -572,19 +572,19 @@ mod tests {
     }
 
     fn limiter() -> RateLimiter {
-        limiter_with(RateLimitConfig::default(), fake_store())
+        limiter_with(RateLimitConfig::default())
     }
 
     fn limiter_with(config: RateLimitConfig) -> RateLimiter {
-        limiter_with(config, fake_store())
+        RateLimiter::with_config(config, fake_store())
     }
 
     fn limiter_with_capacity(config: RateLimitConfig, capacity: usize) -> RateLimiter {
-        limiter_with_capacity(config, capacity, fake_store())
+        RateLimiter::with_config_and_capacity(config, capacity, fake_store())
     }
 
     #[tokio::test]
-    fn test_rate_limit_allow() {
+    async fn test_rate_limit_allow() {
         let limiter = limiter();
         let key = "test_allow";
         let window = Duration::from_secs(60);
@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_block() {
+    async fn test_rate_limit_block() {
         let limiter = limiter();
         let key = "test_block";
         let window = Duration::from_secs(60);
@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_reset() {
+    async fn test_rate_limit_reset() {
         let limiter = limiter();
         let key = "test_reset";
         let window = Duration::from_secs(60);
@@ -624,7 +624,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_cleanup() {
+    async fn test_rate_limit_cleanup() {
         let limiter = limiter();
         let key = "test_cleanup";
         assert!(limiter.allow(key, 5, Duration::from_millis(1)).await);
@@ -637,7 +637,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_key_format() {
+    async fn test_rate_limit_key_format() {
         assert_eq!(
             rate_limit_key("1.2.3.4", "user@test.com"),
             "1.2.3.4|user@test.com"
@@ -645,12 +645,12 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_key_empty_account() {
+    async fn test_rate_limit_key_empty_account() {
         assert_eq!(rate_limit_key("1.2.3.4", ""), "1.2.3.4|");
     }
 
     #[tokio::test]
-    fn test_check_rate_limit_disabled() {
+    async fn test_check_rate_limit_disabled() {
         let config = RateLimitConfig {
             enabled: false,
             max_attempts: 1,
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_check_rate_limit_cooldown() {
+    async fn test_check_rate_limit_cooldown() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 2,
@@ -678,7 +678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_allow_respects_lockout_set_by_cooldown() {
+    async fn test_allow_respects_lockout_set_by_cooldown() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
@@ -743,7 +743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_dual_keying_independence() {
+    async fn test_rate_limit_dual_keying_independence() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 2,
@@ -793,7 +793,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_reset_account_leaves_ip_intact() {
+    async fn test_rate_limit_reset_account_leaves_ip_intact() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
@@ -817,7 +817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_max_entries_admission_rejection() {
+    async fn test_rate_limit_max_entries_admission_rejection() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -839,7 +839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_cooldown_secs_accessor() {
+    async fn test_rate_limit_cooldown_secs_accessor() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_inband_reclamation_on_capacity_saturation() {
+    async fn test_rate_limit_inband_reclamation_on_capacity_saturation() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -872,7 +872,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_dual_key_rollback_on_capacity_failure() {
+    async fn test_rate_limit_dual_key_rollback_on_capacity_failure() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -893,7 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_remaining_cooldown_accuracy() {
+    async fn test_rate_limit_remaining_cooldown_accuracy() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
@@ -922,7 +922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_account_key_bounded() {
+    async fn test_rate_limit_account_key_bounded() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -943,7 +943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_password_reset_independent_budget() {
+    async fn test_rate_limit_password_reset_independent_budget() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
@@ -967,7 +967,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_truncate_utf8_respects_char_boundaries() {
+    async fn test_truncate_utf8_respects_char_boundaries() {
         // Multi-byte unicode: 4-byte crab emoji 🦀
         let s = "a".repeat(254) + "🦀";
         let truncated = truncate_utf8(&s, 255);
@@ -986,7 +986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_rate_limit_unicode_email_does_not_panic() {
+    async fn test_rate_limit_unicode_email_does_not_panic() {
         let limiter = limiter();
         let unicode_email = format!("{}\u{1F980}@example.com", "u".repeat(254));
         assert!(limiter.check_account(&unicode_email).await.is_ok());
@@ -1009,7 +1009,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_occupied_key_admission_at_full_capacity() {
+    async fn test_occupied_key_admission_at_full_capacity() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_dual_key_rollback_accuracy_on_capacity_failure() {
+    async fn test_dual_key_rollback_accuracy_on_capacity_failure() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -1106,14 +1106,14 @@ mod tests {
     }
 
     #[tokio::test]
-    fn test_reclaim_preserves_explicit_duration_zero() {
+    async fn test_reclaim_preserves_explicit_duration_zero() {
         let limiter = limiter_with_capacity(RateLimitConfig::default(), 1);
         assert!(limiter.allow("a", 1, Duration::ZERO).await);
         assert!(limiter.allow("b", 1, Duration::ZERO).await);
     }
 
     #[tokio::test]
-    fn test_shared_ip_budget_across_login_and_password_reset() {
+    async fn test_shared_ip_budget_across_login_and_password_reset() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 2,
@@ -1154,7 +1154,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn totp_ip_limit_keys_are_bounded_and_disjoint() {
+    async fn totp_ip_limit_keys_are_bounded_and_disjoint() {
         let limiter = limiter();
         let totp = totp_test_config();
         assert!(
@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn totp_ip_limit_trips_at_configured_max() {
+    async fn totp_ip_limit_trips_at_configured_max() {
         let limiter = limiter();
         let totp = totp_test_config();
         for _ in 0..3 {
@@ -1215,7 +1215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn totp_user_limit_is_per_user_and_independent_of_ip() {
+    async fn totp_user_limit_is_per_user_and_independent_of_ip() {
         let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
@@ -1240,7 +1240,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn window_rejection_reports_its_own_remaining_time_after_the_key_is_reclaimed() {
+    async fn window_rejection_reports_its_own_remaining_time_after_the_key_is_reclaimed() {
         let limiter = limiter();
         let totp = totp_test_config();
         let ip = "198.51.100.13";
@@ -1271,7 +1271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn capacity_rejection_has_no_retry_after() {
+    async fn capacity_rejection_has_no_retry_after() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -1290,7 +1290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn totp_dimensions_do_not_consume_each_other() {
+    async fn totp_dimensions_do_not_consume_each_other() {
         let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
@@ -1318,7 +1318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn enrollment_limits_key_separately_from_verification() {
+    async fn enrollment_limits_key_separately_from_verification() {
         let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
@@ -1355,7 +1355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn confirmation_limits_key_separately_from_enrollment() {
+    async fn confirmation_limits_key_separately_from_enrollment() {
         let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
@@ -1404,7 +1404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn totp_limits_ignore_the_phase5_enabled_switch() {
+    async fn totp_limits_ignore_the_phase5_enabled_switch() {
         let limiter = limiter_with(RateLimitConfig {
             enabled: false,
             ..RateLimitConfig::default()

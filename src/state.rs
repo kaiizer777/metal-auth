@@ -226,24 +226,27 @@ impl AppState {
             pool.clone(),
             Arc::clone(&shared_config),
         ));
+        let shared_state_store = store.shared_state_store();
         let oauth_service = Arc::new(OAuthService::new(
             pool.clone(),
             shared_config,
             Arc::clone(&session_service),
             Arc::clone(&totp_service),
+            Arc::clone(&shared_state_store),
         )?);
-        let rate_limiter = Arc::new(RateLimiter::with_config(config.rate_limit.clone()));
-        if config.rate_limit.enabled {
-            match tokio::runtime::Handle::try_current() {
-                Ok(_) => {
-                    Arc::clone(&rate_limiter).start_cleanup_task(config.rate_limit.window());
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        event = "rate_limiter_cleanup_skipped",
-                        reason = "no_tokio_runtime",
-                    );
-                }
+        let rate_limiter = Arc::new(RateLimiter::with_config(
+            config.rate_limit.clone(),
+            shared_state_store,
+        ));
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => {
+                Arc::clone(&rate_limiter).start_cleanup_task(config.rate_limit.window());
+            }
+            Err(_) => {
+                tracing::warn!(
+                    event = "rate_limiter_cleanup_skipped",
+                    reason = "no_tokio_runtime",
+                );
             }
         }
 
@@ -363,17 +366,22 @@ mod tests {
     async fn app_state_initializes_session_service_and_rate_limiter() {
         let config = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state = AppState::with_configs_and_dispatcher(pool, config, None)
+        let mut state = AppState::with_configs_and_dispatcher(pool, config, None)
             .expect("valid AppState initialization");
 
         // Verify session_service is constructed and wired
         let _ = state.session_service.clone();
 
-        // Verify rate_limiter is constructed and can evaluate rate limits
+        // The lazy pool must not back rate-limit checks: swap in a fake-backed limiter.
+        state.rate_limiter = Arc::new(RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         assert!(
             state
                 .rate_limiter
                 .allow("test_key", 10, Duration::from_secs(60))
+                .await
         );
     }
 
@@ -383,14 +391,19 @@ mod tests {
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let handle =
             std::thread::spawn(move || AppState::with_configs_and_dispatcher(pool, config, None));
-        let state = handle
+        let mut state = handle
             .join()
             .expect("thread must not panic")
             .expect("valid AppState initialization");
+        state.rate_limiter = Arc::new(RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         assert!(
             state
                 .rate_limiter
                 .allow("sync_key", 5, Duration::from_secs(60))
+                .await
         );
     }
 

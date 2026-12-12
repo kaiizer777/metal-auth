@@ -14,8 +14,9 @@ use crate::{
             is_duplicate_key_error,
         },
         store::{
-            RateHitKind, RateHitOutcome, evaluate_rate_window, rate_row_expires_at,
-            remaining_cooldown_secs,
+            DualRateHitOutcome, RateHitKind, RateHitOutcome, RateHitRejection, RateHitSpec,
+            SharedTestClock, evaluate_rate_window, rate_row_expires_at, remaining_cooldown_secs,
+            test_clock_now,
         },
     },
     error::{AppError, DbError},
@@ -146,17 +147,245 @@ async fn find_window(db: &Database, key: &str) -> Result<Option<RateLimitWindowD
         .map_err(AppError::from)
 }
 
-async fn delete_expired_windows(db: &Database, now: DateTime<Utc>) -> Result<u64, AppError> {
+fn sample_now(clock: &SharedTestClock) -> DateTime<Utc> {
+    test_clock_now(clock).unwrap_or_else(Utc::now)
+}
+
+async fn delete_expired_windows(
+    db: &Database,
+    now: DateTime<Utc>,
+    excluded_keys: &[&str],
+) -> Result<u64, AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
-    let res = coll
-        .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })
-        .await
-        .map_err(AppError::from)?;
+    let filter = if excluded_keys.is_empty() {
+        doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } }
+    } else {
+        doc! {
+            "expires_at": { "$lte": BsonDateTime::from_chrono(now) },
+            "_id": { "$nin": excluded_keys },
+        }
+    };
+    let res = coll.delete_many(filter).await.map_err(AppError::from)?;
     Ok(res.deleted_count)
+}
+
+fn rejection_of(kind: RateHitKind) -> Option<RateHitRejection> {
+    match kind {
+        RateHitKind::Admitted => None,
+        RateHitKind::Exceeded(secs) => Some(RateHitRejection::Exceeded(secs)),
+        RateHitKind::Lockout(secs) => Some(RateHitRejection::Lockout(secs)),
+    }
+}
+
+/// Internal record of one admitted dual charge, for conditional rollback.
+/// Never crosses the trait boundary.
+struct DualChargeReceipt {
+    pre_charge: Option<RateLimitWindowDoc>,
+    post_version: i64,
+}
+
+enum DualCharge {
+    Admitted(DualChargeReceipt),
+    Rejected(RateHitRejection),
+}
+
+async fn rollback_charge(
+    db: &Database,
+    key: &str,
+    receipt: &DualChargeReceipt,
+) -> Result<(), AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    match &receipt.pre_charge {
+        None => {
+            coll.delete_one(doc! { "_id": key, "version": receipt.post_version })
+                .await
+                .map_err(AppError::from)?;
+        }
+        Some(pre_charge) => {
+            let Some(version) = receipt.post_version.checked_add(1) else {
+                return Ok(());
+            };
+            coll.update_one(
+                doc! { "_id": key, "version": receipt.post_version },
+                doc! {
+                    "$set": {
+                        "attempts": pre_charge.attempts.clone(),
+                        "locked_until": pre_charge.locked_until,
+                        "expires_at": pre_charge.expires_at,
+                        "version": version,
+                    }
+                },
+            )
+            .await
+            .map_err(AppError::from)?;
+        }
+    }
+    Ok(())
+}
+
+async fn charge_one(
+    db: &Database,
+    clock: &SharedTestClock,
+    key: &str,
+    spec: RateHitSpec,
+    max_entries: usize,
+    excluded_keys: [&str; 2],
+) -> Result<DualCharge, AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        match find_window(db, key).await? {
+            Some(existing) => {
+                let now_us = now_micros(sample_now(clock));
+                let stored_attempts = decode_attempts(&existing.attempts);
+                let stored_locked = existing.locked_until.map(bson_to_micros);
+                let eval = evaluate_rate_window(
+                    &stored_attempts,
+                    stored_locked,
+                    now_us,
+                    spec.window,
+                    spec.max_attempts,
+                    spec.cooldown,
+                );
+                if let Some(rejection) = rejection_of(eval.kind) {
+                    return Ok(DualCharge::Rejected(rejection));
+                }
+                let post_version = next_version(existing.version)?;
+                let update = doc! {
+                    "$set": {
+                        "attempts": encode_attempts(&eval.attempts)?,
+                        "locked_until": encode_locked_until(eval.locked_until)?,
+                        "expires_at": micros_to_bson(eval.expires_at)?,
+                        "version": post_version,
+                    }
+                };
+                let res = coll
+                    .update_one(doc! { "_id": key, "version": existing.version }, update)
+                    .await
+                    .map_err(AppError::from)?;
+                if res.matched_count == 1 {
+                    return Ok(DualCharge::Admitted(DualChargeReceipt {
+                        pre_charge: Some(existing),
+                        post_version,
+                    }));
+                }
+            }
+            None => {
+                let now = sample_now(clock);
+                let now_us = now_micros(now);
+                delete_expired_windows(db, now, &excluded_keys).await?;
+                if max_entries == 0 {
+                    return Ok(DualCharge::Rejected(RateHitRejection::CapacityExhausted));
+                }
+                let mut fence_misses: u32 = 0;
+                loop {
+                    let count = coll
+                        .count_documents(doc! {})
+                        .await
+                        .map_err(AppError::from)?;
+                    if i128::from(count) < i128::try_from(max_entries).unwrap_or(i128::MAX) {
+                        break;
+                    }
+                    let options = FindOneOptions::builder()
+                        .sort(doc! { "expires_at": 1, "_id": 1 })
+                        .build();
+                    let filter = doc! {
+                        "locked_until": { "$eq": bson::Bson::Null },
+                        "_id": { "$nin": [excluded_keys[0], excluded_keys[1]] },
+                    };
+                    let candidate = coll
+                        .find_one(filter)
+                        .with_options(options)
+                        .await
+                        .map_err(AppError::from)?;
+                    let Some(candidate) = candidate else {
+                        return Ok(DualCharge::Rejected(RateHitRejection::CapacityExhausted));
+                    };
+                    let delete_filter = doc! {
+                        "_id": candidate.key.as_str(),
+                        "version": candidate.version,
+                        "locked_until": { "$eq": bson::Bson::Null },
+                    };
+                    let res = coll
+                        .delete_one(delete_filter)
+                        .await
+                        .map_err(AppError::from)?;
+                    if res.deleted_count == 0 {
+                        fence_misses += 1;
+                        if fence_misses >= MAX_WRITE_ATTEMPTS {
+                            return Err(contention_error());
+                        }
+                        continue;
+                    }
+                }
+                let eval = evaluate_rate_window(
+                    &[],
+                    None,
+                    now_us,
+                    spec.window,
+                    spec.max_attempts,
+                    spec.cooldown,
+                );
+                if let Some(rejection) = rejection_of(eval.kind) {
+                    return Ok(DualCharge::Rejected(rejection));
+                }
+                let generation = new_generation();
+                let new_doc = RateLimitWindowDoc {
+                    key: key.to_owned(),
+                    attempts: encode_attempts(&eval.attempts)?,
+                    locked_until: encode_locked_until(eval.locked_until)?,
+                    expires_at: micros_to_bson(eval.expires_at)?,
+                    version: generation,
+                };
+                match coll.insert_one(&new_doc).await {
+                    Ok(_) => {
+                        return Ok(DualCharge::Admitted(DualChargeReceipt {
+                            pre_charge: None,
+                            post_version: generation,
+                        }));
+                    }
+                    Err(err) if is_duplicate_key_error(&err) => {}
+                    Err(err) => return Err(AppError::from(err)),
+                }
+            }
+        }
+    }
+    Err(contention_error())
+}
+
+pub async fn record_rate_hits_dual(
+    db: &Database,
+    clock: &SharedTestClock,
+    first_key: &str,
+    first: RateHitSpec,
+    second_key: &str,
+    second: RateHitSpec,
+    max_entries: usize,
+) -> Result<DualRateHitOutcome, AppError> {
+    let excluded_keys = [first_key, second_key];
+    let receipt = match charge_one(db, clock, first_key, first, max_entries, excluded_keys).await? {
+        DualCharge::Admitted(receipt) => receipt,
+        DualCharge::Rejected(rejection) => {
+            return Ok(DualRateHitOutcome::FirstRejected(rejection));
+        }
+    };
+    match charge_one(db, clock, second_key, second, max_entries, excluded_keys).await {
+        Ok(DualCharge::Admitted(_)) => Ok(DualRateHitOutcome::Admitted),
+        Ok(DualCharge::Rejected(rejection)) => {
+            // Conditional rollback only: a version miss means a concurrent
+            // writer owns the row now, and its charge must survive.
+            let _ = rollback_charge(db, first_key, &receipt).await;
+            Ok(DualRateHitOutcome::SecondRejected(rejection))
+        }
+        Err(err) => {
+            let _ = rollback_charge(db, first_key, &receipt).await;
+            Err(err)
+        }
+    }
 }
 
 pub async fn record_rate_hit(
     db: &Database,
+    clock: &SharedTestClock,
     key: &str,
     window: Duration,
     max_attempts: u32,
@@ -166,10 +395,9 @@ pub async fn record_rate_hit(
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
 
     for _ in 0..MAX_WRITE_ATTEMPTS {
-        let now = Utc::now();
-        let now_us = now_micros(now);
         match find_window(db, key).await? {
             Some(existing) => {
+                let now_us = now_micros(sample_now(clock));
                 let stored_attempts = decode_attempts(&existing.attempts);
                 let stored_locked = existing.locked_until.map(bson_to_micros);
                 let eval = evaluate_rate_window(
@@ -200,10 +428,12 @@ pub async fn record_rate_hit(
                 // Version miss: another writer won; re-read and retry.
             }
             None => {
+                let now = sample_now(clock);
+                let now_us = now_micros(now);
                 // New key: prune expired rows, then evict soonest-expiring
                 // unlocked rows while at capacity (never this key, never
                 // locked); refuse only when no evictable row remains.
-                delete_expired_windows(db, now).await?;
+                delete_expired_windows(db, now, &[]).await?;
                 if max_entries == 0 {
                     return Ok(RateHitOutcome::CapacityExhausted);
                 }
@@ -277,7 +507,12 @@ pub async fn record_rate_hit(
     Err(contention_error())
 }
 
-pub async fn pop_rate_attempt(db: &Database, key: &str, window: Duration) -> Result<(), AppError> {
+pub async fn pop_rate_attempt(
+    db: &Database,
+    clock: &SharedTestClock,
+    key: &str,
+    window: Duration,
+) -> Result<(), AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
 
     for _ in 0..MAX_WRITE_ATTEMPTS {
@@ -287,8 +522,12 @@ pub async fn pop_rate_attempt(db: &Database, key: &str, window: Duration) -> Res
         let mut attempts = decode_attempts(&existing.attempts);
         attempts.pop();
         let locked_until = existing.locked_until.map(bson_to_micros);
-        let expires_at =
-            rate_row_expires_at(&attempts, locked_until, now_micros(Utc::now()), window);
+        let expires_at = rate_row_expires_at(
+            &attempts,
+            locked_until,
+            now_micros(sample_now(clock)),
+            window,
+        );
         let update = doc! {
             "$set": {
                 "attempts": encode_attempts(&attempts)?,
@@ -318,20 +557,24 @@ pub async fn reset_rate_key(db: &Database, key: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub async fn remaining_cooldown(db: &Database, key: &str) -> Result<Option<u64>, AppError> {
+pub async fn remaining_cooldown(
+    db: &Database,
+    clock: &SharedTestClock,
+    key: &str,
+) -> Result<Option<u64>, AppError> {
     let Some(existing) = find_window(db, key).await? else {
         return Ok(None);
     };
     let locked_until = existing.locked_until.map(bson_to_micros);
     Ok(remaining_cooldown_secs(
         locked_until,
-        now_micros(Utc::now()),
+        now_micros(sample_now(clock)),
     ))
 }
 
-pub async fn prune_expired(db: &Database) -> Result<u64, AppError> {
-    let now = Utc::now();
-    let windows = delete_expired_windows(db, now).await?;
+pub async fn prune_expired(db: &Database, clock: &SharedTestClock) -> Result<u64, AppError> {
+    let now = sample_now(clock);
+    let windows = delete_expired_windows(db, now, &[]).await?;
     let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
     let res = coll
         .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })

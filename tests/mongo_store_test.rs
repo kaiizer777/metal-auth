@@ -82,13 +82,15 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
 }
 
 fn mongo_test_config(db_name: &str) -> Config {
-    let mut cfg = Config::default();
-    cfg.database_url = format!("mongodb://127.0.0.1:27017/{db_name}");
-    cfg.backend = DatabaseBackend::Mongodb;
-    cfg.mongo = Some(MongoConfig {
-        database_name: db_name.into(),
-        allow_non_transactional_standalone: false,
-    });
+    let cfg = Config {
+        database_url: format!("mongodb://127.0.0.1:27017/{db_name}"),
+        backend: DatabaseBackend::Mongodb,
+        mongo: Some(MongoConfig {
+            database_name: db_name.into(),
+            allow_non_transactional_standalone: false,
+        }),
+        ..Default::default()
+    };
     debug_assert!(cfg.validate().is_ok());
     cfg
 }

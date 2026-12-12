@@ -151,6 +151,7 @@ async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
     let _ = store.users().delete_user(user_two.id).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_postgres() {
     let Some(app) = common::setup_test_app().await else {

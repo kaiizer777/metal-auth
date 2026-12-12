@@ -297,6 +297,15 @@ pub(crate) fn dual_capacity_outcome(
     }
 }
 
+/// Cell holding a backend's test-clock override, if any.
+pub(crate) type SharedTestClock = Arc<std::sync::Mutex<Option<DateTime<Utc>>>>;
+
+/// The override instant in `clock`, if set.
+#[allow(dead_code)]
+pub(crate) fn test_clock_now(clock: &SharedTestClock) -> Option<DateTime<Utc>> {
+    clock.lock().ok().and_then(|guard| *guard)
+}
+
 /// Backend-agnostic shared state for rate limiting and OAuth state claims.
 ///
 /// Every backend re-samples time at its serialized write point (under the

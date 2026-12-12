@@ -5,8 +5,9 @@ use sqlx::{Executor, PgPool, Postgres};
 
 use crate::{
     db::store::{
-        RateHitKind, RateHitOutcome, evaluate_rate_window, rate_row_expires_at,
-        remaining_cooldown_secs,
+        DualRateHitOutcome, RateHitKind, RateHitOutcome, RateHitSpec, SharedTestClock,
+        dual_capacity_outcome, evaluate_rate_window, rate_row_expires_at, remaining_cooldown_secs,
+        test_clock_now,
     },
     error::{AppError, DbError},
 };
@@ -21,6 +22,84 @@ fn now_micros(now: DateTime<Utc>) -> i64 {
 
 fn micros_to_datetime(micros: i64) -> Result<DateTime<Utc>, AppError> {
     DateTime::from_timestamp_micros(micros).ok_or_else(stored_state_error)
+}
+
+async fn sample_now<'e, E>(executor: E, clock: &SharedTestClock) -> Result<DateTime<Utc>, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    if let Some(now) = test_clock_now(clock) {
+        return Ok(now);
+    }
+    sqlx::query_scalar::<Postgres, DateTime<Utc>>("SELECT clock_timestamp()")
+        .fetch_one(executor)
+        .await
+        .map_err(AppError::from)
+}
+
+fn provisional_now(clock: &SharedTestClock) -> DateTime<Utc> {
+    test_clock_now(clock).unwrap_or_else(Utc::now)
+}
+
+async fn delete_expired_windows_except_two<'e, E>(
+    executor: E,
+    now: DateTime<Utc>,
+    first_key: &str,
+    second_key: &str,
+) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let result = sqlx::query(
+        r#"
+        DELETE FROM rate_limit_windows
+        WHERE expires_at <= $1 AND key <> $2 AND key <> $3
+        "#,
+    )
+    .bind(now)
+    .bind(first_key)
+    .bind(second_key)
+    .execute(executor)
+    .await
+    .map_err(AppError::from)?;
+    Ok(result.rows_affected())
+}
+
+async fn evict_one_window<'e, E>(
+    executor: E,
+    first_key: &str,
+    second_key: Option<&str>,
+) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let deleted: u64 = sqlx::query(
+        r#"
+        DELETE FROM rate_limit_windows
+        WHERE key = (
+            SELECT key FROM rate_limit_windows
+            WHERE locked_until IS NULL AND key <> $1
+              AND ($2::text IS NULL OR key <> $2)
+            ORDER BY expires_at ASC, key ASC
+            LIMIT 1
+        ) AND locked_until IS NULL
+        "#,
+    )
+    .bind(first_key)
+    .bind(second_key)
+    .execute(executor)
+    .await
+    .map_err(AppError::from)?
+    .rows_affected();
+    Ok(deleted)
+}
+
+fn rejection_of(kind: RateHitKind) -> Option<crate::db::store::RateHitRejection> {
+    match kind {
+        RateHitKind::Admitted => None,
+        RateHitKind::Exceeded(secs) => Some(crate::db::store::RateHitRejection::Exceeded(secs)),
+        RateHitKind::Lockout(secs) => Some(crate::db::store::RateHitRejection::Lockout(secs)),
+    }
 }
 
 fn encode_attempts(attempts: &[i64]) -> serde_json::Value {
@@ -170,49 +249,33 @@ where
 
 pub async fn record_rate_hit(
     pool: &PgPool,
+    clock: &SharedTestClock,
     key: &str,
     window: Duration,
     max_attempts: u32,
     cooldown: Option<Duration>,
     max_entries: usize,
 ) -> Result<RateHitOutcome, AppError> {
-    let now = Utc::now();
-    let now_us = now_micros(now);
     let mut tx = pool.begin().await.map_err(AppError::from)?;
 
-    let newly_inserted = insert_placeholder(&mut *tx, key, now).await?;
+    let newly_inserted = insert_placeholder(&mut *tx, key, provisional_now(clock)).await?;
     let (attempts_json, locked_until_dt) = select_for_update(&mut *tx, key)
         .await?
         .ok_or_else(stored_state_error)?;
+    // Sampled after the row lock: a wait for the lock cannot backdate
+    // the attempt or shrink a lockout it trips.
+    let now = sample_now(&mut *tx, clock).await?;
+    let now_us = now_micros(now);
 
     if newly_inserted {
         delete_expired_windows(&mut *tx, now, Some(key)).await?;
-        // Count includes the placeholder row just inserted for `key`.
-        // Evict soonest-expiring unlocked rows (never `key`, never locked)
-        // while over cap; exhausted only if still over cap after that.
         loop {
             let count = count_windows(&mut *tx).await?;
             let cap = i128::try_from(max_entries).unwrap_or(i128::MAX);
             if i128::from(count) <= cap {
                 break;
             }
-            let deleted: u64 = sqlx::query(
-                r#"
-                DELETE FROM rate_limit_windows
-                WHERE key = (
-                    SELECT key FROM rate_limit_windows
-                    WHERE locked_until IS NULL AND key <> $1
-                    ORDER BY expires_at ASC, key ASC
-                    LIMIT 1
-                ) AND locked_until IS NULL
-                "#,
-            )
-            .bind(key)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?
-            .rows_affected();
-            if deleted == 0 {
+            if evict_one_window(&mut *tx, key, None).await? == 0 {
                 tx.rollback().await.map_err(AppError::from)?;
                 return Ok(RateHitOutcome::CapacityExhausted);
             }
@@ -256,13 +319,145 @@ pub async fn record_rate_hit(
     })
 }
 
-pub async fn pop_rate_attempt(pool: &PgPool, key: &str, window: Duration) -> Result<(), AppError> {
-    let now = Utc::now();
+pub async fn record_rate_hits_dual(
+    pool: &PgPool,
+    clock: &SharedTestClock,
+    first_key: &str,
+    first: RateHitSpec,
+    second_key: &str,
+    second: RateHitSpec,
+    max_entries: usize,
+) -> Result<DualRateHitOutcome, AppError> {
+    let equal_keys = first_key == second_key;
+    let mut tx = pool.begin().await.map_err(AppError::from)?;
+    let provisional = provisional_now(clock);
+
+    let (first_new, second_new, first_row, second_row);
+    if equal_keys {
+        first_new = insert_placeholder(&mut *tx, first_key, provisional).await?;
+        second_new = false;
+        let row = select_for_update(&mut *tx, first_key)
+            .await?
+            .ok_or_else(stored_state_error)?;
+        first_row = row.clone();
+        second_row = row;
+    } else {
+        // Sorted lock order: opposite-order duals cannot deadlock.
+        let order: [&str; 2] = if first_key < second_key {
+            [first_key, second_key]
+        } else {
+            [second_key, first_key]
+        };
+        let mut inserted = [false, false];
+        for (slot, key) in order.iter().enumerate() {
+            inserted[slot] = insert_placeholder(&mut *tx, key, provisional).await?;
+        }
+        let mut rows = [None, None];
+        for (slot, key) in order.iter().enumerate() {
+            rows[slot] = Some(
+                select_for_update(&mut *tx, key)
+                    .await?
+                    .ok_or_else(stored_state_error)?,
+            );
+        }
+        let first_slot = if order[0] == first_key { 0 } else { 1 };
+        first_new = inserted[first_slot];
+        second_new = inserted[1 - first_slot];
+        first_row = rows[first_slot].take().expect("selected first row");
+        second_row = rows[1 - first_slot].take().expect("selected second row");
+    }
+
+    let now = sample_now(&mut *tx, clock).await?;
+    let now_us = now_micros(now);
+
+    let (first_attempts_json, first_locked_dt) = first_row;
+    let first_stored = decode_attempts(first_attempts_json)?;
+    let first_locked = first_locked_dt.map(|dt| dt.timestamp_micros());
+    let eval_first = evaluate_rate_window(
+        &first_stored,
+        first_locked,
+        now_us,
+        first.window,
+        first.max_attempts,
+        first.cooldown,
+    );
+    if let Some(rejection) = rejection_of(eval_first.kind) {
+        tx.rollback().await.map_err(AppError::from)?;
+        return Ok(DualRateHitOutcome::FirstRejected(rejection));
+    }
+
+    let eval_second = if equal_keys {
+        evaluate_rate_window(
+            &eval_first.attempts,
+            eval_first.locked_until,
+            now_us,
+            second.window,
+            second.max_attempts,
+            second.cooldown,
+        )
+    } else {
+        let (second_attempts_json, second_locked_dt) = second_row;
+        let second_stored = decode_attempts(second_attempts_json)?;
+        let second_locked = second_locked_dt.map(|dt| dt.timestamp_micros());
+        evaluate_rate_window(
+            &second_stored,
+            second_locked,
+            now_us,
+            second.window,
+            second.max_attempts,
+            second.cooldown,
+        )
+    };
+    if let Some(rejection) = rejection_of(eval_second.kind) {
+        tx.rollback().await.map_err(AppError::from)?;
+        return Ok(DualRateHitOutcome::SecondRejected(rejection));
+    }
+
+    if first_new || second_new {
+        delete_expired_windows_except_two(&mut *tx, now, first_key, second_key).await?;
+        loop {
+            let count = count_windows(&mut *tx).await?;
+            let cap = i128::try_from(max_entries).unwrap_or(i128::MAX);
+            if i128::from(count) <= cap {
+                break;
+            }
+            if evict_one_window(&mut *tx, first_key, Some(second_key)).await? == 0 {
+                tx.rollback().await.map_err(AppError::from)?;
+                return Ok(dual_capacity_outcome(first_new, second_new, max_entries));
+            }
+        }
+    }
+
+    let write_window = |eval: &crate::db::store::RateWindowEvaluation| {
+        let locked_until = eval.locked_until.map(micros_to_datetime).transpose()?;
+        let expires_at = micros_to_datetime(eval.expires_at)?;
+        Ok::<_, AppError>((encode_attempts(&eval.attempts), locked_until, expires_at))
+    };
+    if equal_keys {
+        let (attempts, locked_until, expires_at) = write_window(&eval_second)?;
+        update_window(&mut *tx, first_key, attempts, locked_until, expires_at).await?;
+    } else {
+        let (attempts, locked_until, expires_at) = write_window(&eval_first)?;
+        update_window(&mut *tx, first_key, attempts, locked_until, expires_at).await?;
+        let (attempts, locked_until, expires_at) = write_window(&eval_second)?;
+        update_window(&mut *tx, second_key, attempts, locked_until, expires_at).await?;
+    }
+    tx.commit().await.map_err(AppError::from)?;
+    Ok(DualRateHitOutcome::Admitted)
+}
+
+pub async fn pop_rate_attempt(
+    pool: &PgPool,
+    clock: &SharedTestClock,
+    key: &str,
+    window: Duration,
+) -> Result<(), AppError> {
     let mut tx = pool.begin().await.map_err(AppError::from)?;
     let Some((attempts_json, locked_until_dt)) = select_for_update(&mut *tx, key).await? else {
         tx.rollback().await.map_err(AppError::from)?;
         return Ok(());
     };
+    let now = sample_now(&mut *tx, clock).await?;
 
     let mut attempts = decode_attempts(attempts_json)?;
     attempts.pop();
@@ -290,23 +485,27 @@ pub async fn reset_rate_key(pool: &PgPool, key: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub async fn remaining_cooldown(pool: &PgPool, key: &str) -> Result<Option<u64>, AppError> {
-    let now = Utc::now();
+pub async fn remaining_cooldown(
+    pool: &PgPool,
+    clock: &SharedTestClock,
+    key: &str,
+) -> Result<Option<u64>, AppError> {
     let locked_until: Option<Option<DateTime<Utc>>> =
         sqlx::query_scalar("SELECT locked_until FROM rate_limit_windows WHERE key = $1")
             .bind(key)
             .fetch_optional(pool)
             .await
             .map_err(AppError::from)?;
+    let now = sample_now(pool, clock).await?;
     Ok(match locked_until {
         Some(Some(dt)) => remaining_cooldown_secs(Some(dt.timestamp_micros()), now_micros(now)),
         _ => None,
     })
 }
 
-pub async fn prune_expired(pool: &PgPool) -> Result<u64, AppError> {
-    let now = Utc::now();
+pub async fn prune_expired(pool: &PgPool, clock: &SharedTestClock) -> Result<u64, AppError> {
     let mut tx = pool.begin().await.map_err(AppError::from)?;
+    let now = sample_now(&mut *tx, clock).await?;
     let windows = delete_expired_windows(&mut *tx, now, None).await?;
     let consumed = delete_expired_consumed(&mut *tx, now).await?;
     tx.commit().await.map_err(AppError::from)?;

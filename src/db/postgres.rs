@@ -14,8 +14,9 @@ use crate::{
             User, VerificationToken,
         },
         store::{
-            DatabaseStore, OAuthStore, OutboxStore, RateHitOutcome, SessionStore, SharedStateStore,
-            StoreTx, TokenStore, TotpStore, UserStore,
+            DatabaseStore, DualRateHitOutcome, OAuthStore, OutboxStore, RateHitOutcome,
+            RateHitSpec, SessionStore, SharedStateStore, SharedTestClock, StoreTx, TokenStore,
+            TotpStore, UserStore,
         },
     },
     error::AppError,
@@ -32,12 +33,16 @@ pub mod totp;
 #[derive(Clone, Debug)]
 pub struct PostgresStore {
     pool: PgPool,
+    shared_test_clock: SharedTestClock,
 }
 
 impl PostgresStore {
     /// Creates a new `PostgresStore` wrapping the provided [`PgPool`].
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            shared_test_clock: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     /// Returns a reference to the wrapped [`PgPool`].
@@ -337,6 +342,17 @@ impl TotpStore for PostgresStore {
 
 #[async_trait]
 impl SharedStateStore for PostgresStore {
+    fn now(&self) -> DateTime<Utc> {
+        crate::db::store::test_clock_now(&self.shared_test_clock).unwrap_or_else(Utc::now)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn set_test_now(&self, now: Option<DateTime<Utc>>) {
+        if let Ok(mut guard) = self.shared_test_clock.lock() {
+            *guard = now;
+        }
+    }
+
     async fn record_rate_hit(
         &self,
         key: &str,
@@ -345,11 +361,40 @@ impl SharedStateStore for PostgresStore {
         cooldown: Option<Duration>,
         max_entries: usize,
     ) -> Result<RateHitOutcome, AppError> {
-        shared::record_rate_hit(&self.pool, key, window, max_attempts, cooldown, max_entries).await
+        shared::record_rate_hit(
+            &self.pool,
+            &self.shared_test_clock,
+            key,
+            window,
+            max_attempts,
+            cooldown,
+            max_entries,
+        )
+        .await
+    }
+
+    async fn record_rate_hits_dual(
+        &self,
+        first_key: &str,
+        first: RateHitSpec,
+        second_key: &str,
+        second: RateHitSpec,
+        max_entries: usize,
+    ) -> Result<DualRateHitOutcome, AppError> {
+        shared::record_rate_hits_dual(
+            &self.pool,
+            &self.shared_test_clock,
+            first_key,
+            first,
+            second_key,
+            second,
+            max_entries,
+        )
+        .await
     }
 
     async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
-        shared::pop_rate_attempt(&self.pool, key, window).await
+        shared::pop_rate_attempt(&self.pool, &self.shared_test_clock, key, window).await
     }
 
     async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
@@ -357,11 +402,11 @@ impl SharedStateStore for PostgresStore {
     }
 
     async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
-        shared::remaining_cooldown(&self.pool, key).await
+        shared::remaining_cooldown(&self.pool, &self.shared_test_clock, key).await
     }
 
     async fn prune_expired(&self) -> Result<u64, AppError> {
-        shared::prune_expired(&self.pool).await
+        shared::prune_expired(&self.pool, &self.shared_test_clock).await
     }
 
     async fn claim_oauth_state(

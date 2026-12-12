@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -21,6 +27,15 @@ use crate::{
     },
     error::AppError,
 };
+
+/// Bound on the per-user TOTP GET_LOCK wait (server-side seconds).
+///
+/// An unbounded wait turns an off-runtime drop leak (connection returned to
+/// the pool still holding the session lock) into permanent per-user TOTP
+/// denial plus pool exhaustion. 30s is 6x the 5s per-operation acquire
+/// budget and covers DB jitter plus a short queue of serialized same-user
+/// attempts; in-lock sections contain only DB ops plus AES/HMAC.
+const TOTP_GET_LOCK_TIMEOUT_SECS: i64 = 30;
 
 pub mod auth;
 pub mod oauth;
@@ -102,6 +117,10 @@ impl UserStore for MySqlStore {
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError> {
         auth::delete_user(&self.pool, user_id).await
     }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        auth::get_password_hash_locked(&self.pool, user_id).await
+    }
 }
 
 #[async_trait]
@@ -175,6 +194,14 @@ impl SessionStore for MySqlStore {
 
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
         session::delete_expired_sessions(&self.pool).await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        session::get_session_locked(&self.pool, token_hash, user_id).await
     }
 }
 
@@ -376,6 +403,61 @@ impl TotpStore for MySqlStore {
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError> {
         totp::prune_used_codes(&self.pool, max_age).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        totp::is_totp_enabled_locked(&self.pool, user_id).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        totp::activate_pending_secret(&self.pool, user_id, encrypted_secret).await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        totp::consume_backup_code(&self.pool, user_id, matched_hash).await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        totp::delete_secret_and_used_codes(&mut tx, user_id).await?;
+        tx.commit().await.map_err(AppError::from)
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let recorded = totp::record_used_code_guarded(
+            &mut tx,
+            user_id,
+            code_hash,
+            used_at,
+            window_end,
+            prune_cutoff,
+        )
+        .await?;
+        tx.commit().await.map_err(AppError::from)?;
+        Ok(recorded)
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        totp::peek_two_factor_token(&self.pool, token_hash).await
+    }
 }
 
 #[async_trait]
@@ -507,13 +589,109 @@ impl DatabaseStore for MySqlStore {
 /// Transaction boundary wrapper for MySQL.
 pub struct MySqlTx {
     tx: Arc<Mutex<Option<Transaction<'static, MySql>>>>,
+    /// Names recorded before `GET_LOCK` is awaited, so a cancelled
+    /// acquisition still shows up for the drop-release pass. Membership
+    /// alone does not prove ownership.
+    totp_locks: Arc<Mutex<Vec<String>>>,
+    /// Names whose `GET_LOCK` returned 1 on this transaction. Only these
+    /// may short-circuit a repeat acquisition as already held.
+    totp_locks_confirmed: Arc<Mutex<Vec<String>>>,
+    active: AtomicBool,
 }
 
 impl MySqlTx {
     pub fn new(tx: Transaction<'static, MySql>) -> Self {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
+            totp_locks: Arc::new(Mutex::new(Vec::new())),
+            totp_locks_confirmed: Arc::new(Mutex::new(Vec::new())),
+            active: AtomicBool::new(true),
         }
+    }
+
+    async fn release_totp_locks_on(
+        tx: &mut Transaction<'static, MySql>,
+        names: &[String],
+    ) -> Result<(), AppError> {
+        for name in names {
+            sqlx::query("SELECT RELEASE_LOCK(?)")
+                .bind(name)
+                .execute(&mut **tx)
+                .await
+                .map_err(AppError::from)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a lock name may short-circuit, must be acquired, or proves a
+/// cancelled acquisition whose outcome is unknown to this transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum LockAcquire {
+    Confirmed,
+    Fresh,
+    PendingCancelled,
+}
+
+fn lock_acquire_decision(confirmed: bool, pending: bool) -> LockAcquire {
+    if confirmed {
+        LockAcquire::Confirmed
+    } else if pending {
+        LockAcquire::PendingCancelled
+    } else {
+        LockAcquire::Fresh
+    }
+}
+
+/// Whether a dropped tx still owes its connection a `RELEASE_LOCK` pass:
+/// never after a settled commit/rollback, and not when no lock is held.
+/// `held: None` (lock list contended at drop) releases conservatively —
+/// re-releasing an unheld name is a no-op.
+fn drop_release_pending(active: bool, held: Option<usize>) -> bool {
+    active && held != Some(0)
+}
+
+impl Drop for MySqlTx {
+    fn drop(&mut self) {
+        let was_active = self.active.swap(false, Ordering::SeqCst);
+        let held = self.totp_locks.try_lock().map(|held| held.len()).ok();
+        if !drop_release_pending(was_active, held) {
+            return;
+        }
+        // GET_LOCK is session-scoped: it survives rollback and returning
+        // the connection to the pool. A tx dropped without commit/rollback
+        // (cancel, panic) must release on its own connection before the
+        // connection is reused, so the release task owns the tx Arc —
+        // the connection cannot return to the pool ahead of it.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // Off-runtime drop: sqlx 0.9.1 pool return is synchronous, so
+            // this connection goes idle still holding GET_LOCK (the queued
+            // rollback does not release it) and no spawned release can run
+            // here. Surface it, never swallow it.
+            tracing::error!(
+                event = "totp_lock_release_skipped_no_runtime",
+                "MySqlTx dropped with held TOTP locks and no runtime handle; \
+                 session locks may leak on the pooled connection"
+            );
+            return;
+        };
+        let tx = Arc::clone(&self.tx);
+        let locks = Arc::clone(&self.totp_locks);
+        handle.spawn(async move {
+            let names: Vec<String> = locks.lock().await.clone();
+            if names.is_empty() {
+                return;
+            }
+            let mut guard = tx.lock().await;
+            if let Some(tx) = guard.as_mut() {
+                for name in &names {
+                    let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
+                        .bind(name)
+                        .execute(&mut **tx)
+                        .await;
+                }
+            }
+        });
     }
 }
 
@@ -553,6 +731,12 @@ impl UserStore for MySqlTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_user(&mut **tx, user_id).await
+    }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::get_password_hash_locked(&mut **tx, user_id).await
     }
 }
 
@@ -645,6 +829,16 @@ impl SessionStore for MySqlTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         session::delete_expired_sessions(&mut **tx).await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        session::get_session_locked(&mut **tx, token_hash, user_id).await
     }
 }
 
@@ -894,6 +1088,61 @@ impl TotpStore for MySqlTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         totp::prune_used_codes(&mut **tx, max_age).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::is_totp_enabled_locked(&mut **tx, user_id).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::activate_pending_secret(&mut **tx, user_id, encrypted_secret).await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::consume_backup_code(&mut **tx, user_id, matched_hash).await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::delete_secret_and_used_codes(tx, user_id).await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::record_used_code_guarded(tx, user_id, code_hash, used_at, window_end, prune_cutoff)
+            .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::peek_two_factor_token(&mut **tx, token_hash).await
+    }
 }
 
 #[async_trait]
@@ -922,17 +1171,120 @@ impl StoreTx for MySqlTx {
         self
     }
 
+    async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
+        // `metal-auth-totp-` + 36-char uuid fits MySQL's 64-char lock-name cap.
+        let name = format!("metal-auth-totp-{user_id}");
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        {
+            let confirmed = self.totp_locks_confirmed.lock().await.contains(&name);
+            let mut held = self.totp_locks.lock().await;
+            match lock_acquire_decision(confirmed, held.contains(&name)) {
+                LockAcquire::Confirmed => {
+                    // Session-scoped GET_LOCK is reentrant; one hold mirrors the
+                    // Postgres transaction lock taken for the same key.
+                    return Ok(());
+                }
+                LockAcquire::PendingCancelled => {
+                    // A previous acquisition on this transaction was cancelled
+                    // in flight: the name is recorded for cleanup but ownership
+                    // was never confirmed, and another session may still hold
+                    // the lock. Reject reuse instead of falsely succeeding;
+                    // the caller must roll this transaction back.
+                    return Err(AppError::Database(crate::db::DbError::new(
+                        "per-user TOTP lock acquisition was cancelled; transaction must be rolled back",
+                    )));
+                }
+                LockAcquire::Fresh => {}
+            }
+            // Record before awaiting GET_LOCK: cancelling that await drops
+            // this future before the cleanup below can run, and Drop must
+            // still see the name and release on this session. RELEASE_LOCK
+            // by a non-holder is a no-op, so a provably failed acquisition
+            // (error reply, or a result other than 1) removes the name
+            // again here instead of leaving a spurious pending release —
+            // or a false "already held" hit on a retry.
+            held.push(name.clone());
+        }
+        let acquired: Result<Option<i64>, sqlx::Error> =
+            sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
+                .bind(&name)
+                .bind(TOTP_GET_LOCK_TIMEOUT_SECS)
+                .fetch_optional(&mut **tx)
+                .await;
+        if !matches!(acquired, Ok(Some(1))) {
+            self.totp_locks.lock().await.retain(|held| held != &name);
+            return match acquired {
+                Err(err) => Err(AppError::from(err)),
+                _ => Err(AppError::Database(crate::db::DbError::new(
+                    "failed to acquire per-user TOTP lock",
+                ))),
+            };
+        }
+        self.totp_locks_confirmed.lock().await.push(name);
+        Ok(())
+    }
+
+    async fn now(&mut self) -> Result<DateTime<Utc>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        let stamp: Option<chrono::NaiveDateTime> = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(AppError::from)?;
+        stamp.map(|stamp| stamp.and_utc()).ok_or(AppError::Internal)
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), AppError> {
+        let names = self.totp_locks.lock().await.clone();
+        {
+            let mut guard = self.tx.lock().await;
+            if let Some(tx) = guard.as_mut() {
+                // End the transaction on this connection first. A rival
+                // unblocked by RELEASE_LOCK must only ever read committed
+                // state, so no release may precede a successful COMMIT.
+                // Manual-end failure: no release here, `active` stays true
+                // and the names stay recorded so Drop-release owns cleanup.
+                sqlx::query("COMMIT")
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(AppError::from)?;
+                // Release failure after a successful COMMIT: propagate with
+                // names still recorded so Drop retries harmlessly
+                // (RELEASE_LOCK by a non-holder is a no-op).
+                Self::release_totp_locks_on(tx, &names).await?;
+                self.totp_locks.lock().await.clear();
+                self.totp_locks_confirmed.lock().await.clear();
+            }
+        }
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
+            // Executor surrendered below: a failure or cancel from here must
+            // not make Drop re-release on a connection this tx no longer owns.
+            // The second COMMIT is a no-op in autocommit and keeps sqlx state valid.
+            self.active.store(false, Ordering::SeqCst);
             tx.commit().await.map_err(AppError::from)?;
         }
         Ok(())
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), AppError> {
+        let names = self.totp_locks.lock().await.clone();
+        {
+            let mut guard = self.tx.lock().await;
+            if let Some(tx) = guard.as_mut() {
+                sqlx::query("ROLLBACK")
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(AppError::from)?;
+                Self::release_totp_locks_on(tx, &names).await?;
+                self.totp_locks.lock().await.clear();
+                self.totp_locks_confirmed.lock().await.clear();
+            }
+        }
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
+            self.active.store(false, Ordering::SeqCst);
             tx.rollback().await.map_err(AppError::from)?;
         }
         Ok(())
@@ -1030,5 +1382,47 @@ mod tests {
     fn test_non_database_error_returns_false() {
         let err = sqlx::Error::RowNotFound;
         assert!(!is_mysql_duplicate_key_error(&err));
+    }
+
+    #[test]
+    fn dropped_active_tx_with_locks_releases_on_drop() {
+        assert!(drop_release_pending(true, Some(1)));
+    }
+
+    #[test]
+    fn settled_tx_skips_drop_release() {
+        assert!(!drop_release_pending(false, Some(1)));
+        assert!(!drop_release_pending(false, None));
+    }
+
+    #[test]
+    fn active_tx_without_locks_skips_drop_release() {
+        assert!(!drop_release_pending(true, Some(0)));
+    }
+
+    #[test]
+    fn contended_lock_list_releases_conservatively() {
+        assert!(drop_release_pending(true, None));
+    }
+
+    #[test]
+    fn confirmed_lock_short_circuits_reacquisition() {
+        assert_eq!(lock_acquire_decision(true, true), LockAcquire::Confirmed);
+        assert_eq!(lock_acquire_decision(true, false), LockAcquire::Confirmed);
+    }
+
+    #[test]
+    fn pending_unconfirmed_lock_rejects_reuse() {
+        // Recorded for cleanup but never confirmed: another transaction may
+        // still hold the lock, so a retry must not report success.
+        assert_eq!(
+            lock_acquire_decision(false, true),
+            LockAcquire::PendingCancelled
+        );
+    }
+
+    #[test]
+    fn unrecorded_lock_acquires_fresh() {
+        assert_eq!(lock_acquire_decision(false, false), LockAcquire::Fresh);
     }
 }

@@ -108,9 +108,12 @@ async fn setup_oauth_test_app(
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg.clone());
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
     let oauth_service = Arc::new(OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         session_service.clone(),
         Arc::clone(&app.state.totp_service),
@@ -217,7 +220,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
     // Assert zero records inserted in users or oauth_accounts
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&victim_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -225,7 +228,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
     let link_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE provider_user_id = $1")
             .bind("attacker-sub-999")
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(link_count, 0);
@@ -276,7 +279,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
     .bind(false) // UNVERIFIED local account
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -334,7 +337,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
         "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE id = $1",
     )
     .bind(victim_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(victim_row.password_hash, "victim_known_password_hash");
@@ -344,7 +347,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
     let link_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
             .bind(victim_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(link_count, 0);
@@ -378,7 +381,7 @@ async fn test_security_anti_enumeration_unusable_password() {
     .bind(true)
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1522,7 +1525,7 @@ async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejecte
             .expect("uuid user_id");
         let pw_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(uid)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
         assert_eq!(pw_hash, "$unusable$oauth$");
@@ -1532,7 +1535,7 @@ async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejecte
         .bind(uid)
         .bind(provider)
         .bind(email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
         assert_eq!(linked, 1, "provider={provider}");
@@ -1544,14 +1547,14 @@ async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejecte
 
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&fb_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(user_count, 0);
     let linked_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE email = $1")
             .bind(&fb_email)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(linked_count, 0);
@@ -1618,7 +1621,7 @@ async fn test_x_missing_and_unverified_email_aborts_before_db_touch() {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&unverified_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -1702,7 +1705,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
 
@@ -1716,7 +1719,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(sessions_after, sessions_before);
@@ -1736,7 +1739,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_redeemed: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(sessions_redeemed, sessions_before + 1);

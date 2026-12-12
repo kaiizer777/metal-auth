@@ -157,6 +157,7 @@ fn zero_max_connections_fails_validation() {
     ));
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn forwarded_header_is_ignored_until_a_proxy_hop_is_trusted() {
     use axum::{

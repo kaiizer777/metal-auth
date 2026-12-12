@@ -86,10 +86,13 @@ fn create_test_oauth_service(
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg);
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
 
     OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         session_service,
         Arc::clone(&app.state.totp_service),
@@ -113,7 +116,7 @@ async fn test_oauth_pre_hijacking_rejected_on_unverified_provider_email() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let victim_email = dynamic_email();
     let google_mock = Arc::new(MockOAuthProvider::new(
@@ -152,13 +155,13 @@ async fn test_oauth_pre_hijacking_rejected_on_unverified_provider_email() {
 
     // Verify zero database records created
     let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(user_count.0, 0);
 
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 0);
@@ -170,7 +173,7 @@ async fn test_oauth_pre_hijacking_collision_rejected_on_unverified_local_account
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let victim_email = dynamic_email();
     let local_user_id = Uuid::new_v4();
@@ -183,7 +186,7 @@ async fn test_oauth_pre_hijacking_collision_rejected_on_unverified_local_account
     .bind(&victim_email)
     .bind("argon2id$hashedpassword")
     .bind(false) // email_verified: false
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -224,7 +227,7 @@ async fn test_oauth_pre_hijacking_collision_rejected_on_unverified_local_account
 
     // Verify no oauth_account was linked
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 0);
@@ -236,7 +239,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let local_user_id = Uuid::new_v4();
@@ -249,7 +252,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
     .bind(&email)
     .bind("argon2id$hashedpassword")
     .bind(true) // email_verified: true
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -298,7 +301,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
 
     // Verify exactly 1 user and 1 oauth_account in DB
     let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(user_count.0, 1);
@@ -306,7 +309,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
     let link: (Uuid, String) = sqlx::query_as(
         "SELECT user_id, provider_user_id FROM oauth_accounts WHERE provider_id = 'google'",
     )
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(link.0, local_user_id);
@@ -339,7 +342,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
     assert_ne!(session.id, session2.id); // New session minted
 
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 1);
@@ -351,7 +354,7 @@ async fn test_oauth_auto_provisions_new_verified_user() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let google_mock = Arc::new(MockOAuthProvider::new(
@@ -400,7 +403,7 @@ async fn test_oauth_auto_provisions_new_verified_user() {
     let db_user: (String, bool, String) =
         sqlx::query_as("SELECT email, email_verified, password_hash FROM users WHERE id = $1")
             .bind(res.user.id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(db_user.0, email);
@@ -414,7 +417,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let google_mock = Arc::new(MockOAuthProvider::new(
         "google",
@@ -466,7 +469,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
     let sessions_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("count sessions");
     assert_eq!(sessions_before, 1, "the first login mints one session");
@@ -514,13 +517,13 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
     let persisted_snapshot: String =
         sqlx::query_scalar("SELECT credential_hash FROM two_factor_tokens WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("the OAuth mint must persist exactly one challenge row");
     let bound_credential: String =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("read the credential the login is bound to");
     assert_eq!(
@@ -535,7 +538,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
     let sessions_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("count sessions");
     assert_eq!(sessions_after, sessions_before, "no session may be created");
@@ -560,7 +563,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
     let sessions_redeemed: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("count sessions");
     assert_eq!(
@@ -576,7 +579,7 @@ async fn oauth_login_cannot_issue_a_session_while_an_activation_is_in_flight() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let google_mock = Arc::new(MockOAuthProvider::new(
         "google",
@@ -620,7 +623,7 @@ async fn oauth_login_cannot_issue_a_session_while_an_activation_is_in_flight() {
         .expect("enroll");
 
     // The activation is committed by `confirm_enrollment`, here held open to race the gate.
-    let mut activation = app.pool.begin().await.expect("activation transaction");
+    let mut activation = app.pool().begin().await.expect("activation transaction");
     sqlx::query(
         "UPDATE totp_secrets SET enabled = TRUE, updated_at = CURRENT_TIMESTAMP \
          WHERE user_id = $1",
@@ -633,7 +636,7 @@ async fn oauth_login_cannot_issue_a_session_while_an_activation_is_in_flight() {
     let sessions_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("count sessions");
 
@@ -675,7 +678,7 @@ async fn oauth_login_cannot_issue_a_session_while_an_activation_is_in_flight() {
     let sessions_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("count sessions");
     assert_eq!(sessions_after, sessions_before, "no session may be created");
@@ -687,7 +690,7 @@ async fn test_oauth_link_and_unlink_account_lifecycle() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -700,7 +703,7 @@ async fn test_oauth_link_and_unlink_account_lifecycle() {
     .bind(&email)
     .bind("$unusable$oauth$")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -772,7 +775,7 @@ async fn test_oauth_link_and_unlink_account_lifecycle() {
     sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(&password_hash)
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .unwrap();
 
@@ -793,7 +796,7 @@ async fn test_oauth_unusable_password_login_returns_invalid_credentials() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -807,7 +810,7 @@ async fn test_oauth_unusable_password_login_returns_invalid_credentials() {
     .bind(&email)
     .bind("$unusable$oauth$")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -842,7 +845,7 @@ async fn test_oauth_unusable_password_login_returns_invalid_credentials() {
     .bind(&email_empty_hash)
     .bind("")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -860,7 +863,7 @@ async fn test_oauth_email_normalization_on_provisioning() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let mixed_email = format!("MixedCase.{}@EXAMPLE.COM", Uuid::new_v4());
     let normalized_expected = mixed_email.trim().to_lowercase();
@@ -906,7 +909,7 @@ async fn test_oauth_email_normalization_on_provisioning() {
     // Verify database row has lowercased email
     let db_email: (String,) = sqlx::query_as("SELECT email FROM users WHERE id = $1")
         .bind(res.user.id)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(db_email.0, normalized_expected);
@@ -914,7 +917,7 @@ async fn test_oauth_email_normalization_on_provisioning() {
     let oauth_email: (String,) =
         sqlx::query_as("SELECT email FROM oauth_accounts WHERE user_id = $1")
             .bind(res.user.id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(oauth_email.0, normalized_expected);
@@ -931,7 +934,7 @@ async fn test_oauth_link_intent_in_callback_attaches_identity_without_session() 
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -944,7 +947,7 @@ async fn test_oauth_link_intent_in_callback_attaches_identity_without_session() 
     .bind(&email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -963,7 +966,10 @@ async fn test_oauth_link_intent_in_callback_attaches_identity_without_session() 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
     // 1. Initiate link flow with authenticated user_id
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1014,7 +1020,7 @@ async fn test_oauth_link_intent_in_callback_attaches_identity_without_session() 
         sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE user_id = $1 AND token_hash != $2")
             .bind(user_id)
             .bind(&session.token_hash)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -1029,7 +1035,7 @@ async fn link_callback_succeeds_without_500_after_commit() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1041,7 +1047,7 @@ async fn link_callback_succeeds_without_500_after_commit() {
     .bind(&email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1059,7 +1065,10 @@ async fn link_callback_succeeds_without_500_after_commit() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1104,7 +1113,7 @@ async fn link_callback_succeeds_without_500_after_commit() {
         "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = 'google'",
     )
     .bind(user_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(link_count.0, 1);
@@ -1116,7 +1125,7 @@ async fn link_callback_for_unknown_initiator_rejects_before_commit() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let missing_user_id = Uuid::new_v4();
     let google_mock = Arc::new(MockOAuthProvider::new(
@@ -1159,7 +1168,7 @@ async fn link_callback_for_unknown_initiator_rejects_before_commit() {
     );
 
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 0, "no link row may be committed");
@@ -1171,7 +1180,7 @@ async fn link_callback_revoked_session_rejected_before_commit() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1183,7 +1192,7 @@ async fn link_callback_revoked_session_rejected_before_commit() {
     .bind(&email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1201,7 +1210,10 @@ async fn link_callback_revoked_session_rejected_before_commit() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1241,7 +1253,7 @@ async fn link_callback_revoked_session_rejected_before_commit() {
     );
 
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 0, "no link row may be committed");
@@ -1255,7 +1267,7 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1267,7 +1279,7 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
     .bind(&email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1285,7 +1297,10 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1301,7 +1316,7 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
     let state_token = extract_state_from_url(&auth_url).to_string();
 
     // Stage the revocation in an open transaction: deleted but uncommitted.
-    let mut holder = app.pool.begin().await.expect("revoke txn");
+    let mut holder = app.pool().begin().await.expect("revoke txn");
     sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
         .bind(&session.token_hash)
         .execute(&mut *holder)
@@ -1337,7 +1352,7 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
     );
 
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 0, "no link row may be committed");
@@ -1351,7 +1366,7 @@ async fn link_callback_rejects_deleted_initiating_user() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1363,7 +1378,7 @@ async fn link_callback_rejects_deleted_initiating_user() {
     .bind(&email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1381,7 +1396,10 @@ async fn link_callback_rejects_deleted_initiating_user() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1398,7 +1416,7 @@ async fn link_callback_rejects_deleted_initiating_user() {
 
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("delete initiating user");
 
@@ -1420,7 +1438,7 @@ async fn link_callback_rejects_deleted_initiating_user() {
     );
 
     let link_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(link_count.0, 0, "no link row may be committed");
@@ -1435,7 +1453,7 @@ async fn link_callback_race_with_revoke_stays_legal() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1447,7 +1465,7 @@ async fn link_callback_race_with_revoke_stays_legal() {
     .bind(&email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1466,7 +1484,10 @@ async fn link_callback_race_with_revoke_stays_legal() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1497,7 +1518,7 @@ async fn link_callback_race_with_revoke_stays_legal() {
         .await
     });
 
-    let pool = app.pool.clone();
+    let pool = app.pool().clone();
     let token_hash = session.token_hash.clone();
     let revoker_barrier = Arc::clone(&barrier);
     let revoker = tokio::spawn(async move {
@@ -1521,13 +1542,13 @@ async fn link_callback_race_with_revoke_stays_legal() {
     let link_count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts WHERE provider_user_id = $1")
             .bind(&provider_sub)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     let session_count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
             .bind(&session.token_hash)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     // The revocation always commits, so the session row is always gone.
@@ -1550,7 +1571,7 @@ async fn test_unlink_disabled_provider_lockout_prevention() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1563,7 +1584,7 @@ async fn test_unlink_disabled_provider_lockout_prevention() {
     .bind(&email)
     .bind("$unusable$oauth$")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1581,7 +1602,7 @@ async fn test_unlink_disabled_provider_lockout_prevention() {
     .bind("github")
     .bind("gh-sub-1")
     .bind(&email)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1611,7 +1632,7 @@ async fn test_unlink_single_identity_lockout_prevention() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = Uuid::new_v4();
@@ -1624,7 +1645,7 @@ async fn test_unlink_single_identity_lockout_prevention() {
     .bind(&email)
     .bind("$unusable$oauth$")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1637,7 +1658,7 @@ async fn test_unlink_single_identity_lockout_prevention() {
     .bind("google")
     .bind("goog-sub-1")
     .bind(&email)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1669,7 +1690,7 @@ async fn insert_verified_user(app: &TestApp, email: &str, password_hash: &str) -
     .bind(email)
     .bind(password_hash)
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
     user_id
@@ -1679,7 +1700,7 @@ async fn link_count_for_identity(app: &TestApp, provider_user_id: &str) -> i64 {
     let count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts WHERE provider_user_id = $1")
             .bind(provider_user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     count.0
@@ -1713,7 +1734,9 @@ async fn wait_until_blocked_by(
     statement_prefix: &str,
     branch: &str,
 ) {
-    let pattern = format!("{statement_prefix}%");
+    // Store SQL is multi-line with leading whitespace, so match the statement
+    // anywhere in the backend's current query text, not only at its start.
+    let pattern = format!("%{statement_prefix}%");
     let deadline = Instant::now() + BLOCK_EVIDENCE_TIMEOUT;
     loop {
         let blocked: i64 = sqlx::query_scalar(
@@ -1758,7 +1781,7 @@ async fn unlink_unknown_provider_returns_not_found() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
@@ -1786,7 +1809,7 @@ async fn link_intent_without_session_hash_is_rejected() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
@@ -1832,7 +1855,7 @@ async fn link_race_same_user_converges() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
@@ -1853,7 +1876,7 @@ async fn link_race_same_user_converges() {
 
     // Stage the winning row uncommitted so the service's insert must wait and
     // lose to the unique constraint.
-    let mut holder = app.pool.begin().await.expect("holder txn");
+    let mut holder = app.pool().begin().await.expect("holder txn");
     sqlx::query(
         "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
     )
@@ -1885,7 +1908,7 @@ async fn link_race_same_user_converges() {
     // Hold the transaction open until the worker's insert is provably waiting
     // on it: only then does the unique violation decide the outcome.
     wait_until_blocked_by(
-        &app.pool,
+        app.pool(),
         blocker_pid,
         "INSERT INTO oauth_accounts",
         "link_race_same_user_converges",
@@ -1907,7 +1930,7 @@ async fn link_race_other_user_conflicts() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email_a = dynamic_email();
     let email_b = dynamic_email();
@@ -1928,7 +1951,7 @@ async fn link_race_other_user_conflicts() {
     ));
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let mut holder = app.pool.begin().await.expect("holder txn");
+    let mut holder = app.pool().begin().await.expect("holder txn");
     sqlx::query(
         "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
     )
@@ -1960,7 +1983,7 @@ async fn link_race_other_user_conflicts() {
     // The conflict must come from the post-rollback race resolution, not from
     // the pre-insert read, so wait until the insert is blocked on the rival.
     wait_until_blocked_by(
-        &app.pool,
+        app.pool(),
         blocker_pid,
         "INSERT INTO oauth_accounts",
         "link_race_other_user_conflicts",
@@ -1975,7 +1998,7 @@ async fn link_race_other_user_conflicts() {
     let owner: (Uuid,) =
         sqlx::query_as("SELECT user_id FROM oauth_accounts WHERE provider_user_id = $1")
             .bind(&provider_sub)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(owner.0, user_b);
@@ -1991,7 +2014,7 @@ async fn link_callback_rival_identity_race_conflicts() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email_a = dynamic_email();
     let email_b = dynamic_email();
@@ -2012,7 +2035,10 @@ async fn link_callback_rival_identity_race_conflicts() {
     ));
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_a, "cookie", None, None)
         .await
@@ -2027,7 +2053,7 @@ async fn link_callback_rival_identity_race_conflicts() {
         .expect("initiate link flow");
     let state_token = extract_state_from_url(&auth_url).to_string();
 
-    let mut holder = app.pool.begin().await.expect("holder txn");
+    let mut holder = app.pool().begin().await.expect("holder txn");
     sqlx::query(
         "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
     )
@@ -2059,7 +2085,7 @@ async fn link_callback_rival_identity_race_conflicts() {
     // lock gate below is the sole discriminator: a worker arriving after the
     // commit takes the pre-insert conflict path and proves nothing about the race.
     wait_until_blocked_by(
-        &app.pool,
+        app.pool(),
         blocker_pid,
         "INSERT INTO oauth_accounts",
         "link_callback_rival_identity_race_conflicts",
@@ -2079,7 +2105,7 @@ async fn link_callback_rival_identity_race_conflicts() {
     let rival_email: (String,) =
         sqlx::query_as("SELECT email FROM oauth_accounts WHERE provider_user_id = $1")
             .bind(&provider_sub)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -2091,7 +2117,7 @@ async fn link_callback_rival_identity_race_conflicts() {
     let linking_user_links: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
             .bind(user_a)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -2103,7 +2129,7 @@ async fn link_callback_rival_identity_race_conflicts() {
         sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE user_id = $1 AND token_hash != $2")
             .bind(user_a)
             .bind(&session.token_hash)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -2118,7 +2144,7 @@ async fn login_with_linked_identity_returns_owner_not_conflict() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let owner_email = dynamic_email();
     let owner_id = insert_verified_user(&app, &owner_email, "argon2id$somehash").await;
@@ -2134,7 +2160,7 @@ async fn login_with_linked_identity_returns_owner_not_conflict() {
     .bind("google")
     .bind(&provider_sub)
     .bind(&owner_email)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("seed owner link");
 
@@ -2184,7 +2210,7 @@ async fn authenticated_link_different_provider_account_conflicts() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
@@ -2197,7 +2223,7 @@ async fn authenticated_link_different_provider_account_conflicts() {
     .bind(user_id)
     .bind(&sub_a)
     .bind(&email)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -2247,7 +2273,7 @@ async fn authenticated_link_different_provider_account_conflicts() {
         "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = 'google'",
     )
     .bind(user_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(google_rows.0, 1);
@@ -2259,7 +2285,7 @@ async fn concurrent_link_same_identity_exactly_one_wins() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email_a = dynamic_email();
     let email_b = dynamic_email();
@@ -2310,7 +2336,7 @@ async fn concurrent_link_same_identity_exactly_one_wins() {
 
     // No provisioning happened on the link path: the two seeded users remain.
     let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(user_count.0, 2);
@@ -2322,7 +2348,7 @@ async fn login_different_provider_account_generic_failure() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
@@ -2335,7 +2361,7 @@ async fn login_different_provider_account_generic_failure() {
     .bind(user_id)
     .bind(&sub_a)
     .bind(&email)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -2379,12 +2405,12 @@ async fn login_different_provider_account_generic_failure() {
     assert_eq!(link_count_for_identity(&app, &sub_a).await, 1);
     assert_eq!(link_count_for_identity(&app, &sub_b).await, 0);
     let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(user_count.0, 1);
     let session_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(session_count.0, 0, "no session may be issued");
@@ -2403,7 +2429,7 @@ async fn login_adopts_identity_won_by_concurrent_insert() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let resolved_email = dynamic_email();
     let rival_email = dynamic_email();
@@ -2429,7 +2455,7 @@ async fn login_adopts_identity_won_by_concurrent_insert() {
 
     // The rival owns the identity but reports a different email, so the login
     // resolves to `resolved_id` and only the unique violation decides.
-    let mut holder = app.pool.begin().await.expect("holder txn");
+    let mut holder = app.pool().begin().await.expect("holder txn");
     sqlx::query(
         "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
     )
@@ -2457,7 +2483,7 @@ async fn login_adopts_identity_won_by_concurrent_insert() {
     });
 
     wait_until_blocked_by(
-        &app.pool,
+        app.pool(),
         blocker_pid,
         "INSERT INTO oauth_accounts",
         "login_adopts_identity_won_by_concurrent_insert",
@@ -2485,7 +2511,7 @@ async fn login_adopts_identity_won_by_concurrent_insert() {
     let resolved_links: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
             .bind(resolved_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -2494,7 +2520,7 @@ async fn login_adopts_identity_won_by_concurrent_insert() {
     );
 
     let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(user_count.0, 2, "no third user may be provisioned");
@@ -2509,7 +2535,7 @@ async fn login_adopts_user_won_by_concurrent_insert() {
     let Some(app) = setup_test_app().await else {
         return;
     };
-    truncate_tables(&app.pool).await.expect("truncate");
+    truncate_tables(app.pool()).await.expect("truncate");
 
     let email = dynamic_email();
     let provider_sub = format!("goog-login-user-race-{}", Uuid::new_v4());
@@ -2533,7 +2559,7 @@ async fn login_adopts_user_won_by_concurrent_insert() {
 
     // A concurrent flow has already staged the user for this email but not the
     // identity: the callback's user insert blocks, then loses to the index.
-    let mut holder = app.pool.begin().await.expect("holder txn");
+    let mut holder = app.pool().begin().await.expect("holder txn");
     sqlx::query(
         "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, $4)",
     )
@@ -2560,7 +2586,7 @@ async fn login_adopts_user_won_by_concurrent_insert() {
     });
 
     wait_until_blocked_by(
-        &app.pool,
+        app.pool(),
         blocker_pid,
         "INSERT INTO users",
         "login_adopts_user_won_by_concurrent_insert",
@@ -2584,7 +2610,7 @@ async fn login_adopts_user_won_by_concurrent_insert() {
     let users_for_email: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER($1)")
             .bind(&email)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(users_for_email.0, 1, "email must stay unique");

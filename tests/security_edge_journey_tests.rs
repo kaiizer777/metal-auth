@@ -61,7 +61,7 @@ async fn test_journey_duplicate_registration_anti_enumeration() {
     let user_id = verification_calls[0].user_id;
 
     // Initial database count check
-    let count_after_first = count_users_by_email(&app.pool, &email)
+    let count_after_first = count_users_by_email(app.pool(), &email)
         .await
         .expect("count users by email query");
     assert_eq!(
@@ -69,7 +69,7 @@ async fn test_journey_duplicate_registration_anti_enumeration() {
         "exactly 1 user row must exist after first signup"
     );
 
-    let token_count_first = count_verification_tokens_for_user(&app.pool, user_id)
+    let token_count_first = count_verification_tokens_for_user(app.pool(), user_id)
         .await
         .expect("count verification tokens query");
     assert_eq!(
@@ -108,7 +108,7 @@ async fn test_journey_duplicate_registration_anti_enumeration() {
     );
 
     // Database must strictly maintain 1 user row
-    let count_after_second = count_users_by_email(&app.pool, &email)
+    let count_after_second = count_users_by_email(app.pool(), &email)
         .await
         .expect("count users by email query");
     assert_eq!(
@@ -117,7 +117,7 @@ async fn test_journey_duplicate_registration_anti_enumeration() {
     );
 
     // Database verification tokens table must strictly maintain 1 token
-    let token_count_second = count_verification_tokens_for_user(&app.pool, user_id)
+    let token_count_second = count_verification_tokens_for_user(app.pool(), user_id)
         .await
         .expect("count verification tokens query");
     assert_eq!(
@@ -298,7 +298,7 @@ async fn test_journey_concurrent_registration_race_condition() {
     }
 
     // Exactly 1 user row must be in the database for that email
-    let user_count = count_users_by_email(&app.pool, &target_email)
+    let user_count = count_users_by_email(app.pool(), &target_email)
         .await
         .expect("count users by email query");
     assert_eq!(
@@ -325,7 +325,7 @@ async fn test_journey_concurrent_registration_race_condition() {
     let user_id = verification_calls[0].user_id;
 
     // Exactly 1 verification token must be persisted in database
-    let token_count = count_verification_tokens_for_user(&app.pool, user_id)
+    let token_count = count_verification_tokens_for_user(app.pool(), user_id)
         .await
         .expect("count verification tokens query");
     assert_eq!(
@@ -383,7 +383,9 @@ async fn test_journey_case_insensitive_email_uniqueness() {
 
     // Verify DB stored normalized lowercase email and exactly 1 user exists
     assert_eq!(
-        count_users_by_email(&app.pool, &lower_email).await.unwrap(),
+        count_users_by_email(app.pool(), &lower_email)
+            .await
+            .unwrap(),
         1
     );
 
@@ -427,7 +429,9 @@ async fn test_journey_case_insensitive_email_uniqueness() {
 
     // Database must still have only 1 user
     assert_eq!(
-        count_users_by_email(&app.pool, &lower_email).await.unwrap(),
+        count_users_by_email(app.pool(), &lower_email)
+            .await
+            .unwrap(),
         1
     );
 

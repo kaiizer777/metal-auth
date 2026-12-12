@@ -160,16 +160,23 @@ pub fn create_router(state: AppState) -> Result<Router, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use crate::config::Config;
+    #[cfg(feature = "postgres")]
     use crate::error::ConfigError;
+    #[cfg(feature = "postgres")]
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode},
     };
+    #[cfg(feature = "postgres")]
     use sqlx::PgPool;
+    #[cfg(feature = "postgres")]
     use std::sync::Arc;
+    #[cfg(feature = "postgres")]
     use tower::Service;
 
+    #[cfg(feature = "postgres")]
     fn valid_config() -> Config {
         Config {
             database_url: "postgres://localhost/test".into(),
@@ -210,12 +217,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     fn state_with_config(cfg: Config) -> AppState {
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         AppState::with_configs_and_dispatcher(pool, cfg, None).expect("valid test AppState")
     }
 
     /// Returns the reported `reason`, asserting the failure names the TOTP key setting.
+    #[cfg(feature = "postgres")]
     fn totp_key_error_reason<T>(result: Result<T, AppError>) -> &'static str {
         match result {
             Ok(_) => panic!("a config without a usable TOTP key must not build a router"),
@@ -228,6 +237,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_create_router_construction() {
         let cfg = valid_config();
 
@@ -237,6 +247,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn create_router_rejects_absent_totp_encryption_key() {
         let cfg = Config {
             totp: crate::config::TotpConfig::default(),
@@ -250,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
     fn require_totp_key_rejects_blank_key() {
         let cfg = Config {
             totp: crate::config::TotpConfig {
@@ -266,6 +278,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_with_app_state_rejects_absent_totp_encryption_key() {
         let cfg = Config {
             totp: crate::config::TotpConfig::default(),
@@ -280,6 +293,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     fn handler_state_with_config(cfg: Config) -> crate::handler::auth::AuthHandlerState {
         let state = state_with_config(cfg);
         crate::handler::auth::AuthHandlerState {
@@ -292,6 +306,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_with_state_rejects_absent_totp_encryption_key() {
         let cfg = Config {
             totp: crate::config::TotpConfig::default(),
@@ -307,6 +322,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_with_state_rejects_a_handler_state_without_config() {
         let mut handler = handler_state_with_config(valid_config());
         handler.config = None;
@@ -318,6 +334,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_with_state_serves_a_keyed_config() {
         let mut router =
             crate::handler::auth::routes_with_state(handler_state_with_config(valid_config()))
@@ -334,6 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn totp_routes_rejects_absent_totp_encryption_key() {
         let cfg = Config {
             totp: crate::config::TotpConfig::default(),
@@ -347,6 +365,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn totp_routes_serves_a_keyed_config() {
         let mut router = crate::handler::totp::routes(state_with_config(valid_config()))
             .expect("keyed config builds the totp router");
@@ -362,6 +381,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_router_fallback_returns_not_found_envelope() {
         let cfg = Config {
             allowed_origins: vec![],
@@ -385,6 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_create_router_mounts_session_routes_with_require_auth() {
         let cfg = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -503,6 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_session_mutating_routes_require_auth() {
         let cfg = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -520,6 +542,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_oauth_routes_mounted_under_auth_and_api_auth() {
         let cfg = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -559,6 +582,7 @@ mod tests {
     // wrong key or a missing extension collapses every peer into one bucket and this fails;
     // `MockConnectInfo` is deliberately not used for the same reason.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn router_keys_rate_limits_by_the_connect_info_peer() {
         let cfg = Config {
             rate_limit: crate::config::RateLimitConfig {

@@ -2925,8 +2925,10 @@ async fn test_rotate_session_rejects_expired_session() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3013,8 +3015,10 @@ async fn test_touch_session_rejects_expired_session() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3057,8 +3061,10 @@ async fn test_rotate_session_success_lifecycle() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3108,8 +3114,10 @@ async fn test_invalidate_all_user_sessions_spec_contract() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3152,8 +3160,10 @@ async fn test_invalidate_all_user_sessions_waits_on_user_row() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("revoke48_{}@example.com", user_id);
@@ -3193,7 +3203,7 @@ async fn test_invalidate_all_user_sessions_waits_on_user_row() {
     let deadline = Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'SELECT id FROM users%FOR NO KEY UPDATE' AND datname = current_database() AND wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))",
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'SELECT password_hash FROM users%FOR NO KEY UPDATE' AND datname = current_database() AND wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))",
         )
         .bind(guard_pid)
         .fetch_one(&ctx.pool)

@@ -14,11 +14,11 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
+    db::StoreTx,
     error::AppError,
     handler::{
         PeerAddr,
@@ -491,77 +491,106 @@ async fn redeem_challenge(
         .is_some_and(|value| value.eq_ignore_ascii_case("bearer"));
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
-    let mut transaction = match state.pool.begin().await {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            tracing::error!(error = %error, "failed to begin challenge redemption");
-            return service_error_response(AppError::from(error));
-        }
+    enum FactorClone {
+        Code(String),
+        Backup(String),
+    }
+    let factor_owned = match factor {
+        PresentedFactor::TotpCode(code) => FactorClone::Code(code.to_owned()),
+        PresentedFactor::BackupCode(matched_hash) => FactorClone::Backup(matched_hash),
     };
+    let challenge_token_owned = challenge_token.to_owned();
 
-    let factor_use = match factor {
-        PresentedFactor::TotpCode(code) => {
-            state
+    // Whole redemption retries on transient write conflict: the aborted tx
+    // rolls back spend + consume, so a retry re-spends cleanly.
+    let redeemed = crate::db::with_write_conflict_retry(|| {
+        let factor_owned = match &factor_owned {
+            FactorClone::Code(code) => FactorClone::Code(code.clone()),
+            FactorClone::Backup(matched_hash) => FactorClone::Backup(matched_hash.clone()),
+        };
+        let challenge_token = challenge_token_owned.clone();
+        async move {
+            let mut transaction = match state.store().begin().await {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to begin challenge redemption");
+                    return Err(error);
+                }
+            };
+
+            let factor_use = match &factor_owned {
+                FactorClone::Code(code) => {
+                    state
+                        .totp_service
+                        .verify_and_record_totp(&mut *transaction, user_id, code)
+                        .await
+                }
+                FactorClone::Backup(matched_hash) => {
+                    state
+                        .totp_service
+                        .consume_backup_code(&mut *transaction, user_id, matched_hash)
+                        .await
+                }
+            };
+            if let Err(error) = factor_use {
+                let _ = transaction.rollback().await;
+                return Err(error);
+            }
+
+            let credential_snapshot = match state
                 .totp_service
-                .verify_and_record_totp(&mut transaction, user_id, code)
+                .consume_two_factor_token_in(&mut *transaction, &challenge_token)
                 .await
-        }
-        PresentedFactor::BackupCode(matched_hash) => {
-            state
-                .totp_service
-                .consume_backup_code(&mut transaction, user_id, &matched_hash)
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+
+            // The snapshot the challenge was minted against must still be the live credential.
+            // A reset that committed after the mint purges the challenge row, so this catches what
+            // a fresh read could not: the challenge was authorized by a credential that no longer
+            // exists. A reset committing *now* waits for the user row lock taken here.
+            if let Err(error) =
+                ensure_credential_matches(&mut *transaction, user_id, &credential_snapshot).await
+            {
+                let _ = transaction.rollback().await;
+                return Err(error);
+            }
+
+            let created = match state
+                .session_service
+                .create_session_in(
+                    &mut *transaction,
+                    user_id,
+                    Some(&credential_snapshot),
+                    session_type,
+                )
                 .await
+            {
+                Ok(created) => created,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+
+            if let Err(error) = transaction.commit().await {
+                tracing::error!(error = %error, "failed to commit challenge redemption");
+                return Err(error);
+            }
+
+            Ok(created)
         }
+    })
+    .await;
+
+    let (session, raw_id) = match redeemed {
+        Ok(created) => created,
+        Err(error) => return service_error_response(error),
     };
-    if let Err(error) = factor_use {
-        let _ = transaction.rollback().await;
-        return service_error_response(error);
-    }
-
-    let credential_snapshot = match state
-        .totp_service
-        .consume_two_factor_token_in(&mut transaction, challenge_token)
-        .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return service_error_response(error);
-        }
-    };
-
-    // The snapshot the challenge was minted against must still be the live credential.
-    // A reset that committed after the mint purges the challenge row, so this catches what
-    // a fresh read could not: the challenge was authorized by a credential that no longer
-    // exists. A reset committing *now* waits for the user row lock taken here.
-    if let Err(error) =
-        ensure_credential_matches(&mut transaction, user_id, &credential_snapshot).await
-    {
-        let _ = transaction.rollback().await;
-        return service_error_response(error);
-    }
-
-    let (session, raw_id) = match state
-        .session_service
-        .create_session_in(
-            &mut transaction,
-            user_id,
-            Some(&credential_snapshot),
-            session_type,
-        )
-        .await
-    {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return service_error_response(error);
-        }
-    };
-
-    if let Err(error) = transaction.commit().await {
-        tracing::error!(error = %error, "failed to commit challenge redemption");
-        return service_error_response(AppError::from(error));
-    }
 
     tracing::info!(
         target: "security_event",
@@ -612,16 +641,14 @@ async fn redeem_challenge(
 /// different-length value is rejected without reaching `ct_eq`, exactly as
 /// `create_session_in` does it. The stored PHC string never leaves this function.
 async fn ensure_credential_matches(
-    transaction: &mut PgConnection,
+    transaction: &mut dyn StoreTx,
     user_id: Uuid,
     snapshot: &str,
 ) -> Result<(), AppError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(AppError::from)?;
+    let current = transaction
+        .users()
+        .get_password_hash_locked(user_id)
+        .await?;
     let matches = match current {
         Some(ref stored) if stored.len() == snapshot.len() => {
             stored.as_bytes().ct_eq(snapshot.as_bytes()).into()

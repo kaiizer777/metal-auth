@@ -36,7 +36,7 @@ async fn session_mint_does_not_wait_on_a_foreign_key_key_share_holder() {
         eprintln!("SKIP: DB-backed tests need DATABASE_URL");
         return;
     };
-    let pool = &app.pool;
+    let pool = app.pool();
     let user_id = seed_user(pool).await;
     let sessions = Arc::clone(&app.state.session_service);
 
@@ -81,7 +81,7 @@ async fn session_mint_still_serializes_with_a_user_row_writer() {
         eprintln!("SKIP: DB-backed tests need DATABASE_URL");
         return;
     };
-    let pool = &app.pool;
+    let pool = app.pool();
     let user_id = seed_user(pool).await;
     let sessions = Arc::clone(&app.state.session_service);
 

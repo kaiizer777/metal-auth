@@ -31,7 +31,7 @@ async fn enroll_rejects_unverified_email() {
     let session = login(&app, &email, &password).await;
     sqlx::query("UPDATE users SET email_verified = false WHERE email = $1")
         .bind(&email)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("unverify email");
 
@@ -51,12 +51,12 @@ async fn enroll_rejects_unverified_email() {
 
     let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(&email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("user row");
     let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM totp_secrets WHERE user_id = $1")
         .bind(user_id)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("totp secrets count");
     assert_eq!(
@@ -765,11 +765,11 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let token = challenge(&app, &email, &password).await;
     let code = totp_code(&secret);
 
-    let injection = reject_session_inserts_for(&app.pool, user_id).await;
+    let injection = reject_session_inserts_for(app.pool(), user_id).await;
     let failed = app
         .post_json(
             "/auth/totp/verify",
@@ -785,12 +785,12 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
         failed.body_str
     );
     assert_eq!(
-        used_code_rows(&app.pool, user_id).await,
+        used_code_rows(app.pool(), user_id).await,
         0,
         "the replay row must roll back with the failed session"
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         1,
         "the failed redemption must not commit a session"
     );
@@ -1085,11 +1085,11 @@ async fn failed_session_issue_leaves_the_backup_code_unspent() {
 
     let (email, password, _secret, backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let code = backup_codes[0].clone();
     let token = challenge(&app, &email, &password).await;
 
-    let injection = reject_session_inserts_for(&app.pool, user_id).await;
+    let injection = reject_session_inserts_for(app.pool(), user_id).await;
     let failed = app
         .post_json(
             "/auth/totp/backup",
@@ -1105,12 +1105,12 @@ async fn failed_session_issue_leaves_the_backup_code_unspent() {
         failed.body_str
     );
     assert_eq!(
-        stored_backup_code_count(&app.pool, user_id).await,
+        stored_backup_code_count(app.pool(), user_id).await,
         10,
         "a single-use code must never be spent without a session"
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         1,
         "the failed redemption must not commit a session"
     );
@@ -1233,12 +1233,12 @@ async fn disable_rejects_wrong_totp_code() {
 
     let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(&email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("user row");
     let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM totp_secrets WHERE user_id = $1")
         .bind(user_id)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("totp secrets count");
     assert_eq!(secrets, 1, "a rejected code must leave 2FA enabled");
@@ -1262,10 +1262,10 @@ async fn login_without_a_mintable_challenge_reports_authentication_unavailable()
 
     let (email, password, _secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
-    let injection = reject_challenge_inserts_for(&app.pool, user_id).await;
+    let injection = reject_challenge_inserts_for(app.pool(), user_id).await;
     let refused = app
         .post_json(
             "/auth/login",
@@ -1286,7 +1286,7 @@ async fn login_without_a_mintable_challenge_reports_authentication_unavailable()
         "a refused challenge must not carry a session cookie"
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "the refused login must not mint a session"
     );
@@ -1341,12 +1341,12 @@ async fn password_disable_does_not_deadlock_with_the_login_gate() {
         enabled_user(&app, &dynamic_ip()).await;
     let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(&email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("user row");
 
     // T1: the login gate's order — factor row `FOR SHARE`, then the users row.
-    let pool = app.pool.clone();
+    let pool = app.pool().clone();
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<i32>();
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let gate = tokio::spawn(async move {
@@ -1388,7 +1388,7 @@ async fn password_disable_does_not_deadlock_with_the_login_gate() {
 
     // Password verification runs before the disable opens its transaction, so elapsed time
     // proves nothing: wait for it to hold the advisory lock and block on the gate's row lock.
-    let parked = disable_parked_on_the_gate_lock(&app.pool, user_id, gate_pid).await;
+    let parked = disable_parked_on_the_gate_lock(app.pool(), user_id, gate_pid).await;
     assert!(
         !disable.is_finished(),
         "the disable must wait on the factor row the gate holds"
@@ -1397,7 +1397,7 @@ async fn password_disable_does_not_deadlock_with_the_login_gate() {
     // first the parked disable already holds it.
     let users_row_free = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT")
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 
     go_tx.send(()).expect("release the gate");
@@ -1425,7 +1425,7 @@ async fn password_disable_does_not_deadlock_with_the_login_gate() {
         "body: {}",
         response.body_str
     );
-    assert!(!totp_enabled(&app.pool, user_id).await);
+    assert!(!totp_enabled(app.pool(), user_id).await);
 }
 
 #[tokio::test]
@@ -1468,7 +1468,7 @@ async fn disable_rejects_a_code_spent_on_the_login_leg() {
     };
 
     let (email, password, secret, _backup_codes, session) = enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let code = totp_code(&secret);
 
     // A sniffed code buys one login; it must not also remove the second factor.
@@ -1500,7 +1500,7 @@ async fn disable_rejects_a_code_spent_on_the_login_leg() {
     );
     assert_eq!(disable.error_code(), Some(ErrorCode::TotpCodeReplayed));
     assert!(
-        totp_enabled(&app.pool, user_id).await,
+        totp_enabled(app.pool(), user_id).await,
         "a code already spent at login must not disable the factor"
     );
 }
@@ -1519,10 +1519,10 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
 
     let (email, _password, secret, _backup_codes, session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let code = totp_code(&secret);
 
-    let injection = reject_factor_deletes_for(&app.pool, user_id).await;
+    let injection = reject_factor_deletes_for(app.pool(), user_id).await;
     let failed = app
         .dispatch(session_request(
             &app,
@@ -1542,11 +1542,11 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
         failed.body_str
     );
     assert!(
-        totp_enabled(&app.pool, user_id).await,
+        totp_enabled(app.pool(), user_id).await,
         "a rolled-back disable must leave the factor enabled"
     );
     assert_eq!(
-        used_code_rows(&app.pool, user_id).await,
+        used_code_rows(app.pool(), user_id).await,
         0,
         "the proof's replay row must roll back with the failed disable"
     );
@@ -1567,7 +1567,7 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
         "a rolled-back disable must not report the still-valid code as replayed: {}",
         retry.body_str
     );
-    assert!(!totp_enabled(&app.pool, user_id).await);
+    assert!(!totp_enabled(app.pool(), user_id).await);
 }
 
 // ─── Failure injection ───────────────────────────────────────────────────────
@@ -1581,14 +1581,14 @@ async fn cleanup_gives_up_at_the_lock_timeout_and_the_guard_retries() {
         return;
     };
 
-    let injection = reject_factor_deletes_for(&app.pool, Uuid::new_v4()).await;
-    let mut blocker = app.pool.begin().await.expect("blocking transaction");
+    let injection = reject_factor_deletes_for(app.pool(), Uuid::new_v4()).await;
+    let mut blocker = app.pool().begin().await.expect("blocking transaction");
     sqlx::query("LOCK TABLE totp_secrets IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *blocker)
         .await
         .expect("hold the table");
 
-    let mut connection = app.pool.acquire().await.expect("cleanup connection");
+    let mut connection = app.pool().acquire().await.expect("cleanup connection");
     let started = std::time::Instant::now();
     let blocked = drop_injection(&mut connection, injection.drop_statements()).await;
     let elapsed = started.elapsed();
@@ -1610,7 +1610,7 @@ async fn cleanup_gives_up_at_the_lock_timeout_and_the_guard_retries() {
 
     let triggers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_trigger WHERE tgname = $1")
         .bind(SECRET_DELETE.name)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("count triggers");
     assert_eq!(triggers, 0, "the retry must remove the trigger");
@@ -1626,9 +1626,11 @@ async fn injected_trigger_is_removed_when_an_assertion_panics() {
 
     let (email, _password, _secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
 
-    let armed = std::sync::Mutex::new(Some(reject_challenge_inserts_for(&app.pool, user_id).await));
+    let armed = std::sync::Mutex::new(Some(
+        reject_challenge_inserts_for(app.pool(), user_id).await,
+    ));
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _injection = armed.lock().expect("injection slot").take().expect("armed");
         panic!("simulated assertion failure");
@@ -1637,7 +1639,7 @@ async fn injected_trigger_is_removed_when_an_assertion_panics() {
 
     let triggers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_trigger WHERE tgname = $1")
         .bind(CHALLENGE_INSERT.name)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("count triggers");
     assert_eq!(
@@ -1646,7 +1648,7 @@ async fn injected_trigger_is_removed_when_an_assertion_panics() {
     );
 
     // A later test installs the same name: it must not collide with a leftover.
-    reject_challenge_inserts_for(&app.pool, user_id)
+    reject_challenge_inserts_for(app.pool(), user_id)
         .await
         .disarm()
         .await;

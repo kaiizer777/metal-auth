@@ -90,6 +90,29 @@ fn budget_elapsed(budget: Duration) -> AppError {
     )))
 }
 
+/// Extracts the responding member's wall clock from a `hello` reply.
+/// Missing or malformed `localTime` is `Internal` (fail-closed), mirroring
+/// the MySQL null-stamp precedent.
+fn parse_hello_local_time(reply: &bson::Document) -> Result<DateTime<Utc>, AppError> {
+    reply
+        .get_datetime("localTime")
+        .map(|local_time| local_time.to_chrono())
+        .map_err(|_| AppError::Internal)
+}
+
+/// Current wall-clock instant on the MongoDB server, read at statement
+/// execution time via `hello` (the `localTime` field), outside any client
+/// session — the analogue of Postgres `clock_timestamp()`. Arbitration
+/// sites only; callers bound the call with their operation budget.
+/// Transport/driver errors map to `Database` like every other Mongo op.
+pub(crate) async fn server_now(db: &Database) -> Result<DateTime<Utc>, AppError> {
+    let reply = db
+        .run_command(doc! { "hello": 1 })
+        .await
+        .map_err(AppError::from)?;
+    parse_hello_local_time(&reply)
+}
+
 fn task_terminated(err: tokio::task::JoinError) -> AppError {
     tracing::error!(error = %err, "mongodb operation task terminated");
     AppError::Internal
@@ -279,6 +302,11 @@ impl UserStore for MongoStore {
         })
         .await
     }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        let db = self.db.clone();
+        bounded(async move { auth::get_password_hash_locked(&db, None, user_id).await }).await
+    }
 }
 
 #[async_trait]
@@ -356,7 +384,12 @@ impl SessionStore for MongoStore {
 
     async fn delete_session(&self, session_id: Uuid) -> Result<(), AppError> {
         let db = self.db.clone();
-        bounded(async move { session::delete_session(&db, None, session_id).await }).await
+        bounded(async move {
+            session::delete_session(&db, None, session_id)
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn delete_by_token_hash(&self, token_hash: &str) -> Result<bool, AppError> {
@@ -378,6 +411,17 @@ impl SessionStore for MongoStore {
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
         let db = self.db.clone();
         bounded(async move { session::delete_expired_sessions(&db, None).await }).await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_owned();
+        bounded(async move { session::get_session_locked(&db, None, &token_hash, user_id).await })
+            .await
     }
 }
 
@@ -659,6 +703,74 @@ impl TotpStore for MongoStore {
         let db = self.db.clone();
         bounded(async move { totp::prune_used_codes(&db, None, max_age).await }).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        bounded(async move { totp::is_totp_enabled_locked(&db, None, user_id).await }).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let encrypted_secret = encrypted_secret.to_vec();
+        bounded(async move {
+            totp::activate_pending_secret(&db, None, user_id, &encrypted_secret).await
+        })
+        .await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let matched_hash = matched_hash.to_owned();
+        bounded(async move { totp::consume_backup_code(&db, None, user_id, &matched_hash).await })
+            .await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let db = self.db.clone();
+        bounded(async move { totp::delete_secret_and_used_codes(&db, None, user_id).await }).await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let code_hash = code_hash.to_vec();
+        bounded(async move {
+            totp::record_used_code_guarded(
+                &db,
+                None,
+                user_id,
+                &code_hash,
+                used_at,
+                window_end,
+                prune_cutoff,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
+        bounded(async move { totp::peek_two_factor_token(&db, None, &token_hash).await }).await
+    }
 }
 
 #[async_trait]
@@ -863,6 +975,16 @@ impl MongoTx {
         self.operation_budget = budget;
         self
     }
+
+    /// Reject a multi-step security workflow on the standalone
+    /// pseudo-transaction, where a rollback restores nothing and an early
+    /// write would persist even though a later check rejects the workflow.
+    fn require_transactional(&self) -> Result<(), AppError> {
+        if self.session.is_none() {
+            return Err(AppError::TransactionNotSupported);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for MongoTx {
@@ -996,6 +1118,24 @@ impl UserStore for MongoTx {
         })
         .await
     }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    auth::get_password_hash_locked(&db, Some(&mut *guard), user_id).await
+                }
+                None => auth::get_password_hash_locked(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1011,6 +1151,9 @@ impl SessionStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // The per-user cap check and this insert are only serialized by a
+        // real transaction; standalone would mint past the cap.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         let token_hash = token_hash.to_owned();
@@ -1140,16 +1283,24 @@ impl SessionStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // Checked consume: rotation and cap eviction must fail when the row
+        // is already gone, and standalone rejects before deleting anything
+        // because no rollback could restore a deleted session.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            match session.as_ref() {
+            let deleted = match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::delete_session(&db, Some(&mut *guard), session_id).await
+                    session::delete_session(&db, Some(&mut *guard), session_id).await?
                 }
-                None => session::delete_session(&db, None, session_id).await,
+                None => session::delete_session(&db, None, session_id).await?,
+            };
+            if deleted == 0 {
+                return Err(AppError::SessionNotFound);
             }
+            Ok(())
         })
         .await
     }
@@ -1222,6 +1373,29 @@ impl SessionStore for MongoTx {
                     session::delete_expired_sessions(&db, Some(&mut *guard)).await
                 }
                 None => session::delete_expired_sessions(&db, None).await,
+            }
+        })
+        .await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_owned();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    session::get_session_locked(&db, Some(&mut *guard), &token_hash, user_id).await
+                }
+                None => session::get_session_locked(&db, None, &token_hash, user_id).await,
             }
         })
         .await
@@ -1927,6 +2101,172 @@ impl TotpStore for MongoTx {
         })
         .await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::is_totp_enabled_locked(&db, Some(&mut *guard), user_id).await
+                }
+                None => totp::is_totp_enabled_locked(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let encrypted_secret = encrypted_secret.to_vec();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::activate_pending_secret(
+                        &db,
+                        Some(&mut *guard),
+                        user_id,
+                        &encrypted_secret,
+                    )
+                    .await
+                }
+                None => totp::activate_pending_secret(&db, None, user_id, &encrypted_secret).await,
+            }
+        })
+        .await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        // Spending a backup code must commit together with the session it
+        // mints; standalone would burn the code even when issuance fails.
+        self.require_transactional()?;
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let matched_hash = matched_hash.to_owned();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::consume_backup_code(&db, Some(&mut *guard), user_id, &matched_hash).await
+                }
+                None => totp::consume_backup_code(&db, None, user_id, &matched_hash).await,
+            }
+        })
+        .await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        // Credential-protected disable deletes first and re-checks the
+        // credential after; without a real transaction a stale proof would
+        // still strip the factor. Reject before any mutation.
+        self.require_transactional()?;
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::delete_secret_and_used_codes(&db, Some(&mut *guard), user_id).await
+                }
+                None => totp::delete_secret_and_used_codes(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        // Recording the use must commit together with the redemption it
+        // authorizes; standalone would burn the code on a failed issuance.
+        self.require_transactional()?;
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let code_hash = code_hash.to_vec();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::record_used_code_guarded(
+                        &db,
+                        Some(&mut *guard),
+                        user_id,
+                        &code_hash,
+                        used_at,
+                        window_end,
+                        prune_cutoff,
+                    )
+                    .await
+                }
+                None => {
+                    totp::record_used_code_guarded(
+                        &db,
+                        None,
+                        user_id,
+                        &code_hash,
+                        used_at,
+                        window_end,
+                        prune_cutoff,
+                    )
+                    .await
+                }
+            }
+        })
+        .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::peek_two_factor_token(&db, Some(&mut *guard), &token_hash).await
+                }
+                None => totp::peek_two_factor_token(&db, None, &token_hash).await,
+            }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1953,6 +2293,24 @@ impl StoreTx for MongoTx {
 
     fn totp(&mut self) -> &mut dyn TotpStore {
         self
+    }
+
+    async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        // No Mongo equivalent of an advisory lock: replica-set transaction
+        // conflicts surface at commit and the caller retries. The
+        // standalone opt-in has no serialization.
+        Ok(())
+    }
+
+    async fn now(&mut self) -> Result<DateTime<Utc>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        bounded_with(self.operation_budget, async move { server_now(&db).await }).await
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), AppError> {
@@ -2220,6 +2578,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_tx_rejects_security_workflows_before_mutation() {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .unwrap();
+        let tx = MongoTx::standalone(client.database("test_db"));
+        let user_id = Uuid::new_v4();
+
+        // Session issuance needs the cap check serialized by a transaction.
+        assert!(matches!(
+            tx.create_session(
+                user_id,
+                "hash",
+                "cookie",
+                None,
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Rotation deletes before inserting; standalone must reject first.
+        assert!(matches!(
+            tx.delete_session(Uuid::new_v4()).await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Spending a backup code must commit with the session it mints.
+        assert!(matches!(
+            tx.consume_backup_code(user_id, "hash").await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Recording a code use must commit with its redemption.
+        assert!(matches!(
+            tx.record_used_code_guarded(
+                user_id,
+                &[1u8; 32],
+                Utc::now(),
+                Utc::now() + chrono::Duration::seconds(30),
+                Utc::now() - chrono::Duration::hours(1),
+            )
+            .await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Credential-protected disable deletes before re-checking.
+        assert!(matches!(
+            tx.delete_secret_and_used_codes(user_id).await,
+            Err(AppError::TransactionNotSupported)
+        ));
+    }
+
+    #[tokio::test]
     async fn standalone_rollback_completes_without_a_session() {
         let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
             .await
@@ -2230,5 +2637,21 @@ mod tests {
             .rollback()
             .await
             .expect("pseudo-transaction rollback");
+    }
+
+    #[test]
+    fn hello_local_time_parsing() {
+        use chrono::TimeZone;
+        let stamp = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let reply = doc! { "localTime": bson::DateTime::from_chrono(stamp) };
+        assert_eq!(parse_hello_local_time(&reply).expect("parse"), stamp);
+        assert!(matches!(
+            parse_hello_local_time(&doc! {}),
+            Err(AppError::Internal)
+        ));
+        assert!(matches!(
+            parse_hello_local_time(&doc! { "localTime": "soon" }),
+            Err(AppError::Internal)
+        ));
     }
 }

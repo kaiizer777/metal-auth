@@ -17,8 +17,8 @@ where
 {
     sqlx::query_as::<Postgres, Session>(
         r#"
-        INSERT INTO sessions (user_id, token_hash, session_type, csrf_token, absolute_expires_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO sessions (user_id, token_hash, session_type, csrf_token, absolute_expires_at, created_at, last_active_at)
+        VALUES ($1, $2, $3, $4, $5, clock_timestamp(), clock_timestamp())
         RETURNING id, user_id, token_hash, created_at, last_active_at, absolute_expires_at, session_type, csrf_token
         "#,
     )
@@ -151,6 +151,29 @@ where
     )
     .bind(user_id)
     .fetch_all(executor)
+    .await
+    .map_err(AppError::from)
+}
+
+pub async fn get_session_locked<'e, E>(
+    executor: E,
+    token_hash: &str,
+    user_id: Uuid,
+) -> Result<Option<Session>, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    sqlx::query_as::<Postgres, Session>(
+        r#"
+        SELECT id, user_id, token_hash, created_at, last_active_at, absolute_expires_at, session_type, csrf_token
+        FROM sessions
+        WHERE token_hash = $1 AND user_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(token_hash)
+    .bind(user_id)
+    .fetch_optional(executor)
     .await
     .map_err(AppError::from)
 }

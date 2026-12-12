@@ -80,7 +80,7 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         .encryption_key_bytes()
         .map_err(AppError::Config)?;
     let totp_service = Arc::new(TotpService::new(
-        service.pool().clone(),
+        Arc::clone(service.store()),
         Arc::clone(&config),
         Arc::clone(&service.config),
     ));
@@ -402,7 +402,6 @@ pub async fn login(
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
     let outcome = match issue_session_after_gate(
-        &state,
         session_service,
         user_id,
         &proof.credential_hash,
@@ -512,54 +511,58 @@ enum PasswordLoginOutcome {
 /// Lock order is factor row, then user row — the same order [`crate::handler::totp`]
 /// redemption takes, so the two cannot deadlock.
 async fn issue_session_after_gate(
-    state: &AuthHandlerState,
     session_service: &SessionService,
     user_id: Uuid,
     credential_hash: &str,
     session_type: &str,
 ) -> Result<PasswordLoginOutcome, AppError> {
-    let mut transaction = session_service.db().begin().await.map_err(|error| {
-        tracing::error!(error = %error, "failed to begin the login gate transaction");
-        AppError::from(error)
-    })?;
-
-    let enabled = match state
-        .totp_service
-        .is_totp_enabled_locked(&mut transaction, user_id)
-        .await
-    {
-        Ok(enabled) => enabled,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-    };
-    if enabled {
-        let _ = transaction.rollback().await;
-        return Ok(PasswordLoginOutcome::SecondFactorRequired);
-    }
-
-    match session_service
-        .create_session_in(
-            &mut transaction,
-            user_id,
-            Some(credential_hash),
-            session_type,
-        )
-        .await
-    {
-        Ok((session, raw_id)) => {
-            transaction.commit().await.map_err(|error| {
-                tracing::error!(error = %error, "failed to commit the login gate transaction");
-                AppError::from(error)
+    let credential_hash_owned = credential_hash.to_owned();
+    let session_type_owned = session_type.to_owned();
+    crate::db::with_write_conflict_retry(|| {
+        let credential_hash = credential_hash_owned.clone();
+        let session_type = session_type_owned.clone();
+        async move {
+            let mut transaction = session_service.store().begin().await.map_err(|error| {
+                tracing::error!(error = %error, "failed to begin the login gate transaction");
+                error
             })?;
-            Ok(PasswordLoginOutcome::Session(session, raw_id))
+
+            let enabled = match transaction.totp().is_totp_enabled_locked(user_id).await {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+            if enabled {
+                let _ = transaction.rollback().await;
+                return Ok(PasswordLoginOutcome::SecondFactorRequired);
+            }
+
+            match session_service
+                .create_session_in(
+                    &mut *transaction,
+                    user_id,
+                    Some(&credential_hash),
+                    &session_type,
+                )
+                .await
+            {
+                Ok((session, raw_id)) => {
+                    transaction.commit().await.map_err(|error| {
+                        tracing::error!(error = %error, "failed to commit the login gate transaction");
+                        error
+                    })?;
+                    Ok(PasswordLoginOutcome::Session(session, raw_id))
+                }
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    Err(error)
+                }
+            }
         }
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            Err(error)
-        }
-    }
+    })
+    .await
 }
 
 /// POST /auth/logout
@@ -779,10 +782,13 @@ pub async fn reset_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use crate::{config::AppConfig, email::EmailDispatcher};
     use axum::body::to_bytes;
+    #[cfg(feature = "postgres")]
     use sqlx::{PgPool, postgres::PgPoolOptions};
 
+    #[cfg(feature = "postgres")]
     fn test_config_with_totp_key() -> Arc<Config> {
         Arc::new(Config {
             totp: crate::config::TotpConfig {
@@ -793,6 +799,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "postgres")]
     fn create_test_state_with_url(db_url: Option<&str>) -> AuthHandlerState {
         let db_url = db_url.unwrap_or("postgres://localhost/test");
         // Unit tests in `handler::auth::tests` only test HTTP request validation,
@@ -820,11 +827,16 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let service = Arc::new(
-            AuthServiceImpl::new(pool.clone(), Arc::clone(&config), dispatcher)
-                .expect("test service"),
+            AuthServiceImpl::new(store, Arc::clone(&config), dispatcher).expect("test service"),
         );
-        let totp_service = Arc::new(TotpService::new(pool, Arc::new(Config::default()), config));
+        let totp_service = Arc::new(TotpService::new(
+            Arc::clone(service.store()),
+            Arc::new(Config::default()),
+            config,
+        ));
         AuthHandlerState {
             service,
             session_service: None,
@@ -834,17 +846,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     fn create_test_state() -> AuthHandlerState {
         create_test_state_with_url(std::env::var("DATABASE_URL").ok().as_deref())
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn create_test_state_succeeds_without_database_url() {
         let state = create_test_state_with_url(None);
         assert!(state.session_service.is_none());
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_reject_a_config_without_a_totp_key() {
         let state = create_test_state();
         let result = routes(state.service, Arc::new(Config::default()));
@@ -856,6 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn login_handler_rejects_empty_credentials_without_db() {
         let state = create_test_state();
         let payload = LoginRequest {
@@ -878,6 +894,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_handler_rejects_invalid_password_without_db() {
         let state = create_test_state();
         let payload = SignupRequest {
@@ -900,6 +917,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn verify_email_handler_rejects_invalid_token_without_db() {
         let state = create_test_state();
         let payload = VerifyEmailRequest {
@@ -921,6 +939,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_handler_rejects_invalid_email_without_db() {
         let state = create_test_state();
         let payload = PasswordResetRequest {
@@ -942,6 +961,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_handler_rejects_invalid_token_without_db() {
         let state = create_test_state();
         let payload = PasswordResetConfirmRequest {
@@ -964,6 +984,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_handler_returns_no_content() {
         let state = create_test_state();
         let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
@@ -971,13 +992,16 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_handler_propagates_session_invalidation_error() {
         let mut state = create_test_state();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
             .expect("lazy pool");
-        let session_svc = Arc::new(SessionService::new(pool, Arc::new(Config::default())));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let session_svc = Arc::new(SessionService::new(store, Arc::new(Config::default())));
         state.session_service = Some(session_svc);
 
         let mut headers = HeaderMap::new();
@@ -991,6 +1015,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn malformed_json_body_returns_400_validation_error() {
         use tower::ServiceExt;
         let app = routes(create_test_state().service, test_config_with_totp_key()).expect("routes");
@@ -1011,6 +1036,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn route_method_not_allowed_returns_405_json_envelope() {
         use tower::ServiceExt;
         let app = routes(create_test_state().service, test_config_with_totp_key()).expect("routes");
@@ -1075,6 +1101,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn login_handler_rate_limits_and_normalizes_email() {
         // This harness's lazy-pool service returns infrastructure errors
         // rather than InvalidCredentials, so the post-failure account
@@ -1162,6 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1218,6 +1246,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn verify_email_handler_rate_limits_ip() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1260,6 +1289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1300,6 +1330,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_handler_rate_limits_ip() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1343,6 +1374,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_clears_session_and_csrf_cookies() {
         let mut state = create_test_state();
         let config = Config::default();
@@ -1374,6 +1406,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unauthenticated_does_not_clear_cookies() {
         let mut state = create_test_state();
         let config = Config::default();
@@ -1385,6 +1418,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unsupported_methods_return_405() {
         use tower::ServiceExt;
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -1438,6 +1472,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1491,6 +1526,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1542,6 +1578,7 @@ mod tests {
     }
 
     /// Returns a real pool on the shared test schema, or skips loudly outside CI.
+    #[cfg(feature = "postgres")]
     async fn db_test_pool() -> Option<PgPool> {
         let url = match std::env::var("DATABASE_URL") {
             Ok(url) => url,
@@ -1572,6 +1609,7 @@ mod tests {
     /// rewrites `email_outbox` on startup and on every poll tick, off-lock, so it can reset or
     /// delete a row the owning test is asserting on.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_state_runs_no_outbox_worker() {
         let _guard = crate::db::DB_TEST_LOCK.lock().await;
         let Some(pool) = db_test_pool().await else {

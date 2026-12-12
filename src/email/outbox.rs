@@ -355,6 +355,7 @@ pub async fn run_outbox_worker_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use sqlx::PgPool;
 
     // In-memory `OutboxStore` so the claim→deliver→settle flow is covered
@@ -601,6 +602,13 @@ mod tests {
             rows.retain(|(_, expires_at)| *expires_at > now);
             Ok((before - rows.len()) as u64)
         }
+        async fn get_session_locked(
+            &self,
+            _token_hash: &str,
+            _user_id: uuid::Uuid,
+        ) -> Result<Option<crate::db::models::Session>, AppError> {
+            Ok(None)
+        }
     }
 
     #[derive(Debug, Default)]
@@ -719,6 +727,12 @@ mod tests {
         async fn delete_user(&self, _user_id: uuid::Uuid) -> Result<bool, AppError> {
             Ok(false)
         }
+        async fn get_password_hash_locked(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<Option<String>, AppError> {
+            Ok(None)
+        }
     }
 
     #[derive(Debug, Default)]
@@ -822,6 +836,42 @@ mod tests {
         }
         async fn prune_used_codes(&self, _max_age: Duration) -> Result<u64, AppError> {
             Ok(0)
+        }
+        async fn is_totp_enabled_locked(&self, _user_id: uuid::Uuid) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn activate_pending_secret(
+            &self,
+            _user_id: uuid::Uuid,
+            _encrypted_secret: &[u8],
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn consume_backup_code(
+            &self,
+            _user_id: uuid::Uuid,
+            _matched_hash: &str,
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn delete_secret_and_used_codes(&self, _user_id: uuid::Uuid) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn record_used_code_guarded(
+            &self,
+            _user_id: uuid::Uuid,
+            _code_hash: &[u8],
+            _used_at: chrono::DateTime<Utc>,
+            _window_end: chrono::DateTime<Utc>,
+            _prune_cutoff: chrono::DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn peek_two_factor_token(
+            &self,
+            _token_hash: &[u8],
+        ) -> Result<Option<crate::db::models::TwoFactorToken>, AppError> {
+            Ok(None)
         }
     }
 
@@ -1906,8 +1956,10 @@ mod tests {
             .await;
     }
 
+    #[cfg(feature = "postgres")]
     struct HangingEmailSender;
     #[async_trait::async_trait]
+    #[cfg(feature = "postgres")]
     impl crate::email::hook::EmailSender for HangingEmailSender {
         async fn send_verification_email(
             &self,
@@ -2126,6 +2178,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    #[cfg(feature = "postgres")]
     impl crate::email::hook::EmailSender for GatedShutdownSender {
         async fn send_verification_email(
             &self,

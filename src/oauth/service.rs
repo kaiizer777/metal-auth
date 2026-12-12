@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use chrono::Utc;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -10,6 +9,7 @@ use crate::db::SharedStateStore;
 use crate::db::models::{
     OAUTH_UNUSABLE_PASSWORD_HASH, OAuthAccount, Session, User, is_unusable_password_hash,
 };
+use crate::db::{DatabaseStore, StoreTx};
 use crate::error::AppError;
 use crate::oauth::pkce::generate_pkce;
 use crate::oauth::provider::{
@@ -18,22 +18,6 @@ use crate::oauth::provider::{
 use crate::oauth::state::{OAuthStateManager, OAuthStatePayload};
 use crate::session::SessionService;
 use crate::totp::service::TotpService;
-
-const SELECT_USER_BY_ID: &str = "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE id = $1";
-const SELECT_USER_BY_EMAIL_LOWER: &str = "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE LOWER(email) = LOWER($1)";
-const INSERT_USER: &str = "INSERT INTO users (id, email, password_hash, email_verified, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)";
-const SELECT_LINK_BY_PROVIDER_UID: &str = "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE provider_id = $1 AND provider_user_id = $2";
-const INSERT_OAUTH_ACCOUNT: &str = "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)";
-const SELECT_ACCOUNTS_BY_USER: &str = "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE user_id = $1 ORDER BY created_at ASC";
-const SELECT_PROVIDER_IDS_BY_USER: &str =
-    "SELECT provider_id FROM oauth_accounts WHERE user_id = $1";
-const SELECT_LINK_ID_BY_USER_PROVIDER: &str =
-    "SELECT id FROM oauth_accounts WHERE user_id = $1 AND provider_id = $2";
-const DELETE_USER_LINKS: &str =
-    "DELETE FROM oauth_accounts WHERE user_id = $1 AND provider_id = $2";
-const SELECT_USER_PASSWORD_HASH_FOR_NO_KEY_UPDATE: &str =
-    "SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE";
-const SELECT_SESSION_BY_HASH_FOR_UPDATE: &str = "SELECT id, user_id, token_hash, created_at, last_active_at, absolute_expires_at, session_type, csrf_token FROM sessions WHERE token_hash = $1 AND user_id = $2 FOR UPDATE";
 
 /// Result envelope returned by [`OAuthService::handle_callback_extended`].
 #[derive(Clone)]
@@ -142,28 +126,10 @@ struct LinkResult {
     is_created: bool,
 }
 
-fn oauth_account_row(
-    user_id: Uuid,
-    provider_id: &str,
-    provider_user_id: &str,
-    email: &str,
-    now: DateTime<Utc>,
-) -> OAuthAccount {
-    OAuthAccount {
-        id: Uuid::new_v4(),
-        user_id,
-        provider_id: provider_id.to_string(),
-        provider_user_id: provider_user_id.to_string(),
-        email: email.to_string(),
-        created_at: now,
-        updated_at: now,
-    }
-}
-
 /// Service managing OAuth identity delegation, account linking, and pre-hijacking defense.
 #[derive(Clone)]
 pub struct OAuthService {
-    db: PgPool,
+    store: Arc<dyn DatabaseStore>,
     providers: HashMap<String, Arc<dyn OAuthProvider>>,
     state_mgr: OAuthStateManager,
     session_service: Arc<SessionService>,
@@ -197,9 +163,9 @@ impl OAuthService {
     /// `totp_service` is required: the login path gates session issuance on an enabled
     /// second factor, so a service built without it could not enforce that gate.
     /// Callers upgrading from a three-argument form must pass one built from the same
-    /// pool and [`Config`].
+    /// store and [`Config`].
     pub fn new(
-        db: PgPool,
+        store: Arc<dyn DatabaseStore>,
         config: Arc<Config>,
         session_service: Arc<SessionService>,
         totp_service: Arc<TotpService>,
@@ -232,7 +198,7 @@ impl OAuthService {
         );
 
         Ok(Self {
-            db,
+            store,
             providers,
             state_mgr,
             session_service,
@@ -245,7 +211,7 @@ impl OAuthService {
     ///
     /// Takes the same required `totp_service` as [`Self::new`].
     pub fn with_providers(
-        db: PgPool,
+        store: Arc<dyn DatabaseStore>,
         config: Arc<Config>,
         session_service: Arc<SessionService>,
         totp_service: Arc<TotpService>,
@@ -258,7 +224,7 @@ impl OAuthService {
             shared_state_store,
         );
         Self {
-            db,
+            store,
             providers,
             state_mgr,
             session_service,
@@ -271,7 +237,7 @@ impl OAuthService {
     ///
     /// Takes the same required `totp_service` as [`Self::new`].
     pub fn new_with_manager(
-        db: PgPool,
+        store: Arc<dyn DatabaseStore>,
         providers: HashMap<String, Arc<dyn OAuthProvider>>,
         state_mgr: OAuthStateManager,
         session_service: Arc<SessionService>,
@@ -279,7 +245,7 @@ impl OAuthService {
         config: Arc<Config>,
     ) -> Self {
         Self {
-            db,
+            store,
             providers,
             state_mgr,
             session_service,
@@ -509,10 +475,12 @@ impl OAuthService {
         Ok(user_info)
     }
 
-    /// Applies a link intent: the session check and the identity insert share
-    /// one transaction holding the session row lock, so a revocation commits
-    /// either before the check (link rejected) or after the insert (link
-    /// stands). All reads stay pre-commit: no `Err` after write.
+    /// Applies a link intent: the user fence, session check, and identity
+    /// insert share one transaction, so a revocation commits either before
+    /// the check (link rejected) or after the insert (link stands). The
+    /// user fence (row lock on Postgres/MySQL, shared user-doc `$inc` on
+    /// Mongo) is taken first, matching the revoke path's lock order. All
+    /// reads stay pre-commit: no `Err` after write.
     async fn handle_link_intent(
         &self,
         ctx: &CallbackContext<'_>,
@@ -522,73 +490,118 @@ impl OAuthService {
         clear_cookie_header: String,
     ) -> Result<OAuthCallbackOutcome, AppError> {
         let provider_id = ctx.provider_id;
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
+        let store = self.store.clone();
+        let session_hash = payload.session_hash.clone();
+        let redirect_url_owned = payload.redirect_url.clone();
+        let provider_user_id = user_info.provider_user_id.clone();
+        let info_email = user_info.email.clone();
 
-        // The initiating session must still be live. A logout, revoke-all, or
-        // account deletion in flight blocks the link; the row lock serializes
-        // this check with revocation. Fail closed pre-commit.
-        let session_live = self
-            .session_is_live(&mut tx, link_user_id, payload.session_hash.as_deref())
-            .await?;
-        if !session_live {
-            rollback_quietly(tx).await;
-            self.log_callback_failure(provider_id, "link_session_revoked");
-            return Err(AppError::OAuthStateInvalid);
+        // Whole body retries on transient write conflict: the retry
+        // rechecks `session_is_live`, so a revocation that committed in
+        // between fails closed with `OAuthStateInvalid`.
+        enum LinkOutcome {
+            Linked(User, OAuthAccount, String),
+            UniqueRace(User, String),
         }
+        let outcome = crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let session_hash = session_hash.clone();
+            let redirect_url_owned = redirect_url_owned.clone();
+            let provider_user_id = provider_user_id.clone();
+            let info_email = info_email.clone();
+            async move {
+                let this = self;
+                let mut tx = store.begin().await?;
 
-        // The session gate above covers a deleted account (sessions cascade), so
-        // this is the same contract error rather than a server fault.
-        let user = fetch_user_by_id(&mut *tx, link_user_id)
-            .await?
-            .ok_or(AppError::OAuthStateInvalid)?;
+                // Fence the user first (user -> session lock order): revoke
+                // fences the same user before deleting the session, so the
+                // two transactions serialize on the user row/doc. On retry
+                // after a committed revocation this succeeds on the new
+                // version and the session check below fails closed.
+                if tx
+                    .users()
+                    .get_password_hash_locked(link_user_id)
+                    .await?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::OAuthStateInvalid);
+                }
 
-        let redirect_url = payload.redirect_url.unwrap_or_else(|| "/".to_string());
+                // The initiating session must still be live. A logout, revoke-all, or
+                // account deletion in flight blocks the link; the user fence above
+                // serializes this check with revocation. Fail closed pre-commit.
+                let session_live = this
+                    .session_is_live(&mut *tx, link_user_id, session_hash.as_deref())
+                    .await?;
+                if !session_live {
+                    let _ = tx.rollback().await;
+                    this.log_callback_failure(provider_id, "link_session_revoked");
+                    return Err(AppError::OAuthStateInvalid);
+                }
 
-        let email = user_info
-            .email
-            .as_deref()
-            .ok_or(AppError::OAuthEmailRequired)?;
+                // The session gate above covers a deleted account (sessions cascade), so
+                // this is the same contract error rather than a server fault.
+                let user = tx
+                    .users()
+                    .get_user_by_id(link_user_id)
+                    .await?
+                    .ok_or(AppError::OAuthStateInvalid)?;
 
-        let write = match Self::link_identity_in_tx(
-            &mut tx,
-            link_user_id,
-            provider_id,
-            email,
-            &user_info.provider_user_id,
-        )
-        .await
-        {
-            Ok(write) => write,
-            Err(e) => {
-                rollback_quietly(tx).await;
-                return Err(e);
+                let redirect_url = redirect_url_owned.unwrap_or_else(|| "/".to_string());
+
+                let email = info_email.as_deref().ok_or(AppError::OAuthEmailRequired)?;
+
+                let write = match Self::link_identity_in_tx(
+                    &mut *tx,
+                    link_user_id,
+                    provider_id,
+                    email,
+                    &provider_user_id,
+                )
+                .await
+                {
+                    Ok(write) => write,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
+
+                let account = match write {
+                    LinkWrite::Created { account, .. } | LinkWrite::Existing { account, .. } => {
+                        account
+                    }
+                    LinkWrite::UniqueRace => {
+                        let _ = tx.rollback().await;
+                        return Ok(LinkOutcome::UniqueRace(user, redirect_url));
+                    }
+                };
+
+                tx.commit().await?;
+
+                Ok(LinkOutcome::Linked(user, account, redirect_url))
             }
-        };
-
-        let account = match write {
-            LinkWrite::Created { account, .. } | LinkWrite::Existing { account, .. } => account,
-            LinkWrite::UniqueRace => {
-                rollback_quietly(tx).await;
-                return self
-                    .resolve_link_race(link_user_id, provider_id, &user_info.provider_user_id)
-                    .await
-                    .map(|account| OAuthCallbackOutcome::Linked {
-                        user,
-                        account,
-                        redirect_url,
-                        clear_cookie_header,
-                    });
-            }
-        };
-
-        tx.commit().await.map_err(AppError::from)?;
-
-        Ok(OAuthCallbackOutcome::Linked {
-            user,
-            account,
-            redirect_url,
-            clear_cookie_header,
         })
+        .await?;
+
+        match outcome {
+            LinkOutcome::Linked(user, account, redirect_url) => Ok(OAuthCallbackOutcome::Linked {
+                user,
+                account,
+                redirect_url,
+                clear_cookie_header,
+            }),
+            LinkOutcome::UniqueRace(user, redirect_url) => self
+                .resolve_link_race(link_user_id, provider_id, &provider_user_id)
+                .await
+                .map(|account| OAuthCallbackOutcome::Linked {
+                    user,
+                    account,
+                    redirect_url,
+                    clear_cookie_header,
+                }),
+        }
     }
 
     /// Resolves or provisions the local user for a login callback and issues a session.
@@ -634,72 +647,93 @@ impl OAuthService {
         // transaction, so an activation that lands after the read waits for this commit
         // instead of slipping between the decision and the insert. This is the same shape
         // as `handler::auth::issue_session_after_gate`. Fail closed — a gate read error
-        // aborts the login.
-        let mut transaction = self.db.begin().await.map_err(AppError::from)?;
-        let enabled = match self
-            .totp_service
-            .is_totp_enabled_locked(&mut transaction, user.id)
-            .await
-        {
-            Ok(enabled) => enabled,
-            Err(error) => {
-                rollback_quietly(transaction).await;
-                return Err(error);
-            }
-        };
-
-        if enabled {
-            rollback_quietly(transaction).await;
-            // Minting can only fail on infrastructure (its INSERT), never on user input.
-            // Report it as unavailable — the class `handler::auth` uses for the same
-            // failure — instead of letting a `Database` error surface as a 500.
-            let challenge_token = match self
-                .totp_service
-                .generate_two_factor_token(user.id, &user.password_hash)
-                .await
-            {
-                Ok(token) => token,
-                Err(error) => {
-                    // `AppError`'s variants display a fixed summary, so the SQLx cause is only
-                    // reachable through the source chain; without it this line cannot diagnose
-                    // a real mint failure.
-                    let cause = std::error::Error::source(&error);
-                    tracing::error!(
-                        error = %error,
-                        cause = ?cause,
-                        user_id = %user.id,
-                        provider = ctx.provider_id,
-                        "oauth callback refused: second-factor challenge could not be minted"
-                    );
-                    return Err(AppError::TwoFactorUnavailable);
-                }
-            };
-            tracing::info!(
-                target: "security_event",
-                event = "two_factor_challenge_issued",
-                provider = ctx.provider_id,
-                user_id = %user.id,
-                ip = ?ctx.ip,
-            );
-            return Ok(OAuthCallbackOutcome::TwoFactorRequired {
-                challenge_token,
-                redirect_url,
-                clear_cookie_header,
-            });
+        // aborts the login. The gate transaction retries whole on transient write
+        // conflict (a retry re-reads the factor); `converge_link` above stays outside.
+        enum GateOutcome {
+            Enabled,
+            Session(Session, String),
         }
+        let gate_user_id = user.id;
+        let outcome = crate::db::with_write_conflict_retry(|| {
+            let store = self.session_service.store().clone();
+            let session_service = self.session_service.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                let enabled = match transaction
+                    .totp()
+                    .is_totp_enabled_locked(gate_user_id)
+                    .await
+                {
+                    Ok(enabled) => enabled,
+                    Err(error) => {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                };
 
-        let (session, raw_token) = match self
-            .session_service
-            .create_session_in(&mut transaction, user.id, None, ctx.session_type)
-            .await
-        {
-            Ok(created) => created,
-            Err(error) => {
-                rollback_quietly(transaction).await;
-                return Err(error);
+                if enabled {
+                    let _ = transaction.rollback().await;
+                    return Ok(GateOutcome::Enabled);
+                }
+
+                let created = match session_service
+                    .create_session_in(&mut *transaction, gate_user_id, None, ctx.session_type)
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(error) => {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                };
+                transaction.commit().await?;
+
+                Ok(GateOutcome::Session(created.0, created.1))
             }
+        })
+        .await?;
+
+        let (session, raw_token) = match outcome {
+            GateOutcome::Enabled => {
+                // Minting can only fail on infrastructure (its INSERT), never on user input.
+                // Report it as unavailable — the class `handler::auth` uses for the same
+                // failure — instead of letting a `Database` error surface as a 500.
+                let challenge_token = match self
+                    .totp_service
+                    .generate_two_factor_token(user.id, &user.password_hash)
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        // `AppError`'s variants display a fixed summary, so the SQLx cause is only
+                        // reachable through the source chain; without it this line cannot diagnose
+                        // a real mint failure.
+                        let cause = std::error::Error::source(&error);
+                        tracing::error!(
+                            error = %error,
+                            cause = ?cause,
+                            user_id = %user.id,
+                            provider = ctx.provider_id,
+                            "oauth callback refused: second-factor challenge could not be minted"
+                        );
+                        return Err(AppError::TwoFactorUnavailable);
+                    }
+                };
+                tracing::info!(
+                    target: "security_event",
+                    event = "two_factor_challenge_issued",
+                    provider = ctx.provider_id,
+                    user_id = %user.id,
+                    ip = ?ctx.ip,
+                );
+                return Ok(OAuthCallbackOutcome::TwoFactorRequired {
+                    challenge_token,
+                    redirect_url,
+                    clear_cookie_header,
+                });
+            }
+            GateOutcome::Session(session, raw_token) => (session, raw_token),
         };
-        transaction.commit().await.map_err(AppError::from)?;
 
         // `create_session_in` leaves logging to its caller; keep the standalone path's
         // `session_created` event on this one.
@@ -773,22 +807,27 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
-        let write =
-            match Self::link_identity_in_tx(&mut tx, user_id, provider_id, email, provider_user_id)
-                .await
-            {
-                Ok(write) => write,
-                Err(e) => {
-                    rollback_quietly(tx).await;
-                    return Err(e);
-                }
-            };
+        let write = match Self::link_identity_in_tx(
+            &mut *tx,
+            user_id,
+            provider_id,
+            email,
+            provider_user_id,
+        )
+        .await
+        {
+            Ok(write) => write,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
         match write {
             LinkWrite::Created { user, account } => {
-                tx.commit().await.map_err(AppError::from)?;
+                tx.commit().await?;
 
                 tracing::info!(
                     event = "oauth_account_linked",
@@ -805,7 +844,7 @@ impl OAuthService {
             }
             LinkWrite::Existing { user, account } => {
                 // Read-only fast path: nothing was written.
-                rollback_quietly(tx).await;
+                let _ = tx.rollback().await;
                 Ok(LinkResult {
                     user,
                     account,
@@ -814,11 +853,14 @@ impl OAuthService {
                 })
             }
             LinkWrite::UniqueRace => {
-                rollback_quietly(tx).await;
+                let _ = tx.rollback().await;
                 let account = self
                     .resolve_link_race(user_id, provider_id, provider_user_id)
                     .await?;
-                let user = fetch_user_by_id(&self.db, user_id)
+                let user = self
+                    .store
+                    .users()
+                    .get_user_by_id(user_id)
                     .await?
                     .ok_or(AppError::NotFound)?;
                 Ok(LinkResult {
@@ -841,10 +883,16 @@ impl OAuthService {
         let email = email.trim().to_lowercase();
 
         // Case A: identity already linked to a user.
-        if let Some(link) =
-            fetch_link_by_provider_uid(&self.db, provider_id, provider_user_id).await?
+        if let Some(link) = self
+            .store
+            .oauth()
+            .get_account(provider_id, provider_user_id)
+            .await?
         {
-            let user = fetch_user_by_id(&self.db, link.user_id)
+            let user = self
+                .store
+                .users()
+                .get_user_by_id(link.user_id)
                 .await?
                 .ok_or(AppError::NotFound)?;
             return Ok(LinkResult {
@@ -856,7 +904,7 @@ impl OAuthService {
         }
 
         // Case B: a local account with the normalized email already exists.
-        if let Some(user) = fetch_user_by_email(&self.db, &email).await? {
+        if let Some(user) = self.store.users().get_user_by_email(&email).await? {
             return self
                 .attach_link(user, provider_id, &email, provider_user_id)
                 .await;
@@ -887,16 +935,19 @@ impl OAuthService {
             return Err(AppError::OAuthAccountLinkConflict);
         }
 
-        let account = oauth_account_row(user.id, provider_id, provider_user_id, email, Utc::now());
-
-        match insert_oauth_account(&self.db, &account).await {
-            Ok(()) => Ok(LinkResult {
+        match self
+            .store
+            .oauth()
+            .link_account(user.id, provider_id, provider_user_id, email)
+            .await
+        {
+            Ok(account) => Ok(LinkResult {
                 user,
                 account,
                 is_linked: true,
                 is_created: false,
             }),
-            Err(e) if is_unique_violation(&e) => {
+            Err(AppError::OAuthAccountLinkConflict) => {
                 let winner = match self.relink_winner(provider_id, provider_user_id).await {
                     Ok(winner) => winner,
                     Err(AppError::NotFound) => {
@@ -923,7 +974,7 @@ impl OAuthService {
                 }
                 Ok(winner)
             }
-            Err(e) => Err(AppError::from(e)),
+            Err(e) => Err(e),
         }
     }
 
@@ -934,10 +985,16 @@ impl OAuthService {
         provider_id: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let link = fetch_link_by_provider_uid(&self.db, provider_id, provider_user_id)
+        let link = self
+            .store
+            .oauth()
+            .get_account(provider_id, provider_user_id)
             .await?
             .ok_or(AppError::NotFound)?;
-        let user = fetch_user_by_id(&self.db, link.user_id)
+        let user = self
+            .store
+            .users()
+            .get_user_by_id(link.user_id)
             .await?
             .ok_or(AppError::NotFound)?;
 
@@ -956,38 +1013,49 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
-        let now = Utc::now();
-        let user_id = Uuid::new_v4();
-        let user = User {
-            id: user_id,
-            email: email.to_string(),
-            password_hash: OAUTH_UNUSABLE_PASSWORD_HASH.to_string(),
-            email_verified: true,
-            created_at: now,
-            updated_at: now,
-        };
-        let account = oauth_account_row(user_id, provider_id, provider_user_id, email, now);
+        let mut tx = self.store.begin().await?;
 
-        if let Err(e) = insert_user(&mut *tx, &user).await {
-            rollback_quietly(tx).await;
-            if is_unique_violation(&e) {
+        let mut user = match tx
+            .users()
+            .create_user(email, OAUTH_UNUSABLE_PASSWORD_HASH)
+            .await
+        {
+            Ok(user) => user,
+            Err(AppError::EmailAlreadyExists) => {
+                let _ = tx.rollback().await;
                 return self
                     .attach_link_to_raced_user(provider_id, email, provider_user_id)
                     .await;
             }
-            return Err(AppError::from(e));
-        }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
-        if let Err(e) = insert_oauth_account(&mut *tx, &account).await {
-            rollback_quietly(tx).await;
-            if is_unique_violation(&e) {
+        if let Err(e) = tx.users().set_email_verified(user.id, true).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+        user.email_verified = true;
+
+        let account = match tx
+            .oauth()
+            .link_account(user.id, provider_id, provider_user_id, email)
+            .await
+        {
+            Ok(account) => account,
+            Err(AppError::OAuthAccountLinkConflict) => {
+                let _ = tx.rollback().await;
                 return self.relink_winner(provider_id, provider_user_id).await;
             }
-            return Err(AppError::from(e));
-        }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
 
         Ok(LinkResult {
             user,
@@ -1004,7 +1072,10 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let user = fetch_user_by_email(&self.db, email)
+        let user = self
+            .store
+            .users()
+            .get_user_by_email(email)
             .await?
             .ok_or(AppError::NotFound)?;
         self.attach_link(user, provider_id, email, provider_user_id)
@@ -1047,21 +1118,25 @@ impl OAuthService {
     /// On `UniqueRace` the caller's transaction is aborted: roll it back and
     /// resolve via [`Self::resolve_link_race`].
     async fn link_identity_in_tx(
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut dyn StoreTx,
         user_id: Uuid,
         provider_id: &str,
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkWrite, AppError> {
-        let user = fetch_user_by_id(&mut **tx, user_id)
+        let user = tx
+            .users()
+            .get_user_by_id(user_id)
             .await?
             .ok_or(AppError::NotFound)?;
         if !user.email_verified {
             return Err(AppError::OAuthAccountLinkConflict);
         }
 
-        if let Some(link) =
-            fetch_link_by_provider_uid(&mut **tx, provider_id, provider_user_id).await?
+        if let Some(link) = tx
+            .oauth()
+            .get_account(provider_id, provider_user_id)
+            .await?
         {
             if link.user_id != user_id {
                 return Err(AppError::OAuthAccountLinkConflict);
@@ -1072,12 +1147,14 @@ impl OAuthService {
             });
         }
 
-        let account = oauth_account_row(user_id, provider_id, provider_user_id, email, Utc::now());
-
-        match insert_oauth_account(&mut **tx, &account).await {
-            Ok(()) => Ok(LinkWrite::Created { user, account }),
-            Err(e) if is_unique_violation(&e) => Ok(LinkWrite::UniqueRace),
-            Err(e) => Err(AppError::from(e)),
+        match tx
+            .oauth()
+            .link_account(user_id, provider_id, provider_user_id, email)
+            .await
+        {
+            Ok(account) => Ok(LinkWrite::Created { user, account }),
+            Err(AppError::OAuthAccountLinkConflict) => Ok(LinkWrite::UniqueRace),
+            Err(e) => Err(e),
         }
     }
 
@@ -1089,7 +1166,11 @@ impl OAuthService {
         provider_id: &str,
         provider_user_id: &str,
     ) -> Result<OAuthAccount, AppError> {
-        let link = fetch_link_by_provider_uid(&self.db, provider_id, provider_user_id).await?;
+        let link = self
+            .store
+            .oauth()
+            .get_account(provider_id, provider_user_id)
+            .await?;
 
         if let Some(link) = link
             && link.user_id == user_id
@@ -1134,56 +1215,54 @@ impl OAuthService {
 
     /// Unlinks an external provider, preventing account lockout if no usable password remains.
     pub async fn unlink_account(&self, user_id: Uuid, provider_id: &str) -> Result<(), AppError> {
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
+        let store = self.store.clone();
+        let provider_id_owned = provider_id.to_owned();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let provider_id = provider_id_owned.clone();
+            async move {
+                let this = self;
+                let mut tx = store.begin().await?;
 
-        // Purge pending challenges before the users lock: their snapshot is the live
-        // `password_hash`, which unlink never changes, so a challenge minted through
-        // this provider would otherwise stay redeemable. Challenges-first mirrors
-        // `reset_password` and the redemption lock order, and a rejection below rolls
-        // back, so the purge only commits with the link delete.
-        sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+                // Purge pending challenges before the users lock: their snapshot is the live
+                // `password_hash`, which unlink never changes, so a challenge minted through
+                // this provider would otherwise stay redeemable. Challenges-first mirrors
+                // `reset_password` and the redemption lock order, and a rejection below rolls
+                // back, so the purge only commits with the link delete.
+                tx.totp().delete_two_factor_tokens_for_user(user_id).await?;
 
-        // Acquire exclusive row lock on user record to serialize concurrent unlinking.
-        let user = sqlx::query_as::<_, (String,)>(SELECT_USER_PASSWORD_HASH_FOR_NO_KEY_UPDATE)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?
-            .ok_or(AppError::NotFound)?;
+                // Acquire exclusive row lock on user record to serialize concurrent unlinking.
+                let password_hash = tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?
+                    .ok_or(AppError::NotFound)?;
 
-        let target_link: Option<(Uuid,)> = sqlx::query_as(SELECT_LINK_ID_BY_USER_PROVIDER)
-            .bind(user_id)
-            .bind(provider_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+                let accounts = tx.oauth().list_accounts_for_user(user_id).await?;
 
-        if target_link.is_none() {
-            return Err(AppError::NotFound);
-        }
+                if !accounts
+                    .iter()
+                    .any(|account| account.provider_id == provider_id)
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::NotFound);
+                }
 
-        if self
-            .remaining_auth_methods(&mut tx, user_id, provider_id, &user.0)
-            .await?
-            == 0
-        {
-            return Err(AppError::ValidationError(
-                "Cannot unlink the only authentication method".to_string(),
-            ));
-        }
+                if this.remaining_auth_methods(&accounts, &provider_id, &password_hash) == 0 {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::ValidationError(
+                        "Cannot unlink the only authentication method".to_string(),
+                    ));
+                }
 
-        sqlx::query(DELETE_USER_LINKS)
-            .bind(user_id)
-            .bind(provider_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+                tx.oauth().unlink_account(user_id, &provider_id).await?;
 
-        tx.commit().await.map_err(AppError::from)?;
+                tx.commit().await?;
+
+                Ok(())
+            }
+        })
+        .await?;
 
         tracing::info!(
             event = "oauth_account_unlinked",
@@ -1196,43 +1275,33 @@ impl OAuthService {
 
     /// Counts the auth methods left after removing `provider_id`: a usable
     /// password plus other linked providers that are still enabled.
-    async fn remaining_auth_methods(
+    fn remaining_auth_methods(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
-        user_id: Uuid,
+        accounts: &[OAuthAccount],
         provider_id: &str,
         password_hash: &str,
-    ) -> Result<usize, AppError> {
-        let linked_accounts: Vec<(String,)> = sqlx::query_as(SELECT_PROVIDER_IDS_BY_USER)
-            .bind(user_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(AppError::from)?;
-
+    ) -> usize {
         let has_usable_password = !is_unusable_password_hash(password_hash);
-        let remaining_enabled_oauth_accounts = linked_accounts
-            .into_iter()
-            .filter(|(p,)| p != provider_id && self.providers.contains_key(p))
+        let remaining_enabled_oauth_accounts = accounts
+            .iter()
+            .filter(|account| {
+                account.provider_id != provider_id
+                    && self.providers.contains_key(&account.provider_id)
+            })
             .count();
 
-        Ok(has_usable_password as usize + remaining_enabled_oauth_accounts)
+        has_usable_password as usize + remaining_enabled_oauth_accounts
     }
 
     /// Lists all external identities linked to the given user.
     pub async fn list_linked_accounts(&self, user_id: Uuid) -> Result<Vec<OAuthAccount>, AppError> {
-        let accounts = sqlx::query_as::<_, OAuthAccount>(SELECT_ACCOUNTS_BY_USER)
-            .bind(user_id)
-            .fetch_all(&self.db)
-            .await
-            .map_err(AppError::from)?;
-
-        Ok(accounts)
+        self.store.oauth().list_accounts_for_user(user_id).await
     }
 
     /// Whether the initiating session is still live, under a row lock.
     async fn session_is_live(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut dyn StoreTx,
         user_id: Uuid,
         session_hash: Option<&str>,
     ) -> Result<bool, AppError> {
@@ -1240,14 +1309,7 @@ impl OAuthService {
             return Ok(false);
         };
 
-        let row: Option<Session> = sqlx::query_as::<_, Session>(SELECT_SESSION_BY_HASH_FOR_UPDATE)
-            .bind(hash)
-            .bind(user_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(AppError::from)?;
-
-        let Some(session) = row else {
+        let Some(session) = tx.sessions().get_session_locked(hash, user_id).await? else {
             return Ok(false);
         };
 
@@ -1258,100 +1320,20 @@ impl OAuthService {
     }
 }
 
-async fn fetch_user_by_id<'c, E>(executor: E, user_id: Uuid) -> Result<Option<User>, AppError>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query_as::<_, User>(SELECT_USER_BY_ID)
-        .bind(user_id)
-        .fetch_optional(executor)
-        .await
-        .map_err(AppError::from)
-}
-
-async fn fetch_user_by_email<'c, E>(executor: E, email: &str) -> Result<Option<User>, AppError>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query_as::<_, User>(SELECT_USER_BY_EMAIL_LOWER)
-        .bind(email)
-        .fetch_optional(executor)
-        .await
-        .map_err(AppError::from)
-}
-
-async fn fetch_link_by_provider_uid<'c, E>(
-    executor: E,
-    provider_id: &str,
-    provider_user_id: &str,
-) -> Result<Option<OAuthAccount>, AppError>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query_as::<_, OAuthAccount>(SELECT_LINK_BY_PROVIDER_UID)
-        .bind(provider_id)
-        .bind(provider_user_id)
-        .fetch_optional(executor)
-        .await
-        .map_err(AppError::from)
-}
-
-async fn insert_user<'c, E>(executor: E, user: &User) -> Result<(), sqlx::Error>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query(INSERT_USER)
-        .bind(user.id)
-        .bind(&user.email)
-        .bind(&user.password_hash)
-        .bind(user.email_verified)
-        .bind(user.created_at)
-        .bind(user.updated_at)
-        .execute(executor)
-        .await?;
-    Ok(())
-}
-
-async fn insert_oauth_account<'c, E>(executor: E, row: &OAuthAccount) -> Result<(), sqlx::Error>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query(INSERT_OAUTH_ACCOUNT)
-        .bind(row.id)
-        .bind(row.user_id)
-        .bind(&row.provider_id)
-        .bind(&row.provider_user_id)
-        .bind(&row.email)
-        .bind(row.created_at)
-        .bind(row.updated_at)
-        .execute(executor)
-        .await?;
-    Ok(())
-}
-
-/// Rolls back without masking the original error.
-async fn rollback_quietly(tx: Transaction<'_, Postgres>) {
-    if let Err(err) = tx.rollback().await {
-        tracing::debug!(err = %err, "oauth transaction rollback failed");
-    }
-}
-
-/// Detects PostgreSQL unique constraint violation (SQLSTATE 23505).
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Database(db_err) => db_err.code().as_deref() == Some("23505"),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use async_trait::async_trait;
+    #[cfg(feature = "postgres")]
+    use sqlx::PgPool;
+    #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
+    #[cfg(feature = "postgres")]
     use sqlx::{Connection, PgConnection};
 
     #[derive(Debug)]
+    #[cfg(feature = "postgres")]
     struct MockProvider {
         id: &'static str,
         user_info: UserInfo,
@@ -1359,6 +1341,7 @@ mod tests {
     }
 
     #[async_trait]
+    #[cfg(feature = "postgres")]
     impl OAuthProvider for MockProvider {
         fn id(&self) -> &'static str {
             self.id
@@ -1394,6 +1377,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     fn test_service_with_mock(user_info: UserInfo, exchange_fail: bool) -> OAuthService {
         let mut cfg = Config {
             database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
@@ -1404,9 +1388,14 @@ mod tests {
         let pool = PgPoolOptions::new()
             .connect_lazy(&cfg_arc.database_url)
             .expect("lazy pool");
-        let session_service = Arc::new(SessionService::new(pool.clone(), Arc::clone(&cfg_arc)));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let session_service = Arc::new(SessionService::new(
+            Arc::clone(&store),
+            Arc::clone(&cfg_arc),
+        ));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&cfg_arc),
             Arc::new(crate::config::AppConfig::default()),
         ));
@@ -1422,7 +1411,7 @@ mod tests {
         );
 
         OAuthService::with_providers(
-            pool,
+            store,
             cfg_arc,
             session_service,
             totp_service,
@@ -1431,6 +1420,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "postgres")]
     fn alice_user_info() -> UserInfo {
         UserInfo {
             provider_id: "google".to_string(),
@@ -1443,6 +1433,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_provider_lookup_and_not_found() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1458,6 +1449,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_get_authorization_url_sets_cookie_and_params() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1474,6 +1466,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_invalid_state_rejection() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1499,6 +1492,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_empty_code_rejection() {
         let svc = test_service_with_mock(alice_user_info(), false);
 
@@ -1528,6 +1522,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_pre_hijacking_guard_rejects_unverified_provider_email() {
         let unverified_user_info = UserInfo {
             provider_id: "google".to_string(),
@@ -1566,6 +1561,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_rejects_empty_verified_email() {
         let empty_email_user_info = UserInfo {
             provider_id: "google".to_string(),
@@ -1603,6 +1599,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_handle_callback_rejects_missing_email() {
         let missing_email_user_info = UserInfo {
             provider_id: "google".to_string(),
@@ -1640,6 +1637,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_identity_to_user_rejects_missing_email() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let info = UserInfo {
@@ -1657,6 +1655,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_identity_to_user_rejects_empty_email() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let info = UserInfo {
@@ -1674,6 +1673,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_link_identity_to_user_rejects_unverified_email() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let info = UserInfo {
@@ -1691,6 +1691,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_clear_state_cookie_and_state_mgr_accessors() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let clear_cookie = svc.clear_state_cookie();
@@ -1751,6 +1752,7 @@ mod tests {
 
     /// A verified user with an enabled factor, plus a service whose provider resolves to
     /// that user, so the callback's gate takes the challenge branch.
+    #[cfg(feature = "postgres")]
     async fn gate_user_with_enabled_factor(ctx: &OAuthDbContext) -> (Uuid, OAuthService) {
         let email = format!("totp-oauth-{}@example.com", Uuid::new_v4().simple());
         let user_id: Uuid = sqlx::query_scalar(
@@ -1791,6 +1793,7 @@ mod tests {
     /// A failed challenge mint is infrastructure, not user input: it must surface as
     /// `TwoFactorUnavailable` (503) rather than a `Database` error (500).
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn challenge_mint_failure_maps_to_two_factor_unavailable() {
         let Some(ctx) = setup_oauth_db_context().await else {
             return;
@@ -1831,8 +1834,10 @@ mod tests {
     }
 
     /// Discarding global subscriber that reports maximum interest.
+    #[cfg(feature = "postgres")]
     struct DiscardSubscriber;
 
+    #[cfg(feature = "postgres")]
     impl tracing::Subscriber for DiscardSubscriber {
         fn register_callsite(
             &self,
@@ -1872,6 +1877,7 @@ mod tests {
     /// subscriber-less thread is not cached as `Interest::never()` for the whole process.
     ///
     /// Mirrors `tests/common/mod.rs::install_global_log_sink`, which this test target cannot import.
+    #[cfg(feature = "postgres")]
     fn install_global_log_sink() {
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {
@@ -1882,6 +1888,7 @@ mod tests {
 
     /// Drive the injected mint failure the way the callback does. Returns `false` when the
     /// DB-backed suite is skipped.
+    #[cfg(feature = "postgres")]
     async fn drive_rejected_challenge_mint() -> bool {
         let Some(ctx) = setup_oauth_db_context().await else {
             return false;
@@ -1916,6 +1923,7 @@ mod tests {
     /// The mint-failure log must carry the SQLx cause: `AppError`'s display is a fixed
     /// summary, so without the source a real mint failure is undiagnosable.
     #[test]
+    #[cfg(feature = "postgres")]
     fn challenge_mint_failure_logs_the_underlying_database_error() {
         install_global_log_sink();
         let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1971,6 +1979,7 @@ mod tests {
     /// A cleanup that stalls before it can connect must not hold the dropping thread
     /// past its bound.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn cleanup_stalled_before_connecting_returns_at_the_deadline() {
         // A lazy pool never connects; `Drop` reads only its options, and the stall parks
         // the cleanup before it would use them, so this test needs no database.
@@ -2003,12 +2012,14 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     struct OAuthDbContext {
         pool: PgPool,
         config: Arc<Config>,
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(feature = "postgres")]
     async fn setup_oauth_db_context() -> Option<OAuthDbContext> {
         let guard = crate::db::DB_TEST_LOCK.lock().await;
         dotenvy::dotenv().ok();
@@ -2046,14 +2057,18 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "postgres")]
     fn oauth_service_over_pool(
         pool: &PgPool,
         config: Arc<Config>,
         user_info: UserInfo,
     ) -> OAuthService {
-        let session_service = Arc::new(SessionService::new(pool.clone(), Arc::clone(&config)));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let session_service =
+            Arc::new(SessionService::new(Arc::clone(&store), Arc::clone(&config)));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&config),
             Arc::new(crate::config::AppConfig::default()),
         ));
@@ -2067,7 +2082,7 @@ mod tests {
             }),
         );
         OAuthService::with_providers(
-            pool.clone(),
+            store,
             config,
             session_service,
             totp_service,
@@ -2076,6 +2091,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "postgres")]
     fn extract_state_token(auth_url: &str) -> String {
         auth_url
             .split("state=")
@@ -2091,6 +2107,7 @@ mod tests {
     ///
     /// The trigger name is unique per run, so residue from a crashed run cannot block a
     /// later one, and the predicate is scoped to one freshly created user.
+    #[cfg(feature = "postgres")]
     struct RejectedChallengeInsert {
         pool: PgPool,
         trigger: String,
@@ -2101,6 +2118,7 @@ mod tests {
         deadline: Option<std::time::Duration>,
     }
 
+    #[cfg(feature = "postgres")]
     impl RejectedChallengeInsert {
         async fn install(pool: &PgPool, user_id: Uuid) -> Self {
             let trigger = format!("oauth_test_reject_challenge_{}", Uuid::new_v4().simple());
@@ -2154,6 +2172,7 @@ mod tests {
 
     /// Bound on the cleanup drops: `DROP TRIGGER` takes `ACCESS EXCLUSIVE`, so another
     /// backend holding the table would otherwise hang the test binary.
+    #[cfg(feature = "postgres")]
     const CLEANUP_TIMEOUT: &str = "5s";
 
     /// Bound on the whole cleanup — connect plus both drops — measured from thread spawn.
@@ -2165,19 +2184,23 @@ mod tests {
     /// thread, which can still drop a trigger a later test has already re-installed, so
     /// detaching must stay a last resort. Tests may override this bound via
     /// `RejectedChallengeInsert.deadline`.
+    #[cfg(feature = "postgres")]
     const CLEANUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
     /// How late the dropping frame may return after the deadline before it counts
     /// as stuck.
+    #[cfg(feature = "postgres")]
     const CLEANUP_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// How long the proof test parks the cleanup: past the test deadline, so an
     /// unbounded wait trips the elapsed assertion instead of hanging the binary.
+    #[cfg(feature = "postgres")]
     const CLEANUP_STALL: std::time::Duration = std::time::Duration::from_millis(500);
 
     /// Drop the trigger and its function in one bounded transaction.
     ///
     /// `IF EXISTS` makes a retry after a timeout safe.
+    #[cfg(feature = "postgres")]
     async fn drop_injection(
         connection: &mut PgConnection,
         statements: [String; 2],
@@ -2204,12 +2227,14 @@ mod tests {
     /// The real failure mode — a connect that neither completes nor is refused — cannot
     /// be produced deterministically against a live server, so a test hands the guard a
     /// gate instead.
+    #[cfg(feature = "postgres")]
     struct CleanupStall {
         park_for: std::time::Duration,
         released: std::sync::Mutex<Option<bool>>,
         wake: std::sync::Condvar,
     }
 
+    #[cfg(feature = "postgres")]
     impl CleanupStall {
         fn new(park_for: std::time::Duration) -> Self {
             Self {
@@ -2241,6 +2266,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     impl Drop for RejectedChallengeInsert {
         fn drop(&mut self) {
             if !self.armed {
@@ -2304,6 +2330,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     async fn reject_challenge_inserts_for(pool: &PgPool, user_id: Uuid) -> RejectedChallengeInsert {
         RejectedChallengeInsert::install(pool, user_id).await
     }

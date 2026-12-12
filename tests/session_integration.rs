@@ -64,7 +64,7 @@ async fn create_and_verify_user(app: &TestApp) -> (String, String) {
 
     sqlx::query("UPDATE users SET email_verified = true WHERE email = $1")
         .bind(&email)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("ensure email verified");
 
@@ -642,7 +642,7 @@ async fn test_idle_expiry_integration() {
     sqlx::query("UPDATE sessions SET last_active_at = NOW() - make_interval(secs => $1) WHERE token_hash = $2")
         .bind(idle_secs as f64)
         .bind(&hash)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .unwrap();
 
@@ -668,7 +668,7 @@ async fn test_idle_expiry_integration() {
     // Verify row was eagerly purged from database
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
         .bind(&hash)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0, "idle expired session must be eagerly deleted");
@@ -697,7 +697,7 @@ async fn test_absolute_expiry_integration() {
     // Fast-forward absolute_expires_at into the past
     sqlx::query("UPDATE sessions SET absolute_expires_at = NOW() - INTERVAL '10 seconds' WHERE token_hash = $1")
         .bind(&hash)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .unwrap();
 
@@ -722,7 +722,7 @@ async fn test_absolute_expiry_integration() {
     // Verify eager deletion
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
         .bind(&hash)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0, "absolute expired session must be eagerly deleted");
@@ -936,7 +936,7 @@ async fn test_bearer_expired_session_rejected() {
         "UPDATE sessions SET absolute_expires_at = NOW() - INTERVAL '1 hour' WHERE token_hash = $1",
     )
     .bind(&hash)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -958,7 +958,7 @@ async fn test_bearer_expired_session_rejected() {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
         .bind(&hash)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0, "expired bearer session must be eagerly purged");

@@ -80,9 +80,12 @@ async fn setup_oauth_test_app(
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg.clone());
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
     let oauth_service = Arc::new(OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         session_service.clone(),
         Arc::clone(&app.state.totp_service),
@@ -193,7 +196,7 @@ async fn test_oauth_google_end_to_end_flow() {
         "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE email = $1",
     )
     .bind(&test_email)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .expect("user provisioned in users table");
     assert!(user_row.email_verified);
@@ -205,7 +208,7 @@ async fn test_oauth_google_end_to_end_flow() {
         "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE user_id = $1",
     )
     .bind(user_row.id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .expect("oauth link row created");
     assert_eq!(oauth_row.provider_id, "google");
@@ -287,7 +290,7 @@ async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestA
     .bind(user_id)
     .bind(email)
     .bind("$unusable$oauth$test")
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("insert TOTP-enabled local user");
 
@@ -401,7 +404,7 @@ async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
         user_id
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         0,
         "no session may exist before the second factor is verified"
     );
@@ -462,7 +465,7 @@ async fn oauth_callback_2fa_non_browser_response_is_unchanged() {
     }
 
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         0,
         "no session may exist before the second factor is verified"
     );
@@ -610,7 +613,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
     .bind(true)
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -665,7 +668,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&test_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 1);
@@ -674,7 +677,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
         "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE user_id = $1"
     )
     .bind(existing_user_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(link.provider_id, "google");
@@ -1247,11 +1250,14 @@ async fn test_oauth_link_initiate_and_callback_flow() {
     .bind(test_email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
-    let session_service = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (_session, session_token) = session_service
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1316,7 +1322,7 @@ async fn test_oauth_link_initiate_and_callback_flow() {
         "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE provider_id = 'google' AND provider_user_id = $1",
     )
     .bind(test_sub)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
 
@@ -1398,11 +1404,14 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
     .bind(test_email)
     .bind("argon2id$somehash")
     .bind(true)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
-    let session_service = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (_session, session_token) = session_service
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1448,7 +1457,7 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
         "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE provider_id = 'google' AND provider_user_id = $1",
     )
     .bind(test_sub)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
 

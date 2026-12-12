@@ -411,7 +411,7 @@ async fn test_require_auth_live_session_cookie_and_bearer_lifecycle() {
     .bind(user_id)
     .bind(&email)
     .bind("test_placeholder_hash")
-    .execute(&state.pool)
+    .execute(&pool)
     .await
     .expect("insert test user");
 

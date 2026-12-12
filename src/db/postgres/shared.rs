@@ -387,14 +387,7 @@ pub async fn record_rate_hits_dual(
     }
 
     let eval_second = if equal_keys {
-        evaluate_rate_window(
-            &eval_first.attempts,
-            eval_first.locked_until,
-            now_us,
-            second.window,
-            second.max_attempts,
-            second.cooldown,
-        )
+        eval_first.clone()
     } else {
         let (second_attempts_json, second_locked_dt) = second_row;
         let second_stored = decode_attempts(second_attempts_json)?;

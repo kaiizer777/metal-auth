@@ -330,8 +330,7 @@ pub trait SharedStateStore: Send + Sync {
     /// operation: both admitted, or neither key recorded. A rejection
     /// writes nothing (prior charges on either key stay intact) and never
     /// erases another replica's hit or lockout. Eviction excludes both
-    /// keys. Equal keys charge the same row twice, sequentially, under
-    /// the same both-or-neither rule.
+    /// keys. Equal keys charge the row once, using the first spec.
     async fn record_rate_hits_dual(
         &self,
         first_key: &str,
@@ -684,14 +683,7 @@ impl SharedStateStore for InMemorySharedStateStore {
         }
         let equal_keys = first_key == second_key;
         let eval_second = if equal_keys {
-            evaluate_rate_window(
-                &eval_first.attempts,
-                eval_first.locked_until,
-                now_us,
-                second.window,
-                second.max_attempts,
-                second.cooldown,
-            )
+            eval_first.clone()
         } else {
             let (second_attempts, second_locked) = stored(&state, second_key);
             evaluate_rate_window(
@@ -1307,19 +1299,27 @@ mod shared_state_tests {
     }
 
     #[tokio::test]
-    async fn dual_equal_keys_charge_twice() {
+    async fn dual_equal_keys_charge_once() {
         let store = InMemorySharedStateStore::new();
         let window = Duration::from_secs(60);
         set_at(&store, 6300);
+        // First spec wins: the second spec (max 1) is not evaluated.
         assert_eq!(
             store
-                .record_rate_hits_dual("k", spec(window, 2), "k", spec(window, 2), 10)
+                .record_rate_hits_dual("k", spec(window, 2), "k", spec(window, 1), 10)
                 .await
                 .unwrap(),
             DualRateHitOutcome::Admitted
         );
-        assert!(matches!(
+        // Exactly one charge landed: one more admits at max 2, then trips.
+        assert_eq!(
             hit_at(&store, "k", 6301, window, 2, None, 10).await,
+            RateHitOutcome::Admitted {
+                newly_inserted: false
+            }
+        );
+        assert!(matches!(
+            hit_at(&store, "k", 6302, window, 2, None, 10).await,
             RateHitOutcome::Exceeded { .. }
         ));
     }

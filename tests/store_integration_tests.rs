@@ -1004,6 +1004,36 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
     shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
     shared.reset_rate_key(&dual_b).await.expect("clear dual_b");
 
+    // Equal keys charge once, using the first spec (second max=1 ignored).
+    let dual_eq = key("dual_eq");
+    shared.set_test_now(Some(at(615)));
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_eq, dual_spec(2), &dual_eq, dual_spec(1), 10)
+            .await
+            .expect("equal-keys dual"),
+        DualRateHitOutcome::Admitted
+    );
+    shared.set_test_now(Some(at(616)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&dual_eq, window, 2, None, 10)
+            .await
+            .expect("second charge after equal-keys dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(617)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_eq, window, 2, None, 10)
+            .await
+            .expect("third charge after equal-keys dual"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared.reset_rate_key(&dual_eq).await.expect("clear dual_eq");
+
     // A rolled-back dual cannot erase a concurrent legitimate charge:
     // seed one attempt on dual_a, race a single charge against a dual
     // that fails capacity on dual_c, then dual_a holds exactly two.
@@ -2543,7 +2573,7 @@ mod mongo_contract_tests {
         assert_eq!(physical_window_count(&fixture.store).await, 0);
         assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
 
-        // Equal keys claim at most one slot for both charges.
+        // Equal keys charge once and claim at most one slot.
         shared.set_test_now(Some(at(0)));
         assert_eq!(
             shared

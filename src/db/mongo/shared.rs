@@ -635,6 +635,9 @@ pub async fn record_rate_hits_dual(
             return Err(err);
         }
     };
+    if equal_keys {
+        return Ok(DualRateHitOutcome::Admitted);
+    }
     match charge_one(
         db,
         clock,

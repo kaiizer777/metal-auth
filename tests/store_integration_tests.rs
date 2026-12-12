@@ -1174,7 +1174,127 @@ async fn assert_shared_state_cross_instance(
         RateHitOutcome::Lockout { .. }
     ));
 
-    for key in [&expired_key, &cap1_key, &cap2_key] {
+    // Survivor selection across instances: with two unlocked candidates
+    // at capacity, the soonest-expiring row is the victim and the
+    // later-expiring row keeps its counter.
+    shared_a
+        .prune_expired(at(31_536_000))
+        .await
+        .expect("clear rows for survivor leg");
+    let early_key = format!("xinst_{suffix}_early");
+    let late_key = format!("xinst_{suffix}_late");
+    let fresh_key = format!("xinst_{suffix}_fresh");
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&early_key, at(200), Duration::from_secs(10), 5, None, 2)
+            .await
+            .expect("record early-expiring candidate via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&late_key, at(201), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record late-expiring candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&fresh_key, at(202), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record fresh row over capacity via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&late_key, at(203), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("re-hit surviving candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&early_key, at(204), Duration::from_secs(10), 5, None, 2)
+            .await
+            .expect("re-hit evicted candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    // Tie-break: equal expiries evict the smallest key.
+    shared_a
+        .prune_expired(at(31_536_000))
+        .await
+        .expect("clear rows for tie-break leg");
+    let tie_a_key = format!("xinst_{suffix}_tie_a");
+    let tie_b_key = format!("xinst_{suffix}_tie_b");
+    let tie_fresh_key = format!("xinst_{suffix}_tie_fresh");
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&tie_b_key, at(300), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record tie candidate b via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&tie_a_key, at(300), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record tie candidate a via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&tie_fresh_key, at(301), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record fresh row over tied capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&tie_b_key, at(302), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("re-hit tie survivor via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&tie_a_key, at(303), Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("re-hit evicted tie candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    for key in [
+        &expired_key,
+        &cap1_key,
+        &cap2_key,
+        &early_key,
+        &late_key,
+        &fresh_key,
+        &tie_a_key,
+        &tie_b_key,
+        &tie_fresh_key,
+    ] {
         let _ = shared_a.reset_rate_key(key).await;
     }
 }
@@ -1555,6 +1675,7 @@ mod mysql_contract_tests {
             );
             return;
         };
+        assert_shared_state_lifecycle(&store_a).await;
         assert_shared_state_cross_instance(&store_a, &store_b).await;
     }
 }
@@ -1742,6 +1863,7 @@ mod mongo_contract_tests {
             fixture.store.is_replica_set(),
             allow_standalone,
         );
+        assert_shared_state_lifecycle(&fixture.store).await;
         assert_shared_state_cross_instance(&fixture.store, &store_b).await;
         fixture.teardown().await;
     }

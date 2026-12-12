@@ -4,7 +4,9 @@ use bson::{Binary, DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
 use mongodb::{
     ClientSession, Database,
-    options::{Collation, CollationStrength, FindOneOptions},
+    options::{
+        Collation, CollationStrength, FindOneAndUpdateOptions, FindOneOptions, ReturnDocument,
+    },
 };
 use uuid::Uuid;
 
@@ -43,6 +45,7 @@ pub async fn create_user(
         email_verified: false,
         created_at: BsonDateTime::from_chrono(now),
         updated_at: BsonDateTime::from_chrono(now),
+        version: 0,
     };
 
     let coll = db.collection::<UserDoc>(USERS_COLLECTION);
@@ -404,8 +407,20 @@ pub async fn get_password_hash_locked(
 ) -> Result<Option<String>, AppError> {
     let filter = doc! { "_id": bson::Uuid::from(user_id) };
     let coll = db.collection::<UserDoc>(USERS_COLLECTION);
+    // Fence: inside a real transaction, bump `version` so a concurrent
+    // writer of this document conflicts at commit (plain reads register
+    // no write intent). No session: plain read, exactly as before.
+    // Absent document matches nothing and returns None (no upsert).
+    let options = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
     let res = match session.as_deref_mut() {
-        Some(s) => coll.find_one(filter).session(s).await,
+        Some(s) => {
+            coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
+                .with_options(options)
+                .session(s)
+                .await
+        }
         None => coll.find_one(filter).await,
     }
     .map_err(AppError::from)?;

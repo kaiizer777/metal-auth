@@ -23,9 +23,11 @@ pub trait UserStore: Send + Sync {
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError>;
     /// Read the current `password_hash` holding the user row lock until the
     /// surrounding transaction ends: Postgres `FOR NO KEY UPDATE`, MySQL
-    /// `FOR UPDATE`, Mongo a session read (no row lock; replica-set
-    /// transaction conflicts surface at commit). On a non-transactional
-    /// store the lock is released immediately and this is a plain read.
+    /// `FOR UPDATE`, Mongo a tx-scoped `$inc version` fence on the user
+    /// document (a concurrent writer conflicts at commit; callers retry
+    /// the whole transaction body on write conflict). Absent user -> `None`.
+    /// On a non-transactional store (standalone pseudo-transaction) the
+    /// fence is inert and this is a plain read.
     async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError>;
 }
 
@@ -63,7 +65,8 @@ pub trait SessionStore: Send + Sync {
     async fn delete_expired_sessions(&self) -> Result<u64, AppError>;
     /// Read one session by token hash and user id holding the session row
     /// lock until the surrounding transaction ends: Postgres/MySQL
-    /// `FOR UPDATE`, Mongo a session read (no row lock).
+    /// `FOR UPDATE`, Mongo a tx-scoped `$inc version` fence on the session
+    /// document; absent session -> `None`; inert outside a real transaction.
     async fn get_session_locked(
         &self,
         token_hash: &str,
@@ -176,8 +179,10 @@ pub trait TotpStore: Send + Sync {
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError>;
     /// Read `totp_secrets.enabled` holding a share lock on the secret row
     /// until the surrounding transaction ends: Postgres/MySQL `FOR SHARE`,
-    /// Mongo a session read (no row lock, so no exclusion of a concurrent
-    /// activation). Absent row reads as `false`.
+    /// Mongo a tx-scoped `$inc version` fence on the factor document, so a
+    /// concurrent activation conflicts at commit (callers retry the whole
+    /// transaction body). Absent row reads as `false` and is not fenced
+    /// (PG parity: no row, no lock). Inert outside a real transaction.
     async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError>;
     /// Enable exactly the pending secret the caller verified, fenced on
     /// user + encrypted secret + `enabled = false`. `false` means the row
@@ -239,9 +244,12 @@ pub trait StoreTx: Send + Sync {
     /// by the release only reads committed state) and, when the transaction is
     /// dropped without either (cancel, panic), by a release pass on the
     /// transaction's own connection before it returns to the pool.
-    /// Mongo: no-op — a replica-set
-    /// transaction detects write conflicts at commit and the caller must
-    /// retry; the standalone opt-in has no serialization at all.
+    /// Mongo: no-op for the advisory lock itself — serialization comes
+    /// from the `$inc version` fences in the locked reads, whose write
+    /// conflicts at commit the caller retries (whole transaction body);
+    /// the standalone opt-in has no serialization at all (fences inert).
+    /// Note: standalone-opt-in `request_password_reset` still runs
+    /// non-atomically (pre-existing documented opt-in weakness).
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError>;
     /// Read the current instant once inside this transaction: Postgres
     /// `clock_timestamp()`, MySQL `UTC_TIMESTAMP(6)` (never `NOW(6)`,

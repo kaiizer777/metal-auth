@@ -2,7 +2,10 @@
 
 use bson::{DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
-use mongodb::{ClientSession, Database};
+use mongodb::{
+    ClientSession, Database,
+    options::{FindOneAndUpdateOptions, ReturnDocument},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -34,6 +37,7 @@ pub async fn create_session(
         absolute_expires_at: BsonDateTime::from_chrono(absolute_expires_at),
         session_type: session_type.to_string(),
         csrf_token: csrf_token.map(ToString::to_string),
+        version: 0,
     };
 
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
@@ -53,8 +57,18 @@ pub async fn get_session_by_token_hash(
 ) -> Result<Option<Session>, AppError> {
     let filter = doc! { "token_hash": token_hash };
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
+    // Fence as in users: tx-scoped `$inc version`; plain read without a
+    // session; absent session returns None (no upsert).
+    let options = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
     let res = match session.as_deref_mut() {
-        Some(s) => coll.find_one(filter).session(s).await,
+        Some(s) => {
+            coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
+                .with_options(options)
+                .session(s)
+                .await
+        }
         None => coll.find_one(filter).await,
     };
 

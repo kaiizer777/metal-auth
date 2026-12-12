@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use bson::{Binary, DateTime as BsonDateTime, doc};
 use chrono::Utc;
-use mongodb::{ClientSession, Database};
+use mongodb::{
+    ClientSession, Database,
+    options::{FindOneAndUpdateOptions, ReturnDocument},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -123,6 +126,7 @@ pub async fn upsert_secret(
                     enabled: false,
                     created_at: BsonDateTime::from_chrono(now),
                     updated_at: BsonDateTime::from_chrono(now),
+                    version: 0,
                 };
                 let res = match session.as_deref_mut() {
                     Some(s) => totp_coll.insert_one(&doc).session(s).await,
@@ -358,8 +362,18 @@ pub async fn is_totp_enabled_locked(
 ) -> Result<bool, AppError> {
     let filter = doc! { "user_id": bson::Uuid::from(user_id) };
     let coll = db.collection::<TotpSecretDoc>(TOTP_SECRETS_COLLECTION);
+    // Fence as in users: tx-scoped `$inc version`; plain read without a
+    // session; absent factor row returns false (no upsert).
+    let options = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
     let res = match session.as_deref_mut() {
-        Some(s) => coll.find_one(filter).session(s).await,
+        Some(s) => {
+            coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
+                .with_options(options)
+                .session(s)
+                .await
+        }
         None => coll.find_one(filter).await,
     }
     .map_err(AppError::from)?;

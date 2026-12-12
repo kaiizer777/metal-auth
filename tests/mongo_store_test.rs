@@ -170,6 +170,7 @@ fn test_mongo_models_bson_roundtrip() {
         email_verified: false,
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let user_bson = bson::to_document(&user_doc).expect("serialize UserDoc");
     assert_eq!(user_bson.get_str("email").unwrap(), "alice@example.com");
@@ -187,6 +188,7 @@ fn test_mongo_models_bson_roundtrip() {
         created_at: bson::DateTime::from_chrono(now),
         last_active_at: bson::DateTime::from_chrono(now),
         absolute_expires_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let session_bson = bson::to_document(&session_doc).expect("serialize SessionDoc");
     let session_roundtrip: SessionDoc =
@@ -270,6 +272,7 @@ fn test_mongo_models_bson_roundtrip() {
         backup_codes: serde_json::json!(["code1", "code2"]),
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let totp_bson = bson::to_document(&totp_doc).expect("serialize TotpSecretDoc");
     let totp_roundtrip: TotpSecretDoc =
@@ -323,6 +326,7 @@ fn test_mongo_models_debug_redaction() {
         email_verified: false,
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let debug = format!("{user:?}");
     assert!(!debug.contains("super_secret_argon_hash"));
@@ -337,6 +341,7 @@ fn test_mongo_models_debug_redaction() {
         created_at: bson::DateTime::from_chrono(now),
         last_active_at: bson::DateTime::from_chrono(now),
         absolute_expires_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let debug = format!("{session:?}");
     assert!(!debug.contains("secret_token_string"));
@@ -368,6 +373,7 @@ fn test_mongo_models_debug_redaction() {
         backup_codes: serde_json::json!(["backup_code_1"]),
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let debug = format!("{totp:?}");
     assert!(!debug.contains("aes_encrypted_key"));

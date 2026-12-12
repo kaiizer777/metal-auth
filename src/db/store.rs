@@ -230,7 +230,10 @@ pub trait StoreTx: Send + Sync {
     /// ends. Postgres: `pg_advisory_xact_lock` on the user id. MySQL:
     /// `GET_LOCK` on a per-user name, released by this transaction's
     /// commit/rollback wrapper immediately before it ends (not held
-    /// through the final commit statement). Mongo: no-op — a replica-set
+    /// through the final commit statement) and, when the transaction is
+    /// dropped without either (cancel, panic), by a release pass on the
+    /// transaction's own connection before it returns to the pool.
+    /// Mongo: no-op — a replica-set
     /// transaction detects write conflicts at commit and the caller must
     /// retry; the standalone opt-in has no serialization at all.
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError>;

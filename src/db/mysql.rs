@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -479,6 +485,7 @@ impl DatabaseStore for MySqlStore {
 pub struct MySqlTx {
     tx: Arc<Mutex<Option<Transaction<'static, MySql>>>>,
     totp_locks: Arc<Mutex<Vec<String>>>,
+    active: AtomicBool,
 }
 
 impl MySqlTx {
@@ -486,6 +493,7 @@ impl MySqlTx {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
             totp_locks: Arc::new(Mutex::new(Vec::new())),
+            active: AtomicBool::new(true),
         }
     }
 
@@ -505,6 +513,56 @@ impl MySqlTx {
         }
         self.totp_locks.lock().await.clear();
         Ok(())
+    }
+}
+
+/// Whether a dropped tx still owes its connection a `RELEASE_LOCK` pass:
+/// never after a settled commit/rollback, and not when no lock is held.
+/// `held: None` (lock list contended at drop) releases conservatively —
+/// re-releasing an unheld name is a no-op.
+fn drop_release_pending(active: bool, held: Option<usize>) -> bool {
+    active && held != Some(0)
+}
+
+impl Drop for MySqlTx {
+    fn drop(&mut self) {
+        let was_active = self.active.swap(false, Ordering::SeqCst);
+        let held = self.totp_locks.try_lock().map(|held| held.len()).ok();
+        if !drop_release_pending(was_active, held) {
+            return;
+        }
+        // GET_LOCK is session-scoped: it survives rollback and returning
+        // the connection to the pool. A tx dropped without commit/rollback
+        // (cancel, panic) must release on its own connection before the
+        // connection is reused, so the release task owns the tx Arc —
+        // the connection cannot return to the pool ahead of it.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // Off-runtime drop: sqlx pool return needs a runtime too, so
+            // no release can run from here. Surface it, never swallow it.
+            tracing::error!(
+                event = "totp_lock_release_skipped_no_runtime",
+                "MySqlTx dropped with held TOTP locks and no runtime handle; \
+                 session locks may leak on the pooled connection"
+            );
+            return;
+        };
+        let tx = Arc::clone(&self.tx);
+        let locks = Arc::clone(&self.totp_locks);
+        handle.spawn(async move {
+            let names: Vec<String> = locks.lock().await.clone();
+            if names.is_empty() {
+                return;
+            }
+            let mut guard = tx.lock().await;
+            if let Some(tx) = guard.as_mut() {
+                for name in &names {
+                    let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
+                        .bind(name)
+                        .execute(&mut **tx)
+                        .await;
+                }
+            }
+        });
     }
 }
 
@@ -1013,6 +1071,9 @@ impl StoreTx for MySqlTx {
         self.release_totp_locks().await?;
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
+            // Locks released above: a failure or cancel from here must not
+            // make Drop re-release on a connection this tx no longer owns.
+            self.active.store(false, Ordering::SeqCst);
             tx.commit().await.map_err(AppError::from)?;
         }
         Ok(())
@@ -1022,6 +1083,7 @@ impl StoreTx for MySqlTx {
         self.release_totp_locks().await?;
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
+            self.active.store(false, Ordering::SeqCst);
             tx.rollback().await.map_err(AppError::from)?;
         }
         Ok(())
@@ -1119,5 +1181,26 @@ mod tests {
     fn test_non_database_error_returns_false() {
         let err = sqlx::Error::RowNotFound;
         assert!(!is_mysql_duplicate_key_error(&err));
+    }
+
+    #[test]
+    fn dropped_active_tx_with_locks_releases_on_drop() {
+        assert!(drop_release_pending(true, Some(1)));
+    }
+
+    #[test]
+    fn settled_tx_skips_drop_release() {
+        assert!(!drop_release_pending(false, Some(1)));
+        assert!(!drop_release_pending(false, None));
+    }
+
+    #[test]
+    fn active_tx_without_locks_skips_drop_release() {
+        assert!(!drop_release_pending(true, Some(0)));
+    }
+
+    #[test]
+    fn contended_lock_list_releases_conservatively() {
+        assert!(drop_release_pending(true, None));
     }
 }

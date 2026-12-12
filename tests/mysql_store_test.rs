@@ -921,6 +921,31 @@ async fn test_mysql_concurrency_gap_lock_totp_enrollment() {
 }
 
 #[tokio::test]
+async fn test_mysql_dropped_tx_releases_totp_lock() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!("skipping test_mysql_dropped_tx_releases_totp_lock: MYSQL_URL not set");
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    let user_id = Uuid::new_v4();
+
+    let mut tx = store.begin().await.expect("begin tx");
+    tx.lock_totp_user(user_id).await.expect("lock totp user");
+    // Drop without commit/rollback (cancel/panic path): the session-scoped
+    // GET_LOCK must still be released on that connection.
+    drop(tx);
+
+    let mut tx = store.begin().await.expect("begin second tx");
+    let acquired = tokio::time::timeout(Duration::from_secs(10), tx.lock_totp_user(user_id)).await;
+    assert!(
+        matches!(&acquired, Ok(Ok(()))),
+        "second tx must acquire the dropped tx's TOTP lock, got: {:?}",
+        acquired.map(|r| r.map_err(|e| e.to_string()))
+    );
+    tx.rollback().await.expect("rollback second tx");
+}
+
+#[tokio::test]
 async fn test_mysql_concurrency_single_use_token_race() {
     let Some(pool) = get_test_mysql_pool().await else {
         eprintln!("skipping test_mysql_concurrency_single_use_token_race: MYSQL_URL not set");

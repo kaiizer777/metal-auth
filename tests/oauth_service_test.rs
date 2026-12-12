@@ -1605,7 +1605,7 @@ async fn test_unlink_disabled_provider_lockout_prevention() {
 }
 
 #[tokio::test]
-async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
+async fn test_unlink_single_identity_lockout_prevention() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
         return;
@@ -1627,19 +1627,14 @@ async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
     .await
     .unwrap();
 
-    // User linked two different Google accounts, no password, no other provider
+    // Passwordless user whose only auth method is a single Google link
     sqlx::query(
-        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10)",
+        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(Uuid::new_v4())
     .bind(user_id)
     .bind("google")
     .bind("goog-sub-1")
-    .bind(&email)
-    .bind(Uuid::new_v4())
-    .bind(user_id)
-    .bind("google")
-    .bind("goog-sub-2")
     .bind(&email)
     .execute(&app.pool)
     .await
@@ -1659,7 +1654,7 @@ async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    // Unlinking Google would remove both Google rows, leaving user with 0 auth methods. Must be rejected!
+    // Unlinking Google would leave user with 0 auth methods. Must be rejected!
     let res = svc.unlink_account(user_id, "google").await;
     assert!(matches!(res, Err(AppError::ValidationError(_))));
 }

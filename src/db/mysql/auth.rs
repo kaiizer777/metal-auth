@@ -298,6 +298,20 @@ where
     Ok(result.rows_affected())
 }
 
+pub async fn get_password_hash_locked<'e, E>(
+    executor: E,
+    user_id: Uuid,
+) -> Result<Option<String>, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(AppError::from)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

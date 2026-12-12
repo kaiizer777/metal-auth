@@ -349,3 +349,162 @@ pub async fn prune_used_codes(
 
     Ok(res.deleted_count)
 }
+
+pub async fn is_totp_enabled_locked(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    let filter = doc! { "user_id": bson::Uuid::from(user_id) };
+    let coll = db.collection::<TotpSecretDoc>(TOTP_SECRETS_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.find_one(filter).session(s).await,
+        None => coll.find_one(filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(res.map(|secret| secret.enabled).unwrap_or_default())
+}
+
+pub async fn activate_pending_secret(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    user_id: Uuid,
+    encrypted_secret: &[u8],
+) -> Result<bool, AppError> {
+    let filter = doc! {
+        "user_id": bson::Uuid::from(user_id),
+        "encrypted_secret": Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: encrypted_secret.to_vec(),
+        },
+        "enabled": false,
+    };
+    let update = doc! {
+        "$set": {
+            "enabled": true,
+            "updated_at": BsonDateTime::from_chrono(Utc::now()),
+        }
+    };
+    let coll = db.collection::<TotpSecretDoc>(TOTP_SECRETS_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.update_one(filter, update).session(s).await,
+        None => coll.update_one(filter, update).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(res.matched_count > 0)
+}
+
+pub async fn consume_backup_code(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    user_id: Uuid,
+    matched_hash: &str,
+) -> Result<bool, AppError> {
+    let filter = doc! {
+        "user_id": bson::Uuid::from(user_id),
+        "backup_codes": matched_hash,
+    };
+    let update = doc! {
+        "$pull": { "backup_codes": matched_hash },
+        "$set": { "updated_at": BsonDateTime::from_chrono(Utc::now()) },
+    };
+    let coll = db.collection::<TotpSecretDoc>(TOTP_SECRETS_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.update_one(filter, update).session(s).await,
+        None => coll.update_one(filter, update).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(res.matched_count > 0)
+}
+
+pub async fn delete_secret_and_used_codes(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let filter = doc! { "user_id": bson::Uuid::from(user_id) };
+    let coll = db.collection::<TotpSecretDoc>(TOTP_SECRETS_COLLECTION);
+    match session.as_deref_mut() {
+        Some(s) => coll.delete_one(filter.clone()).session(s).await,
+        None => coll.delete_one(filter.clone()).await,
+    }
+    .map_err(AppError::from)?;
+
+    let coll = db.collection::<TotpUsedCodeDoc>(TOTP_USED_CODES_COLLECTION);
+    match session.as_deref_mut() {
+        Some(s) => coll.delete_many(filter).session(s).await,
+        None => coll.delete_many(filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(())
+}
+
+pub async fn record_used_code_guarded(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    user_id: Uuid,
+    code_hash: &[u8],
+    used_at: chrono::DateTime<Utc>,
+    window_end: chrono::DateTime<Utc>,
+    prune_cutoff: chrono::DateTime<Utc>,
+) -> Result<bool, AppError> {
+    let prune_filter = doc! {
+        "user_id": bson::Uuid::from(user_id),
+        "used_at": { "$lt": BsonDateTime::from_chrono(prune_cutoff) },
+    };
+    let coll = db.collection::<TotpUsedCodeDoc>(TOTP_USED_CODES_COLLECTION);
+    match session.as_deref_mut() {
+        Some(s) => coll.delete_many(prune_filter).session(s).await,
+        None => coll.delete_many(prune_filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    if Utc::now() >= window_end {
+        return Ok(false);
+    }
+
+    let doc = TotpUsedCodeDoc {
+        id: bson::Uuid::new(),
+        user_id: bson::Uuid::from(user_id),
+        code_hash: Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: code_hash.to_vec(),
+        },
+        used_at: BsonDateTime::from_chrono(used_at),
+    };
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.insert_one(&doc).session(s).await,
+        None => coll.insert_one(&doc).await,
+    };
+
+    match res {
+        Ok(_) => Ok(true),
+        Err(e) if is_duplicate_key_error(&e) => Err(AppError::TotpCodeReplayed),
+        Err(e) => Err(AppError::from(e)),
+    }
+}
+
+pub async fn peek_two_factor_token(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    token_hash: &[u8],
+) -> Result<Option<TwoFactorToken>, AppError> {
+    let bin = Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: token_hash.to_vec(),
+    };
+    let filter = doc! { "token_hash": bin };
+    let coll = db.collection::<TwoFactorTokenDoc>(TWO_FACTOR_TOKENS_COLLECTION);
+
+    let doc = match session.as_deref_mut() {
+        Some(s) => coll.find_one(filter).session(s).await,
+        None => coll.find_one(filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(doc.map(TwoFactorToken::from))
+}

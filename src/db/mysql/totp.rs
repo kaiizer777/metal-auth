@@ -322,6 +322,148 @@ where
     Ok(result.rows_affected())
 }
 
+pub async fn is_totp_enabled_locked<'e, E>(executor: E, user_id: Uuid) -> Result<bool, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar::<_, bool>("SELECT enabled FROM totp_secrets WHERE user_id = ? FOR SHARE")
+        .bind(user_id)
+        .fetch_optional(executor)
+        .await
+        .map(|enabled| enabled.unwrap_or_default())
+        .map_err(AppError::from)
+}
+
+pub async fn activate_pending_secret<'e, E>(
+    executor: E,
+    user_id: Uuid,
+    encrypted_secret: &[u8],
+) -> Result<bool, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        r#"
+        UPDATE totp_secrets
+        SET enabled = TRUE, updated_at = UTC_TIMESTAMP(6)
+        WHERE user_id = ? AND encrypted_secret = ? AND enabled = FALSE
+        "#,
+    )
+    .bind(user_id)
+    .bind(encrypted_secret)
+    .execute(executor)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn consume_backup_code<'e, E>(
+    executor: E,
+    user_id: Uuid,
+    matched_hash: &str,
+) -> Result<bool, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        r#"
+        UPDATE totp_secrets
+        SET backup_codes = JSON_REMOVE(
+                backup_codes,
+                JSON_UNQUOTE(JSON_SEARCH(backup_codes, 'one', ?))
+            ),
+            updated_at = UTC_TIMESTAMP(6)
+        WHERE user_id = ? AND JSON_CONTAINS(backup_codes, JSON_QUOTE(?))
+        "#,
+    )
+    .bind(matched_hash)
+    .bind(user_id)
+    .bind(matched_hash)
+    .execute(executor)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn delete_secret_and_used_codes(
+    executor: &mut MySqlConnection,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM totp_secrets WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *executor)
+        .await
+        .map_err(AppError::from)?;
+    sqlx::query("DELETE FROM totp_used_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *executor)
+        .await
+        .map_err(AppError::from)?;
+
+    Ok(())
+}
+
+pub async fn record_used_code_guarded(
+    executor: &mut MySqlConnection,
+    user_id: Uuid,
+    code_hash: &[u8],
+    used_at: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+    prune_cutoff: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    sqlx::query("DELETE FROM totp_used_codes WHERE user_id = ? AND used_at < ?")
+        .bind(user_id)
+        .bind(prune_cutoff)
+        .execute(&mut *executor)
+        .await
+        .map_err(AppError::from)?;
+
+    let id = Uuid::new_v4();
+    let result = sqlx::query(
+        r#"
+        INSERT INTO totp_used_codes (id, user_id, code_hash, used_at)
+        SELECT ?, ?, ?, ? WHERE UTC_TIMESTAMP(6) < ?
+        "#,
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(code_hash)
+    .bind(used_at)
+    .bind(window_end)
+    .execute(executor)
+    .await;
+
+    match result {
+        Ok(result) => Ok(result.rows_affected() > 0),
+        Err(ref e) if crate::db::mysql::is_mysql_duplicate_key_error(e) => {
+            Err(AppError::TotpCodeReplayed)
+        }
+        Err(e) => Err(AppError::from(e)),
+    }
+}
+
+pub async fn peek_two_factor_token<'e, E>(
+    executor: E,
+    token_hash: &[u8],
+) -> Result<Option<TwoFactorToken>, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<MySql, TwoFactorToken>(
+        r#"
+        SELECT id, user_id, token_hash, credential_hash, expires_at
+        FROM two_factor_tokens
+        WHERE token_hash = ?
+        "#,
+    )
+    .bind(token_hash)
+    .fetch_optional(executor)
+    .await
+    .map_err(AppError::from)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

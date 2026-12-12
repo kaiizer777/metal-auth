@@ -379,3 +379,19 @@ pub async fn delete_verification_tokens_for_user(
 
     Ok(res.deleted_count)
 }
+
+pub async fn get_password_hash_locked(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    user_id: Uuid,
+) -> Result<Option<String>, AppError> {
+    let filter = doc! { "_id": bson::Uuid::from(user_id) };
+    let coll = db.collection::<UserDoc>(USERS_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.find_one(filter).session(s).await,
+        None => coll.find_one(filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(res.map(|user| user.password_hash))
+}

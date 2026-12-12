@@ -171,6 +171,29 @@ where
     .map_err(AppError::from)
 }
 
+pub async fn get_session_locked<'e, E>(
+    executor: E,
+    token_hash: &str,
+    user_id: Uuid,
+) -> Result<Option<Session>, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<MySql, Session>(
+        r#"
+        SELECT id, user_id, token_hash, created_at, last_active_at, absolute_expires_at, session_type, csrf_token
+        FROM sessions
+        WHERE token_hash = ? AND user_id = ?
+        FOR UPDATE
+        "#,
+    )
+    .bind(token_hash)
+    .bind(user_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(AppError::from)
+}
+
 pub async fn delete_expired_sessions<'e, E>(executor: E) -> Result<u64, AppError>
 where
     E: Executor<'e, Database = MySql>,

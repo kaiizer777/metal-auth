@@ -275,6 +275,11 @@ impl UserStore for MongoStore {
         })
         .await
     }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        let db = self.db.clone();
+        bounded(async move { auth::get_password_hash_locked(&db, None, user_id).await }).await
+    }
 }
 
 #[async_trait]
@@ -374,6 +379,17 @@ impl SessionStore for MongoStore {
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
         let db = self.db.clone();
         bounded(async move { session::delete_expired_sessions(&db, None).await }).await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_owned();
+        bounded(async move { session::get_session_locked(&db, None, &token_hash, user_id).await })
+            .await
     }
 }
 
@@ -644,6 +660,74 @@ impl TotpStore for MongoStore {
         let db = self.db.clone();
         bounded(async move { totp::prune_used_codes(&db, None, max_age).await }).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        bounded(async move { totp::is_totp_enabled_locked(&db, None, user_id).await }).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let encrypted_secret = encrypted_secret.to_vec();
+        bounded(async move {
+            totp::activate_pending_secret(&db, None, user_id, &encrypted_secret).await
+        })
+        .await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let matched_hash = matched_hash.to_owned();
+        bounded(async move { totp::consume_backup_code(&db, None, user_id, &matched_hash).await })
+            .await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let db = self.db.clone();
+        bounded(async move { totp::delete_secret_and_used_codes(&db, None, user_id).await }).await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        let code_hash = code_hash.to_vec();
+        bounded(async move {
+            totp::record_used_code_guarded(
+                &db,
+                None,
+                user_id,
+                &code_hash,
+                used_at,
+                window_end,
+                prune_cutoff,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        let db = self.db.clone();
+        let token_hash = token_hash.to_vec();
+        bounded(async move { totp::peek_two_factor_token(&db, None, &token_hash).await }).await
+    }
 }
 
 #[async_trait]
@@ -875,6 +959,24 @@ impl UserStore for MongoTx {
         })
         .await
     }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    auth::get_password_hash_locked(&db, Some(&mut *guard), user_id).await
+                }
+                None => auth::get_password_hash_locked(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1101,6 +1203,29 @@ impl SessionStore for MongoTx {
                     session::delete_expired_sessions(&db, Some(&mut *guard)).await
                 }
                 None => session::delete_expired_sessions(&db, None).await,
+            }
+        })
+        .await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_owned();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    session::get_session_locked(&db, Some(&mut *guard), &token_hash, user_id).await
+                }
+                None => session::get_session_locked(&db, None, &token_hash, user_id).await,
             }
         })
         .await
@@ -1770,6 +1895,162 @@ impl TotpStore for MongoTx {
         })
         .await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::is_totp_enabled_locked(&db, Some(&mut *guard), user_id).await
+                }
+                None => totp::is_totp_enabled_locked(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let encrypted_secret = encrypted_secret.to_vec();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::activate_pending_secret(
+                        &db,
+                        Some(&mut *guard),
+                        user_id,
+                        &encrypted_secret,
+                    )
+                    .await
+                }
+                None => totp::activate_pending_secret(&db, None, user_id, &encrypted_secret).await,
+            }
+        })
+        .await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let matched_hash = matched_hash.to_owned();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::consume_backup_code(&db, Some(&mut *guard), user_id, &matched_hash).await
+                }
+                None => totp::consume_backup_code(&db, None, user_id, &matched_hash).await,
+            }
+        })
+        .await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::delete_secret_and_used_codes(&db, Some(&mut *guard), user_id).await
+                }
+                None => totp::delete_secret_and_used_codes(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let code_hash = code_hash.to_vec();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::record_used_code_guarded(
+                        &db,
+                        Some(&mut *guard),
+                        user_id,
+                        &code_hash,
+                        used_at,
+                        window_end,
+                        prune_cutoff,
+                    )
+                    .await
+                }
+                None => {
+                    totp::record_used_code_guarded(
+                        &db,
+                        None,
+                        user_id,
+                        &code_hash,
+                        used_at,
+                        window_end,
+                        prune_cutoff,
+                    )
+                    .await
+                }
+            }
+        })
+        .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        let token_hash = token_hash.to_vec();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    totp::peek_two_factor_token(&db, Some(&mut *guard), &token_hash).await
+                }
+                None => totp::peek_two_factor_token(&db, None, &token_hash).await,
+            }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1796,6 +2077,23 @@ impl StoreTx for MongoTx {
 
     fn totp(&mut self) -> &mut dyn TotpStore {
         self
+    }
+
+    async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        // No Mongo equivalent of an advisory lock: replica-set transaction
+        // conflicts surface at commit and the caller retries. The
+        // standalone opt-in has no serialization.
+        Ok(())
+    }
+
+    async fn now(&mut self) -> Result<DateTime<Utc>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        Ok(Utc::now())
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), AppError> {

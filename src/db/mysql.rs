@@ -96,6 +96,10 @@ impl UserStore for MySqlStore {
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError> {
         auth::delete_user(&self.pool, user_id).await
     }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        auth::get_password_hash_locked(&self.pool, user_id).await
+    }
 }
 
 #[async_trait]
@@ -169,6 +173,14 @@ impl SessionStore for MySqlStore {
 
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
         session::delete_expired_sessions(&self.pool).await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        session::get_session_locked(&self.pool, token_hash, user_id).await
     }
 }
 
@@ -362,6 +374,61 @@ impl TotpStore for MySqlStore {
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError> {
         totp::prune_used_codes(&self.pool, max_age).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        totp::is_totp_enabled_locked(&self.pool, user_id).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        totp::activate_pending_secret(&self.pool, user_id, encrypted_secret).await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        totp::consume_backup_code(&self.pool, user_id, matched_hash).await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        totp::delete_secret_and_used_codes(&mut tx, user_id).await?;
+        tx.commit().await.map_err(AppError::from)
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let recorded = totp::record_used_code_guarded(
+            &mut tx,
+            user_id,
+            code_hash,
+            used_at,
+            window_end,
+            prune_cutoff,
+        )
+        .await?;
+        tx.commit().await.map_err(AppError::from)?;
+        Ok(recorded)
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        totp::peek_two_factor_token(&self.pool, token_hash).await
+    }
 }
 
 #[async_trait]
@@ -411,13 +478,33 @@ impl DatabaseStore for MySqlStore {
 /// Transaction boundary wrapper for MySQL.
 pub struct MySqlTx {
     tx: Arc<Mutex<Option<Transaction<'static, MySql>>>>,
+    totp_locks: Arc<Mutex<Vec<String>>>,
 }
 
 impl MySqlTx {
     pub fn new(tx: Transaction<'static, MySql>) -> Self {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
+            totp_locks: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    async fn release_totp_locks(&self) -> Result<(), AppError> {
+        let names: Vec<String> = self.totp_locks.lock().await.clone();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        for name in &names {
+            sqlx::query("SELECT RELEASE_LOCK(?)")
+                .bind(name)
+                .execute(&mut **tx)
+                .await
+                .map_err(AppError::from)?;
+        }
+        self.totp_locks.lock().await.clear();
+        Ok(())
     }
 }
 
@@ -457,6 +544,12 @@ impl UserStore for MySqlTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_user(&mut **tx, user_id).await
+    }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::get_password_hash_locked(&mut **tx, user_id).await
     }
 }
 
@@ -549,6 +642,16 @@ impl SessionStore for MySqlTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         session::delete_expired_sessions(&mut **tx).await
+    }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        session::get_session_locked(&mut **tx, token_hash, user_id).await
     }
 }
 
@@ -786,6 +889,61 @@ impl TotpStore for MySqlTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         totp::prune_used_codes(&mut **tx, max_age).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::is_totp_enabled_locked(&mut **tx, user_id).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::activate_pending_secret(&mut **tx, user_id, encrypted_secret).await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::consume_backup_code(&mut **tx, user_id, matched_hash).await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::delete_secret_and_used_codes(tx, user_id).await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::record_used_code_guarded(tx, user_id, code_hash, used_at, window_end, prune_cutoff)
+            .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::peek_two_factor_token(&mut **tx, token_hash).await
+    }
 }
 
 #[async_trait]
@@ -814,7 +972,45 @@ impl StoreTx for MySqlTx {
         self
     }
 
+    async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
+        // `metal-auth-totp-` + 36-char uuid fits MySQL's 64-char lock-name cap.
+        let name = format!("metal-auth-totp-{user_id}");
+        {
+            let held = self.totp_locks.lock().await;
+            if held.contains(&name) {
+                // Session-scoped GET_LOCK is reentrant; one hold mirrors the
+                // Postgres transaction lock taken for the same key.
+                return Ok(());
+            }
+        }
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, -1)")
+            .bind(&name)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(AppError::from)?;
+        if acquired != Some(1) {
+            return Err(AppError::Database(crate::db::DbError::new(
+                "failed to acquire per-user TOTP lock",
+            )));
+        }
+        self.totp_locks.lock().await.push(name);
+        Ok(())
+    }
+
+    async fn now(&mut self) -> Result<DateTime<Utc>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        let stamp: Option<chrono::NaiveDateTime> = sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(AppError::from)?;
+        stamp.map(|stamp| stamp.and_utc()).ok_or(AppError::Internal)
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), AppError> {
+        self.release_totp_locks().await?;
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
             tx.commit().await.map_err(AppError::from)?;
@@ -823,6 +1019,7 @@ impl StoreTx for MySqlTx {
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), AppError> {
+        self.release_totp_locks().await?;
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
             tx.rollback().await.map_err(AppError::from)?;

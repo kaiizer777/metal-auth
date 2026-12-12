@@ -228,3 +228,23 @@ pub async fn delete_expired_sessions(
 
     Ok(res.deleted_count)
 }
+
+pub async fn get_session_locked(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    token_hash: &str,
+    user_id: Uuid,
+) -> Result<Option<Session>, AppError> {
+    let filter = doc! {
+        "token_hash": token_hash,
+        "user_id": bson::Uuid::from(user_id),
+    };
+    let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.find_one(filter).session(s).await,
+        None => coll.find_one(filter).await,
+    };
+
+    let doc = res.map_err(AppError::from)?;
+    Ok(doc.map(Session::from))
+}

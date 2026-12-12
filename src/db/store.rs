@@ -21,6 +21,12 @@ pub trait UserStore: Send + Sync {
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), AppError>;
     async fn update_password_hash(&self, user_id: Uuid, new_hash: &str) -> Result<(), AppError>;
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError>;
+    /// Read the current `password_hash` holding the user row lock until the
+    /// surrounding transaction ends: Postgres `FOR NO KEY UPDATE`, MySQL
+    /// `FOR UPDATE`, Mongo a session read (no row lock; replica-set
+    /// transaction conflicts surface at commit). On a non-transactional
+    /// store the lock is released immediately and this is a plain read.
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError>;
 }
 
 /// Storage operations on user sessions and tokens.
@@ -55,6 +61,14 @@ pub trait SessionStore: Send + Sync {
     async fn delete_user_sessions(&self, user_id: Uuid) -> Result<u64, AppError>;
     async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<Session>, AppError>;
     async fn delete_expired_sessions(&self) -> Result<u64, AppError>;
+    /// Read one session by token hash and user id holding the session row
+    /// lock until the surrounding transaction ends: Postgres/MySQL
+    /// `FOR UPDATE`, Mongo a session read (no row lock).
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError>;
 }
 
 /// Storage operations for single-use email verification and password reset tokens.
@@ -158,6 +172,49 @@ pub trait TotpStore: Send + Sync {
     async fn delete_two_factor_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError>;
     async fn prune_expired_two_factor_tokens(&self) -> Result<u64, AppError>;
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError>;
+    /// Read `totp_secrets.enabled` holding a share lock on the secret row
+    /// until the surrounding transaction ends: Postgres/MySQL `FOR SHARE`,
+    /// Mongo a session read (no row lock, so no exclusion of a concurrent
+    /// activation). Absent row reads as `false`.
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError>;
+    /// Enable exactly the pending secret the caller verified, fenced on
+    /// user + encrypted secret + `enabled = false`. `false` means the row
+    /// was replaced or already enabled; the caller re-reads to classify.
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError>;
+    /// Atomically remove one matched backup-code hash: Postgres jsonb
+    /// `-`/`?`, MySQL `JSON_REMOVE`/`JSON_CONTAINS`, Mongo `$pull`.
+    /// `false` means the hash was already spent.
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError>;
+    /// Delete the secret row and wipe the user's used-code log.
+    /// Challenge tokens are the caller's separate concern.
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError>;
+    /// Prune used codes older than `prune_cutoff`, then insert the replay
+    /// tombstone only while the database clock is before `window_end`:
+    /// Postgres `clock_timestamp()`, MySQL `UTC_TIMESTAMP(6)`, Mongo the
+    /// application clock (weaker: no database-side arbitration).
+    /// `Ok(false)` = window passed without inserting;
+    /// `Err(TotpCodeReplayed)` = tombstone already present.
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    /// Resolve a challenge token by hash without consuming it.
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError>;
 }
 
 /// Transaction boundary granting sub-store access within an isolated atomic transaction.
@@ -169,6 +226,18 @@ pub trait StoreTx: Send + Sync {
     fn outbox(&mut self) -> &mut dyn OutboxStore;
     fn oauth(&mut self) -> &mut dyn OAuthStore;
     fn totp(&mut self) -> &mut dyn TotpStore;
+    /// Serialize TOTP code consumption for one user until this transaction
+    /// ends. Postgres: `pg_advisory_xact_lock` on the user id. MySQL:
+    /// `GET_LOCK` on a per-user name, released by this transaction's
+    /// commit/rollback wrapper immediately before it ends (not held
+    /// through the final commit statement). Mongo: no-op — a replica-set
+    /// transaction detects write conflicts at commit and the caller must
+    /// retry; the standalone opt-in has no serialization at all.
+    async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError>;
+    /// Read the current instant once inside this transaction: Postgres
+    /// `clock_timestamp()`, MySQL `UTC_TIMESTAMP(6)` (never `NOW(6)`,
+    /// which follows the session time zone), Mongo the application clock.
+    async fn now(&mut self) -> Result<DateTime<Utc>, AppError>;
     async fn commit(self: Box<Self>) -> Result<(), AppError>;
     async fn rollback(self: Box<Self>) -> Result<(), AppError>;
 }

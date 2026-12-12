@@ -261,7 +261,7 @@ impl TestResponse {
 #[derive(Clone)]
 pub struct TestApp {
     pub router: axum::Router,
-    pub pool: PgPool,
+    pub pool: Option<PgPool>,
     pub state: AppState,
     pub email_sender: Arc<CapturingEmailSender>,
     pub base_url: String,
@@ -336,9 +336,16 @@ impl TestApp {
         self.dispatch(req).await
     }
 
+    /// Live Postgres pool. Panics on non-Postgres test apps; use `state.store()` there.
+    pub fn pool(&self) -> &PgPool {
+        self.pool
+            .as_ref()
+            .expect("pool() called on a non-Postgres TestApp; use state.store() instead")
+    }
+
     /// Convenience truncation helper using the test app's pool.
     pub async fn truncate(&self) -> Result<(), sqlx::Error> {
-        truncate_tables(&self.pool).await
+        truncate_tables(self.pool()).await
     }
 
     /// Explicitly drops the isolated test MongoDB database if this [`TestApp`] was
@@ -643,7 +650,7 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
 
     Some(TestApp {
         router,
-        pool,
+        pool: Some(pool),
         state,
         email_sender,
         base_url: "https://example.com".into(),
@@ -655,12 +662,6 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
 /// Initializes a live MySQL test app with the Argon2 floor and capturing email sender.
 /// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset, not a `mysql://` URL, or the
 /// database cannot be reached or migrated.
-///
-/// # Note on `app.pool`
-/// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
-/// pool rather than the live MySQL pool. For database operations, tests and callers must
-/// use [`app.state.store()`] or [`TestApp::state`]'s store rather than `app.pool` (which
-/// will fail on any query).
 #[cfg(feature = "mysql")]
 pub async fn setup_mysql_test_app() -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
@@ -716,11 +717,6 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         trust_proxy_hops: 1,
     };
 
-    // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
-    // unreachable placeholder pool. Callers must use app.state.store() instead of app.pool.
-    let placeholder_pool =
-        sqlx::PgPool::connect_lazy("postgres://metal-auth-placeholder.invalid:1/placeholder")
-            .expect("lazy placeholder pool");
     let email_sender = Arc::new(CapturingEmailSender::new());
     let dispatcher = Arc::new(
         EmailDispatcher::new_blocking(
@@ -730,19 +726,14 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         .with_base_url("https://example.com"),
     );
 
-    let state = AppState::with_configs_dispatcher_and_store(
-        placeholder_pool.clone(),
-        cfg,
-        Some(dispatcher),
-        store,
-    )
-    .expect("setup_mysql_test_app: create test app state");
+    let state = AppState::with_configs_dispatcher_and_store(cfg, Some(dispatcher), store)
+        .expect("setup_mysql_test_app: create test app state");
     let router = metal_auth::handler::create_router(state.clone())
         .expect("setup_mysql_test_app: create router");
 
     Some(TestApp {
         router,
-        pool: placeholder_pool,
+        pool: None,
         state,
         email_sender,
         base_url: "https://example.com".into(),
@@ -865,11 +856,7 @@ impl MongoTestFixture {
 /// Panics if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset, not a `mongodb://` URL,
 /// or the server cannot be reached.
 ///
-/// # Note on `app.pool`
-/// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
-/// pool rather than the live MongoDB pool. For database operations, tests and callers must
-/// use [`app.state.store()`] or [`TestApp::state`]'s store rather than `app.pool` (which
-/// will fail on any query). Each call uses an isolated database name to prevent race conditions.
+/// Each call uses an isolated database name to prevent race conditions.
 #[cfg(feature = "mongodb")]
 pub async fn setup_mongo_test_app() -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
@@ -951,11 +938,6 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         trust_proxy_hops: 1,
     };
 
-    // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
-    // unreachable placeholder pool. Callers must use app.state.store() instead of app.pool.
-    let placeholder_pool =
-        sqlx::PgPool::connect_lazy("postgres://metal-auth-placeholder.invalid:1/placeholder")
-            .expect("lazy placeholder pool");
     let email_sender = Arc::new(CapturingEmailSender::new());
     let dispatcher = Arc::new(
         EmailDispatcher::new_blocking(
@@ -965,20 +947,15 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         .with_base_url("https://example.com"),
     );
 
-    let state = AppState::with_configs_dispatcher_and_store(
-        placeholder_pool.clone(),
-        cfg,
-        Some(dispatcher),
-        store,
-    )
-    .expect("setup_mongo_test_app: create test app state");
+    let state = AppState::with_configs_dispatcher_and_store(cfg, Some(dispatcher), store)
+        .expect("setup_mongo_test_app: create test app state");
     let router = metal_auth::handler::create_router(state.clone())
         .expect("setup_mongo_test_app: create router");
     let guard = Arc::new(MongoTestGuard::new(client, db_name));
 
     Some(TestApp {
         router,
-        pool: placeholder_pool,
+        pool: None,
         state,
         email_sender,
         base_url: "https://example.com".into(),

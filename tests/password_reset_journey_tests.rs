@@ -89,14 +89,14 @@ async fn test_journey_password_reset_full_lifecycle() {
 
     // Assert exactly 1 password reset token exists in database for this user
     assert_eq!(
-        count_reset_tokens_for_user(&app.pool, user_uuid)
+        count_reset_tokens_for_user(app.pool(), user_uuid)
             .await
             .expect("fetch reset token count post-request"),
         1,
         "database must contain exactly 1 reset token row after reset request"
     );
 
-    let user_before_reset = get_user_by_id(&app.pool, user_uuid)
+    let user_before_reset = get_user_by_id(app.pool(), user_uuid)
         .await
         .expect("fetch user before password reset");
 
@@ -127,7 +127,7 @@ async fn test_journey_password_reset_full_lifecycle() {
 
     // Assert reset token row was consumed/purged from database
     assert_eq!(
-        count_reset_tokens_for_user(&app.pool, user_uuid)
+        count_reset_tokens_for_user(app.pool(), user_uuid)
             .await
             .expect("fetch reset token count post-reset"),
         0,
@@ -135,7 +135,7 @@ async fn test_journey_password_reset_full_lifecycle() {
     );
 
     // Assert password_hash was mutated and updated_at was updated
-    let user_after_reset = get_user_by_id(&app.pool, user_uuid)
+    let user_after_reset = get_user_by_id(app.pool(), user_uuid)
         .await
         .expect("fetch user after password reset");
     assert_ne!(
@@ -282,7 +282,7 @@ async fn test_journey_password_reset_invalid_or_expired_token() {
         .reset_token_for(&email)
         .expect("reset token dispatched");
 
-    expire_reset_tokens_for_user(&app.pool, user_uuid)
+    expire_reset_tokens_for_user(app.pool(), user_uuid)
         .await
         .expect("expire reset tokens in DB");
 
@@ -363,7 +363,7 @@ async fn test_journey_password_reset_invalid_or_expired_token() {
     assert_eq!(replay_res.error_code(), Some(ErrorCode::InvalidToken));
 
     // Outstanding reset tokens count must be 0
-    let token_count = count_reset_tokens_for_user(&app.pool, user_uuid)
+    let token_count = count_reset_tokens_for_user(app.pool(), user_uuid)
         .await
         .expect("count reset tokens");
     assert_eq!(token_count, 0, "all tokens revoked after reset");
@@ -392,7 +392,7 @@ async fn test_journey_password_reset_nonexistent_email_enumeration() {
     let nonexistent_email = dynamic_email();
 
     // 1. Assert user does not exist in DB prior to request
-    let user_count = count_users_by_email(&app.pool, &nonexistent_email)
+    let user_count = count_users_by_email(app.pool(), &nonexistent_email)
         .await
         .expect("count users by email");
     assert_eq!(user_count, 0, "email must not exist in DB");
@@ -519,7 +519,7 @@ async fn test_journey_password_reset_multi_token_invalidation() {
 
     // Single-live-token policy: the second request revokes the first, so only
     // the newest token survives.
-    let token_count_pre = count_reset_tokens_for_user(&app.pool, user_uuid)
+    let token_count_pre = count_reset_tokens_for_user(app.pool(), user_uuid)
         .await
         .expect("count reset tokens");
     assert_eq!(
@@ -574,7 +574,7 @@ async fn test_journey_password_reset_multi_token_invalidation() {
     assert_eq!(reset_a_res.error_code(), Some(ErrorCode::InvalidToken));
 
     // DB token count must now be 0
-    let token_count_post = count_reset_tokens_for_user(&app.pool, user_uuid)
+    let token_count_post = count_reset_tokens_for_user(app.pool(), user_uuid)
         .await
         .expect("count reset tokens");
     assert_eq!(

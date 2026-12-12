@@ -219,7 +219,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
     // Assert zero records inserted in users or oauth_accounts
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&victim_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -227,7 +227,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
     let link_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE provider_user_id = $1")
             .bind("attacker-sub-999")
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(link_count, 0);
@@ -278,7 +278,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
     .bind(false) // UNVERIFIED local account
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -336,7 +336,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
         "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE id = $1",
     )
     .bind(victim_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(victim_row.password_hash, "victim_known_password_hash");
@@ -346,7 +346,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
     let link_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
             .bind(victim_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(link_count, 0);
@@ -380,7 +380,7 @@ async fn test_security_anti_enumeration_unusable_password() {
     .bind(true)
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -1525,7 +1525,7 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
             .expect("uuid user_id");
         let pw_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(uid)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
         assert_eq!(pw_hash, "$unusable$oauth$");
@@ -1535,7 +1535,7 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
         .bind(uid)
         .bind(provider)
         .bind(email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
         assert_eq!(linked, 1, "provider={provider}");
@@ -1603,7 +1603,7 @@ async fn test_x_missing_and_unverified_email_aborts_before_db_touch() {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&unverified_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -1687,7 +1687,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
 
@@ -1701,7 +1701,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(sessions_after, sessions_before);
@@ -1721,7 +1721,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_redeemed: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(sessions_redeemed, sessions_before + 1);

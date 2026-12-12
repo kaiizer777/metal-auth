@@ -49,8 +49,7 @@ pub struct AppState {
 impl AppState {
     #[cfg(feature = "postgres")]
     pub fn new(pool: PgPool, config: Config) -> Result<Self, AppError> {
-        let store: Arc<dyn DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(pool));
         Self::with_configs_dispatcher_and_store(config, None, store)
     }
 
@@ -115,8 +114,7 @@ impl AppState {
         config: Config,
         email_dispatcher: Option<Arc<EmailDispatcher>>,
     ) -> Result<Self, AppError> {
-        let store: Arc<dyn DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(pool));
         Self::with_configs_dispatcher_and_store(config, email_dispatcher, store)
     }
 

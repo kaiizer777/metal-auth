@@ -21,7 +21,7 @@ use uuid::Uuid;
 async fn seed_user_with_session_and_reset_token(
     app: &common::TestApp,
 ) -> (Uuid, String, String, String) {
-    let pool = &app.pool;
+    let pool = app.pool();
     let state = &app.state;
     let email = dynamic_email();
     let old_pw = dynamic_password();
@@ -69,7 +69,7 @@ async fn rotate_concurrent_with_reset_leaves_zero_live_sessions() {
         eprintln!("SKIP: DB-backed tests need DATABASE_URL");
         return;
     };
-    let pool = &app.pool;
+    let pool = app.pool();
     let state = &app.state;
 
     let (user_id, old_raw, raw_token, new_pw) = seed_user_with_session_and_reset_token(&app).await;
@@ -127,7 +127,7 @@ async fn rotate_after_committed_reset_stays_closed() {
         eprintln!("SKIP: DB-backed tests need DATABASE_URL");
         return;
     };
-    let pool = &app.pool;
+    let pool = app.pool();
     let state = &app.state;
 
     let (user_id, old_raw, raw_token, new_pw) = seed_user_with_session_and_reset_token(&app).await;
@@ -166,7 +166,7 @@ async fn rotate_waits_on_user_row_before_delete() {
         eprintln!("SKIP: DB-backed tests need DATABASE_URL");
         return;
     };
-    let pool = &app.pool;
+    let pool = app.pool();
     let state = &app.state;
 
     let (user_id, old_raw, _, _) = seed_user_with_session_and_reset_token(&app).await;
@@ -236,7 +236,7 @@ async fn rotate_blocked_by_guard_then_purged_fails_closed() {
         eprintln!("SKIP: DB-backed tests need DATABASE_URL");
         return;
     };
-    let pool = &app.pool;
+    let pool = app.pool();
     let state = &app.state;
 
     let (user_id, old_raw, _, _) = seed_user_with_session_and_reset_token(&app).await;

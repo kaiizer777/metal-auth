@@ -1032,9 +1032,10 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .await
         .expect("minted session validates");
 
+    let wrong_password = format!("{password}X");
     let wrong = state
         .auth_service
-        .login_with_proof(&email, "WrongPass!_nope1")
+        .login_with_proof(&email, &wrong_password)
         .await;
     assert!(
         matches!(wrong, Err(AppError::InvalidCredentials)),

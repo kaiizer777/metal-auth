@@ -2328,3 +2328,106 @@ async fn test_mongo_tx_drop_aborts_transaction() {
     assert_eq!(user_after.email, email);
     let _ = store.users().delete_user(user_after.id).await;
 }
+
+async fn hello_local_time(db: &mongodb::Database) -> chrono::DateTime<chrono::Utc> {
+    let reply = db
+        .run_command(doc! { "hello": 1 })
+        .await
+        .expect("hello command");
+    reply
+        .get_datetime("localTime")
+        .expect("hello localTime")
+        .to_chrono()
+}
+
+#[tokio::test]
+async fn test_mongo_tx_now_matches_server_hello_time() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_tx_now_matches_server_hello_time: MONGO_URL not set");
+        return;
+    };
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    let server_before = hello_local_time(&db).await;
+
+    let mut tx = match store.begin().await {
+        Ok(tx) => tx,
+        Err(AppError::TransactionNotSupported) => return,
+        Err(e) => panic!("begin tx: {e:?}"),
+    };
+    let tx_now = tx.now().await.expect("tx now from hello");
+    tx.rollback().await.expect("rollback");
+
+    let server_after = hello_local_time(&db).await;
+    assert!(
+        tx_now >= server_before - chrono::Duration::seconds(5)
+            && tx_now <= server_after + chrono::Duration::seconds(5),
+        "tx now {tx_now} must sit on the server hello clock window [{server_before}, {server_after}]"
+    );
+}
+
+#[tokio::test]
+async fn test_mongo_guarded_insert_arbitrates_on_server_time() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!(
+            "skipping test_mongo_guarded_insert_arbitrates_on_server_time: MONGO_URL not set"
+        );
+        return;
+    };
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    let email = format!("srvtime_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    let server_now = hello_local_time(&db).await;
+    let used_at = server_now - chrono::Duration::seconds(10);
+    let prune_cutoff = used_at - chrono::Duration::seconds(120);
+
+    let expired_hash = [77u8; 32];
+    let inserted = store
+        .totp()
+        .record_used_code_guarded(
+            user.id,
+            &expired_hash,
+            used_at,
+            server_now - chrono::Duration::seconds(1),
+            prune_cutoff,
+        )
+        .await
+        .expect("guarded insert with passed window");
+    assert!(!inserted, "window ended before server time must not insert");
+    assert!(
+        !store
+            .totp()
+            .is_code_used(user.id, &expired_hash)
+            .await
+            .expect("is_code_used"),
+        "no tombstone may be written for a passed window"
+    );
+
+    let live_hash = [78u8; 32];
+    let inserted = store
+        .totp()
+        .record_used_code_guarded(
+            user.id,
+            &live_hash,
+            used_at,
+            server_now + chrono::Duration::seconds(60),
+            prune_cutoff,
+        )
+        .await
+        .expect("guarded insert with live window");
+    assert!(inserted, "window still open on server clock must insert");
+    assert!(
+        store
+            .totp()
+            .is_code_used(user.id, &live_hash)
+            .await
+            .expect("is_code_used"),
+        "tombstone present after live-window insert"
+    );
+    let _ = store.users().delete_user(user.id).await;
+}

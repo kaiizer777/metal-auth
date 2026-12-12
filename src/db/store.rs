@@ -201,7 +201,10 @@ pub trait TotpStore: Send + Sync {
     /// Prune used codes older than `prune_cutoff`, then insert the replay
     /// tombstone only while the database clock is before `window_end`:
     /// Postgres `clock_timestamp()`, MySQL `UTC_TIMESTAMP(6)`, Mongo the
-    /// application clock (weaker: no database-side arbitration).
+    /// server clock from the `hello` reply's `localTime` (statement-time,
+    /// read outside the client session; on mongos/failover it is the
+    /// responding member's clock, the same single-source class as the
+    /// SQL backends' database host).
     /// `Ok(false)` = window passed without inserting;
     /// `Err(TotpCodeReplayed)` = tombstone already present.
     async fn record_used_code_guarded(
@@ -242,7 +245,8 @@ pub trait StoreTx: Send + Sync {
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError>;
     /// Read the current instant once inside this transaction: Postgres
     /// `clock_timestamp()`, MySQL `UTC_TIMESTAMP(6)` (never `NOW(6)`,
-    /// which follows the session time zone), Mongo the application clock.
+    /// which follows the session time zone), Mongo the server clock via
+    /// `hello` `localTime` outside the client session.
     async fn now(&mut self) -> Result<DateTime<Utc>, AppError>;
     async fn commit(self: Box<Self>) -> Result<(), AppError>;
     async fn rollback(self: Box<Self>) -> Result<(), AppError>;

@@ -17,6 +17,7 @@ use crate::{
             },
             is_duplicate_key_error,
             models::{TotpSecretDoc, TotpUsedCodeDoc, TwoFactorTokenDoc, UserDoc},
+            server_now,
         },
     },
     error::AppError,
@@ -463,7 +464,7 @@ pub async fn record_used_code_guarded(
     }
     .map_err(AppError::from)?;
 
-    if Utc::now() >= window_end {
+    if server_now(db).await? >= window_end {
         return Ok(false);
     }
 

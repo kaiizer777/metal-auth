@@ -88,6 +88,29 @@ fn budget_elapsed(budget: Duration) -> AppError {
     )))
 }
 
+/// Extracts the responding member's wall clock from a `hello` reply.
+/// Missing or malformed `localTime` is `Internal` (fail-closed), mirroring
+/// the MySQL null-stamp precedent.
+fn parse_hello_local_time(reply: &bson::Document) -> Result<DateTime<Utc>, AppError> {
+    reply
+        .get_datetime("localTime")
+        .map(|local_time| local_time.to_chrono())
+        .map_err(|_| AppError::Internal)
+}
+
+/// Current wall-clock instant on the MongoDB server, read at statement
+/// execution time via `hello` (the `localTime` field), outside any client
+/// session — the analogue of Postgres `clock_timestamp()`. Arbitration
+/// sites only; callers bound the call with their operation budget.
+/// Transport/driver errors map to `Database` like every other Mongo op.
+pub(crate) async fn server_now(db: &Database) -> Result<DateTime<Utc>, AppError> {
+    let reply = db
+        .run_command(doc! { "hello": 1 })
+        .await
+        .map_err(AppError::from)?;
+    parse_hello_local_time(&reply)
+}
+
 fn task_terminated(err: tokio::task::JoinError) -> AppError {
     tracing::error!(error = %err, "mongodb operation task terminated");
     AppError::Internal
@@ -2176,7 +2199,8 @@ impl StoreTx for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
-        Ok(Utc::now())
+        let db = self.db.clone();
+        bounded_with(self.operation_budget, async move { server_now(&db).await }).await
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), AppError> {
@@ -2503,5 +2527,21 @@ mod tests {
             .rollback()
             .await
             .expect("pseudo-transaction rollback");
+    }
+
+    #[test]
+    fn hello_local_time_parsing() {
+        use chrono::TimeZone;
+        let stamp = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let reply = doc! { "localTime": bson::DateTime::from_chrono(stamp) };
+        assert_eq!(parse_hello_local_time(&reply).expect("parse"), stamp);
+        assert!(matches!(
+            parse_hello_local_time(&doc! {}),
+            Err(AppError::Internal)
+        ));
+        assert!(matches!(
+            parse_hello_local_time(&doc! { "localTime": "soon" }),
+            Err(AppError::Internal)
+        ));
     }
 }

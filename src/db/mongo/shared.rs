@@ -840,8 +840,14 @@ pub async fn pop_rate_attempt(
 
 pub async fn reset_rate_key(db: &Database, key: &str) -> Result<(), AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    // A timed-out caller keeps this running past its budget, so a blind delete
+    // could erase attempts recorded after the reset began. Fence on the version
+    // read here: a newer attempt bumps it and the delete misses.
+    let Some(existing) = find_window(db, key).await? else {
+        return Ok(());
+    };
     let res = coll
-        .delete_one(doc! { "_id": key })
+        .delete_one(doc! { "_id": key, "version": existing.version })
         .await
         .map_err(AppError::from)?;
     if res.deleted_count == 1 {

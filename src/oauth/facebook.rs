@@ -296,8 +296,9 @@ impl OAuthProvider for FacebookProvider {
         }
 
         let email = profile.email.filter(|e| !e.trim().is_empty());
-        // Graph API /me has no email_verified field and only returns the primary verified email.
-        let email_verified = email.is_some();
+        // Graph /me publishes no email-verification assertion, so a present
+        // email is never treated as verified.
+        let email_verified = false;
         let name = profile.name.filter(|n| !n.trim().is_empty());
         let avatar_url = profile
             .picture

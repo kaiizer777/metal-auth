@@ -389,84 +389,45 @@ pub async fn claim_oauth_state(
     token_hash: [u8; 32],
     expires_at: DateTime<Utc>,
 ) -> Result<bool, AppError> {
-    for attempt in 0..MAX_TX_ATTEMPTS {
-        match claim_oauth_state_once(pool, token_hash, expires_at).await {
-            Err(err) if attempt + 1 < MAX_TX_ATTEMPTS && is_deadlock(&err) => {
-                backoff(attempt).await
-            }
-            result => return result,
-        }
-    }
-    unreachable!("retry loop always returns")
-}
-
-async fn claim_oauth_state_once(
-    pool: &MySqlPool,
-    token_hash: [u8; 32],
-    expires_at: DateTime<Utc>,
-) -> Result<bool, AppError> {
     let now = Utc::now();
-    // Retry once if a concurrent prune deletes the expired row after the
-    // duplicate-key error but before the locked re-read.
+    // Single autocommit statements only: the transactional
+    // insert-then-locked-reread form deadlocks under concurrent claims of
+    // one hash (gap locks on the missing row cycle with the re-read).
+    // Retry once if a concurrent prune deletes the expired row between
+    // the insert-ignore and the reclaim update.
     for _ in 0..2 {
-        let mut tx = pool.begin().await.map_err(AppError::from)?;
-        let result = sqlx::query(
+        let inserted = sqlx::query(
             r#"
-            INSERT INTO consumed_oauth_states (token_hash, expires_at)
+            INSERT IGNORE INTO consumed_oauth_states (token_hash, expires_at)
             VALUES (?, ?)
             "#,
         )
         .bind(token_hash.as_slice())
         .bind(expires_at)
-        .execute(&mut *tx)
-        .await;
-        match result {
-            Ok(_) => {
-                tx.commit().await.map_err(AppError::from)?;
-                return Ok(true);
-            }
-            Err(err) if is_mysql_duplicate_key_error(&err) => {
-                let existing: Option<DateTime<Utc>> = sqlx::query_scalar(
-                    r#"
-                    SELECT expires_at FROM consumed_oauth_states
-                    WHERE token_hash = ?
-                    FOR UPDATE
-                    "#,
-                )
-                .bind(token_hash.as_slice())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
-                match existing {
-                    None => {
-                        tx.rollback().await.map_err(AppError::from)?;
-                    }
-                    Some(existing_expires) if existing_expires <= now => {
-                        sqlx::query(
-                            r#"
-                            UPDATE consumed_oauth_states
-                            SET expires_at = ?
-                            WHERE token_hash = ?
-                            "#,
-                        )
-                        .bind(expires_at)
-                        .bind(token_hash.as_slice())
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(AppError::from)?;
-                        tx.commit().await.map_err(AppError::from)?;
-                        return Ok(true);
-                    }
-                    Some(_) => {
-                        tx.rollback().await.map_err(AppError::from)?;
-                        return Ok(false);
-                    }
-                }
-            }
-            Err(err) => return Err(AppError::from(err)),
+        .execute(pool)
+        .await
+        .map_err(AppError::from)?;
+        if inserted.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let reclaimed = sqlx::query(
+            r#"
+            UPDATE consumed_oauth_states
+            SET expires_at = ?
+            WHERE token_hash = ? AND expires_at <= ?
+            "#,
+        )
+        .bind(expires_at)
+        .bind(token_hash.as_slice())
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(AppError::from)?;
+        if reclaimed.rows_affected() > 0 {
+            return Ok(true);
         }
     }
-    Err(stored_state_error())
+    Ok(false)
 }
 
 #[cfg(test)]

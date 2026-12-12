@@ -10,6 +10,7 @@ use rand_core::{OsRng, RngCore};
 use subtle::ConstantTimeEq;
 
 use crate::{
+    db::models::Session,
     error::{AppError, ErrorCode},
     session::{
         bearer::has_bearer_token,
@@ -74,47 +75,79 @@ pub async fn csrf_middleware(
         return Ok(next.run(req).await);
     }
 
-    // 3. Mutating methods (POST, PUT, PATCH, DELETE) require matching cookie and header.
+    // 3. Mutating methods (POST, PUT, PATCH, DELETE) require cookie and
+    // header both equal to the session's stored token.
     let csrf_cookie_val = read_session_cookie(req.headers(), "csrf_token");
     let csrf_header_val = req
         .headers()
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok());
 
-    match (csrf_cookie_val, csrf_header_val) {
-        (Some(cookie_val), Some(header_val)) => {
-            let cookie_trim = cookie_val.trim();
-            let header_trim = header_val.trim();
+    let (Some(cookie_val), Some(header_val)) = (csrf_cookie_val, csrf_header_val) else {
+        return Err(AppError::from_code(ErrorCode::CsrfTokenMissing));
+    };
+    let cookie_trim = cookie_val.trim();
+    let header_trim = header_val.trim();
 
-            if cookie_trim.is_empty() || header_trim.is_empty() {
-                return Err(AppError::from_code(ErrorCode::CsrfTokenMissing));
-            }
-
-            // Enforce expected token length (32 or 64 hex characters) and length parity
-            if cookie_trim.len() != header_trim.len()
-                || (cookie_trim.len() != 32 && cookie_trim.len() != 64)
-            {
-                tracing::warn!(
-                    event = "csrf_mismatch",
-                    reason = "invalid_or_mismatched_token_length"
-                );
-                return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
-            }
-
-            let cookie_bytes = cookie_trim.as_bytes();
-            let header_bytes = header_trim.as_bytes();
-
-            let ct_eq: bool = cookie_bytes.ct_eq(header_bytes).into();
-
-            if !ct_eq {
-                tracing::warn!(event = "csrf_mismatch");
-                return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
-            }
-
-            Ok(next.run(req).await)
-        }
-        _ => Err(AppError::from_code(ErrorCode::CsrfTokenMissing)),
+    if cookie_trim.is_empty() || header_trim.is_empty() {
+        return Err(AppError::from_code(ErrorCode::CsrfTokenMissing));
     }
+
+    let extension_token = req
+        .extensions()
+        .get::<Session>()
+        .map(|session| session.csrf_token.clone());
+    let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
+    let Some(bound_token) = resolve_bound_csrf_token(extension_token, raw_session_id, &state).await
+    else {
+        tracing::warn!(event = "csrf_mismatch", reason = "unbound_token");
+        return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
+    };
+    let bound_trim = bound_token.trim();
+
+    if cookie_trim.len() != bound_trim.len() || header_trim.len() != bound_trim.len() {
+        tracing::warn!(
+            event = "csrf_mismatch",
+            reason = "invalid_or_mismatched_token_length"
+        );
+        return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
+    }
+
+    let cookie_bytes = cookie_trim.as_bytes();
+    let header_bytes = header_trim.as_bytes();
+    let bound_bytes = bound_trim.as_bytes();
+
+    let ct_eq: bool = (cookie_bytes.ct_eq(header_bytes)
+        & cookie_bytes.ct_eq(bound_bytes)
+        & header_bytes.ct_eq(bound_bytes))
+    .into();
+
+    if !ct_eq {
+        tracing::warn!(event = "csrf_mismatch");
+        return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
+    }
+
+    Ok(next.run(req).await)
+}
+
+/// Resolve the session's stored CSRF token.
+///
+/// Extension first: `require_auth` already validated the session and
+/// inserted its row, so never re-query. Fallback: resolve by the raw
+/// session cookie through the existing service lookup (CSRF-only routes
+/// such as logout have no `require_auth` ahead of this middleware).
+async fn resolve_bound_csrf_token(
+    extension_token: Option<Option<String>>,
+    raw_session_id: Option<String>,
+    state: &AppState,
+) -> Option<String> {
+    if let Some(token) = extension_token {
+        return token;
+    }
+
+    let raw_id = raw_session_id?;
+    let session = state.session_service.get_session(&raw_id).await.ok()?;
+    session.csrf_token
 }
 
 fn is_apple_oauth_callback_path(path: &str) -> bool {
@@ -180,6 +213,42 @@ mod tests {
             .route("/test", get(|| async { "get_ok" }))
             .route("/test", post(|| async { "post_ok" }))
             .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .with_state(state)
+    }
+
+    const BOUND_CSRF_TOKEN: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn bound_session(csrf_token: Option<&str>) -> Session {
+        let now = chrono::Utc::now();
+        Session {
+            id: uuid::Uuid::new_v4(),
+            user_id: uuid::Uuid::new_v4(),
+            token_hash: "d".repeat(64),
+            created_at: now,
+            last_active_at: now,
+            absolute_expires_at: now,
+            session_type: "cookie".to_string(),
+            csrf_token: csrf_token.map(str::to_string),
+        }
+    }
+
+    /// Router with a `Session` extension inserted ahead of CSRF,
+    /// mirroring `require_auth` ordering (insert layer stays outermost).
+    fn bound_test_router(state: AppState, session: Session) -> Router {
+        use axum::{extract::State, middleware::Next};
+
+        Router::new()
+            .route("/test", get(|| async { "get_ok" }))
+            .route("/test", post(|| async { "post_ok" }))
+            .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .layer(from_fn_with_state(
+                session,
+                |State(session): State<Session>, mut req: Request<Body>, next: Next| async move {
+                    req.extensions_mut().insert(session);
+                    next.run(req).await
+                },
+            ))
             .with_state(state)
     }
 
@@ -261,14 +330,17 @@ mod tests {
     #[tokio::test]
     async fn matching_cookie_and_header_passes_on_post() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
-        let token = "c4d7e9301123456789abcdef01234567";
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", format!("csrf_token={token}"))
-            .header("x-csrf-token", token)
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
             .body(Body::empty())
             .unwrap();
 
@@ -403,14 +475,17 @@ mod tests {
     #[tokio::test]
     async fn sixty_four_char_matching_tokens_pass() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
-        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", format!("csrf_token={token}"))
-            .header("x-csrf-token", token)
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
             .body(Body::empty())
             .unwrap();
 

@@ -204,7 +204,7 @@ pub async fn record_rate_hit(
                     WHERE locked_until IS NULL AND key <> $1
                     ORDER BY expires_at ASC, key ASC
                     LIMIT 1
-                )
+                ) AND locked_until IS NULL
                 "#,
             )
             .bind(key)

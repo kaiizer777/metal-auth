@@ -2289,4 +2289,307 @@ mod mongo_contract_tests {
 
         fixture.teardown().await;
     }
+
+    fn outcome_inserted(outcome: &RateHitOutcome) -> bool {
+        match outcome {
+            RateHitOutcome::Admitted { newly_inserted }
+            | RateHitOutcome::Exceeded { newly_inserted, .. }
+            | RateHitOutcome::Lockout { newly_inserted, .. } => *newly_inserted,
+            RateHitOutcome::CapacityExhausted => false,
+        }
+    }
+
+    async fn barrier_first_time_hits(
+        shared: std::sync::Arc<dyn SharedStateStore>,
+        keys: Vec<String>,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Vec<RateHitOutcome> {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(keys.len()));
+        let mut handles = Vec::new();
+        for key in keys {
+            let shared = shared.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                shared
+                    .record_rate_hit(&key, window, max_attempts, cooldown, max_entries)
+                    .await
+                    .expect("barrier contender hit")
+            }));
+        }
+        let mut outcomes = Vec::new();
+        for handle in handles {
+            outcomes.push(handle.await.expect("contender task"));
+        }
+        outcomes
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_concurrent_first_time_keys_never_exceed_cap() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!(
+                "skipping mongo_concurrent_first_time_keys_never_exceed_cap: MONGODB_URI not set"
+            );
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+        let cooldown = Some(Duration::from_secs(300));
+
+        // Locked seeds fill the cap, so no eviction can matter: 16
+        // barrier-started first-time keys must all be refused.
+        for cap in [1_usize, 2] {
+            let seeds: Vec<String> = (0..cap)
+                .map(|i| format!("conc_{suffix}_fill{cap}_{i}"))
+                .collect();
+            for seed in &seeds {
+                shared.set_test_now(Some(at(0)));
+                assert!(matches!(
+                    shared
+                        .record_rate_hit(seed, window, 0, cooldown, 10)
+                        .await
+                        .expect("seed locked row"),
+                    RateHitOutcome::Lockout {
+                        newly_inserted: true,
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(
+                capacity_counter_count(&fixture.store).await,
+                Some(cap as i64)
+            );
+            assert_eq!(physical_window_count(&fixture.store).await, cap as u64);
+
+            let keys: Vec<String> = (0..16)
+                .map(|i| format!("conc_{suffix}_cap{cap}_{i}"))
+                .collect();
+            shared.set_test_now(Some(at(0)));
+            let outcomes =
+                barrier_first_time_hits(shared.clone(), keys.clone(), window, 5, None, cap).await;
+            let inserted = outcomes.iter().filter(|o| outcome_inserted(o)).count();
+            assert_eq!(
+                inserted, 0,
+                "cap {cap} with {cap} locked seeds admits no first-time key"
+            );
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|o| *o == RateHitOutcome::CapacityExhausted),
+                "cap {cap} contenders must all be capacity refusals: {outcomes:?}"
+            );
+            assert_eq!(physical_window_count(&fixture.store).await, cap as u64);
+            assert_eq!(
+                capacity_counter_count(&fixture.store).await,
+                Some(cap as i64)
+            );
+
+            for seed in &seeds {
+                shared.reset_rate_key(seed).await.expect("clear seed");
+            }
+            for key in &keys {
+                shared.reset_rate_key(key).await.expect("clear contender");
+            }
+            assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+            assert_eq!(physical_window_count(&fixture.store).await, 0);
+        }
+
+        // Evictable variant: unlocked seeds are evictable, but contender
+        // rows are locked on insert, so exactly the cap can land.
+        let seeds: Vec<String> = (0..2)
+            .map(|i| format!("conc_{suffix}_evictseed_{i}"))
+            .collect();
+        for seed in &seeds {
+            shared.set_test_now(Some(at(0)));
+            assert_eq!(
+                shared
+                    .record_rate_hit(seed, window, 5, None, 10)
+                    .await
+                    .expect("seed evictable row"),
+                RateHitOutcome::Admitted {
+                    newly_inserted: true
+                }
+            );
+        }
+        let keys: Vec<String> = (0..16)
+            .map(|i| format!("conc_{suffix}_evict_{i}"))
+            .collect();
+        shared.set_test_now(Some(at(0)));
+        let outcomes =
+            barrier_first_time_hits(shared.clone(), keys.clone(), window, 0, cooldown, 2).await;
+        let inserted = outcomes.iter().filter(|o| outcome_inserted(o)).count();
+        assert_eq!(inserted, 2, "exactly cap-many first-time rows may land");
+        assert!(physical_window_count(&fixture.store).await <= 2);
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+        assert_eq!(
+            capacity_counter_count(&fixture.store).await,
+            Some(physical_window_count(&fixture.store).await as i64)
+        );
+        for seed in &seeds {
+            shared.reset_rate_key(seed).await.expect("clear evict seed");
+        }
+        for key in &keys {
+            shared
+                .reset_rate_key(key)
+                .await
+                .expect("clear evict contender");
+        }
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+
+        fixture.teardown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_same_key_concurrent_no_double_evict() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_same_key_concurrent_no_double_evict: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+
+        let unrelated = format!("samekey_{suffix}_unrelated");
+        shared.set_test_now(Some(at(0)));
+        assert!(matches!(
+            shared
+                .record_rate_hit(&unrelated, window, 0, Some(Duration::from_secs(300)), 10)
+                .await
+                .expect("seed unrelated locked row"),
+            RateHitOutcome::Lockout {
+                newly_inserted: true,
+                ..
+            }
+        ));
+
+        let same_key = format!("samekey_{suffix}_hot");
+        let keys = vec![same_key.clone(); 8];
+        shared.set_test_now(Some(at(0)));
+        let outcomes = barrier_first_time_hits(shared.clone(), keys, window, 20, None, 2).await;
+        let inserted = outcomes.iter().filter(|o| outcome_inserted(o)).count();
+        assert_eq!(inserted, 1, "one row may be inserted for the hot key");
+        assert!(
+            outcomes.iter().all(|o| matches!(
+                o,
+                RateHitOutcome::Admitted { .. } | RateHitOutcome::CapacityExhausted
+            )),
+            "unexpected contender outcome: {outcomes:?}"
+        );
+        assert!(physical_window_count(&fixture.store).await <= 2);
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(2));
+
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .remaining_cooldown(&unrelated)
+                .await
+                .expect("unrelated cooldown"),
+            Some(300),
+            "the unrelated locked row must survive"
+        );
+
+        shared
+            .reset_rate_key(&same_key)
+            .await
+            .expect("reset hot key");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        shared
+            .reset_rate_key(&unrelated)
+            .await
+            .expect("reset unrelated");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+
+        fixture.teardown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_dual_cap1_and_equal_keys_claim_edges() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_dual_cap1_and_equal_keys_claim_edges: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("dualedge_{suffix}_{name}");
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+        let spec = |max_attempts: u32| RateHitSpec {
+            window,
+            max_attempts,
+            cooldown: None,
+        };
+
+        // Cap 1, both keys new: neither persists and no claim leaks.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hits_dual(&key("a"), spec(5), &key("b"), spec(5), 1)
+                .await
+                .expect("dual at cap 1"),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+
+        // Equal keys claim at most one slot for both charges.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hits_dual(&key("eq"), spec(5), &key("eq"), spec(5), 1)
+                .await
+                .expect("equal-keys dual at cap 1"),
+            DualRateHitOutcome::Admitted
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        shared.reset_rate_key(&key("eq")).await.expect("clear eq");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+
+        // Second-key eval rejection rolls back the first insert and
+        // releases its claim: only the seeded second row remains.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("second"), window, 1, None, 10)
+                .await
+                .expect("seed second key"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        shared.set_test_now(Some(at(1)));
+        assert!(matches!(
+            shared
+                .record_rate_hits_dual(&key("first"), spec(5), &key("second"), spec(1), 10)
+                .await
+                .expect("dual second rejected"),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::Exceeded(_))
+        ));
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        shared.set_test_now(Some(at(1)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("first"), window, 5, None, 10)
+                .await
+                .expect("first key after rollback"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+
+        fixture.teardown().await;
+    }
 }

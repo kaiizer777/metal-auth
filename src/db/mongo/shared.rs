@@ -337,7 +337,7 @@ async fn claim_slot_with_eviction(
 }
 
 enum NewWindowInsert {
-    Inserted,
+    Inserted(i64),
     Duplicate,
 }
 
@@ -356,7 +356,7 @@ async fn insert_new_window(
     };
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
     match coll.insert_one(&new_doc).await {
-        Ok(_) => Ok(NewWindowInsert::Inserted),
+        Ok(_) => Ok(NewWindowInsert::Inserted(generation)),
         Err(err) if is_duplicate_key_error(&err) => Ok(NewWindowInsert::Duplicate),
         Err(err) => Err(AppError::from(err)),
     }
@@ -394,6 +394,7 @@ fn rejection_of(kind: RateHitKind) -> Option<RateHitRejection> {
 struct DualChargeReceipt {
     pre_charge: Option<RateLimitWindowDoc>,
     post_version: i64,
+    claimed_slot: bool,
 }
 
 enum DualCharge {
@@ -409,9 +410,13 @@ async fn rollback_charge(
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
     match &receipt.pre_charge {
         None => {
-            coll.delete_one(doc! { "_id": key, "version": receipt.post_version })
+            let res = coll
+                .delete_one(doc! { "_id": key, "version": receipt.post_version })
                 .await
                 .map_err(AppError::from)?;
+            if res.deleted_count == 1 && receipt.claimed_slot {
+                release_capacity_slot(db).await?;
+            }
         }
         Some(pre_charge) => {
             let Some(version) = receipt.post_version.checked_add(1) else {
@@ -442,11 +447,18 @@ async fn charge_one(
     spec: RateHitSpec,
     max_entries: usize,
     excluded_keys: [&str; 2],
+    claim_held: &mut bool,
 ) -> Result<DualCharge, AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
     for _ in 0..MAX_WRITE_ATTEMPTS {
         match find_window(db, key).await? {
             Some(existing) => {
+                // The row already owns its slot; a claim taken while the
+                // key looked new belongs to no row and must be released.
+                if *claim_held {
+                    release_capacity_slot(db).await?;
+                    *claim_held = false;
+                }
                 let now_us = now_micros(sample_now(clock));
                 let stored_attempts = decode_attempts(&existing.attempts);
                 let stored_locked = existing.locked_until.map(bson_to_micros);
@@ -478,56 +490,19 @@ async fn charge_one(
                     return Ok(DualCharge::Admitted(DualChargeReceipt {
                         pre_charge: Some(existing),
                         post_version,
+                        claimed_slot: false,
                     }));
                 }
             }
             None => {
                 let now = sample_now(clock);
                 let now_us = now_micros(now);
-                delete_expired_windows(db, now, &excluded_keys).await?;
-                if max_entries == 0 {
-                    return Ok(DualCharge::Rejected(RateHitRejection::CapacityExhausted));
-                }
-                let mut fence_misses: u32 = 0;
-                loop {
-                    let count = coll
-                        .count_documents(doc! {})
-                        .await
-                        .map_err(AppError::from)?;
-                    if i128::from(count) < i128::try_from(max_entries).unwrap_or(i128::MAX) {
-                        break;
-                    }
-                    let options = FindOneOptions::builder()
-                        .sort(doc! { "expires_at": 1, "_id": 1 })
-                        .build();
-                    let filter = doc! {
-                        "locked_until": { "$eq": bson::Bson::Null },
-                        "_id": { "$nin": [excluded_keys[0], excluded_keys[1]] },
-                    };
-                    let candidate = coll
-                        .find_one(filter)
-                        .with_options(options)
-                        .await
-                        .map_err(AppError::from)?;
-                    let Some(candidate) = candidate else {
+                if !*claim_held {
+                    delete_expired_windows(db, now, &excluded_keys).await?;
+                    if !claim_slot_with_eviction(db, max_entries, &excluded_keys).await? {
                         return Ok(DualCharge::Rejected(RateHitRejection::CapacityExhausted));
-                    };
-                    let delete_filter = doc! {
-                        "_id": candidate.key.as_str(),
-                        "version": candidate.version,
-                        "locked_until": { "$eq": bson::Bson::Null },
-                    };
-                    let res = coll
-                        .delete_one(delete_filter)
-                        .await
-                        .map_err(AppError::from)?;
-                    if res.deleted_count == 0 {
-                        fence_misses += 1;
-                        if fence_misses >= MAX_WRITE_ATTEMPTS {
-                            return Err(contention_error());
-                        }
-                        continue;
                     }
+                    *claim_held = true;
                 }
                 let eval = evaluate_rate_window(
                     &[],
@@ -538,28 +513,36 @@ async fn charge_one(
                     spec.cooldown,
                 );
                 if let Some(rejection) = rejection_of(eval.kind) {
+                    release_capacity_slot(db).await?;
+                    *claim_held = false;
                     return Ok(DualCharge::Rejected(rejection));
                 }
-                let generation = new_generation();
-                let new_doc = RateLimitWindowDoc {
-                    key: key.to_owned(),
-                    attempts: encode_attempts(&eval.attempts)?,
-                    locked_until: encode_locked_until(eval.locked_until)?,
-                    expires_at: micros_to_bson(eval.expires_at)?,
-                    version: generation,
-                };
-                match coll.insert_one(&new_doc).await {
-                    Ok(_) => {
+                match insert_new_window(db, key, &eval).await {
+                    Ok(NewWindowInsert::Inserted(generation)) => {
+                        *claim_held = false;
                         return Ok(DualCharge::Admitted(DualChargeReceipt {
                             pre_charge: None,
                             post_version: generation,
+                            claimed_slot: true,
                         }));
                     }
-                    Err(err) if is_duplicate_key_error(&err) => {}
-                    Err(err) => return Err(AppError::from(err)),
+                    Ok(NewWindowInsert::Duplicate) => {
+                        release_capacity_slot(db).await?;
+                        *claim_held = false;
+                        // Concurrent insert won; re-read and retry as existing.
+                    }
+                    Err(err) => {
+                        release_capacity_slot(db).await?;
+                        *claim_held = false;
+                        return Err(err);
+                    }
                 }
             }
         }
+    }
+    if *claim_held {
+        release_capacity_slot(db).await?;
+        *claim_held = false;
     }
     Err(contention_error())
 }
@@ -574,22 +557,116 @@ pub async fn record_rate_hits_dual(
     max_entries: usize,
 ) -> Result<DualRateHitOutcome, AppError> {
     let excluded_keys = [first_key, second_key];
-    let receipt = match charge_one(db, clock, first_key, first, max_entries, excluded_keys).await? {
-        DualCharge::Admitted(receipt) => receipt,
-        DualCharge::Rejected(rejection) => {
+    let equal_keys = first_key == second_key;
+
+    // Determine both keys' existence and claim every new key's slot before
+    // either insert, so a capacity loser writes neither row.
+    let first_existing = find_window(db, first_key).await?.is_some();
+    let second_existing = if equal_keys {
+        first_existing
+    } else {
+        find_window(db, second_key).await?.is_some()
+    };
+    let first_new = !first_existing;
+    let second_new = !equal_keys && !second_existing;
+    let mut first_claim = false;
+    let mut second_claim = false;
+    if first_new || second_new {
+        let now = sample_now(clock);
+        delete_expired_windows(db, now, &excluded_keys).await?;
+        if first_new {
+            if claim_slot_with_eviction(db, max_entries, &excluded_keys).await? {
+                first_claim = true;
+            } else {
+                return Ok(DualRateHitOutcome::FirstRejected(
+                    RateHitRejection::CapacityExhausted,
+                ));
+            }
+        }
+        if second_new {
+            match claim_slot_with_eviction(db, max_entries, &excluded_keys).await {
+                Ok(true) => second_claim = true,
+                Ok(false) => {
+                    if first_claim {
+                        let _ = release_capacity_slot(db).await;
+                    }
+                    return Ok(DualRateHitOutcome::SecondRejected(
+                        RateHitRejection::CapacityExhausted,
+                    ));
+                }
+                Err(err) => {
+                    if first_claim {
+                        let _ = release_capacity_slot(db).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let receipt = match charge_one(
+        db,
+        clock,
+        first_key,
+        first,
+        max_entries,
+        excluded_keys,
+        &mut first_claim,
+    )
+    .await
+    {
+        Ok(DualCharge::Admitted(receipt)) => receipt,
+        Ok(DualCharge::Rejected(rejection)) => {
+            if second_claim {
+                let _ = release_capacity_slot(db).await;
+            }
+            if first_claim {
+                let _ = release_capacity_slot(db).await;
+            }
             return Ok(DualRateHitOutcome::FirstRejected(rejection));
         }
+        Err(err) => {
+            if second_claim {
+                let _ = release_capacity_slot(db).await;
+            }
+            if first_claim {
+                let _ = release_capacity_slot(db).await;
+            }
+            return Err(err);
+        }
     };
-    match charge_one(db, clock, second_key, second, max_entries, excluded_keys).await {
+    match charge_one(
+        db,
+        clock,
+        second_key,
+        second,
+        max_entries,
+        excluded_keys,
+        &mut second_claim,
+    )
+    .await
+    {
         Ok(DualCharge::Admitted(_)) => Ok(DualRateHitOutcome::Admitted),
         Ok(DualCharge::Rejected(rejection)) => {
             // Conditional rollback only: a version miss means a concurrent
             // writer owns the row now, and its charge must survive.
             let _ = rollback_charge(db, first_key, &receipt).await;
+            if second_claim {
+                let _ = release_capacity_slot(db).await;
+            }
+            if first_claim {
+                let _ = release_capacity_slot(db).await;
+            }
             Ok(DualRateHitOutcome::SecondRejected(rejection))
         }
         Err(err) => {
             let _ = rollback_charge(db, first_key, &receipt).await;
+            if second_claim {
+                let _ = release_capacity_slot(db).await;
+            }
+            if first_claim {
+                let _ = release_capacity_slot(db).await;
+            }
             Err(err)
         }
     }
@@ -657,7 +734,7 @@ pub async fn record_rate_hit(
                 let eval = evaluate_rate_window(&[], None, now_us, window, max_attempts, cooldown);
                 let eval_outcome = outcome(eval.kind, true);
                 match insert_new_window(db, key, &eval).await {
-                    Ok(NewWindowInsert::Inserted) => return Ok(eval_outcome),
+                    Ok(NewWindowInsert::Inserted(_)) => return Ok(eval_outcome),
                     Ok(NewWindowInsert::Duplicate) => {
                         release_capacity_slot(db).await?;
                         // Concurrent insert won; re-read and retry.

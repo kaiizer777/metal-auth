@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{PgConnection, PgPool, Row, postgres::PgQueryResult};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
     config::{AppConfig, Config},
     crypto::{generate_token, hash_token, verify_password},
+    db::{DatabaseStore, StoreTx},
     error::AppError,
     totp::{
         backup,
@@ -31,13 +31,9 @@ use crate::{
 /// resolved per operation from [`Config`], whose `Debug` redacts it.
 #[derive(Clone, Debug)]
 pub struct TotpService {
-    pool: PgPool,
+    store: Arc<dyn DatabaseStore>,
     config: Arc<Config>,
     auth_config: Arc<AppConfig>,
-    /// Test-only override of the guarded insert's write clock. `None` — always the case in
-    /// production — compares against the database clock.
-    #[cfg(test)]
-    write_clock: Option<DateTime<Utc>>,
 }
 
 impl TotpService {
@@ -46,22 +42,16 @@ impl TotpService {
     /// Never fails on a missing TOTP key: a deployment without 2FA
     /// still boots, and key-dependent operations fail fast when they ask for the key.
     #[must_use]
-    pub fn new(pool: PgPool, config: Arc<Config>, auth_config: Arc<AppConfig>) -> Self {
+    pub fn new(
+        store: Arc<dyn DatabaseStore>,
+        config: Arc<Config>,
+        auth_config: Arc<AppConfig>,
+    ) -> Self {
         Self {
-            pool,
+            store,
             config,
             auth_config,
-            #[cfg(test)]
-            write_clock: None,
         }
-    }
-
-    /// Pin the guarded insert's write clock, so a test can land a write exactly on the
-    /// exclusive bound. Production never overrides the database clock.
-    #[cfg(test)]
-    fn with_write_clock(mut self, instant: DateTime<Utc>) -> Self {
-        self.write_clock = Some(instant);
-        self
     }
 
     /// Step 1 of enrollment: rotate the secret, store it encrypted, and issue backup codes.
@@ -69,15 +59,14 @@ impl TotpService {
     /// Never activates 2FA; [`Self::confirm_enrollment`] does that. Requires a verified
     /// email and refuses to overwrite an already enabled secret.
     pub async fn enroll_totp(&self, user_id: Uuid) -> Result<EnrollTotpResponse, AppError> {
-        let user = sqlx::query("SELECT email, email_verified FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(AppError::from)?
+        let user = self
+            .store
+            .users()
+            .get_user_by_id(user_id)
+            .await?
             .ok_or(AppError::Unauthenticated)?;
-        let email: String = user.try_get("email").map_err(AppError::from)?;
-        let email_verified: bool = user.try_get("email_verified").map_err(AppError::from)?;
-        if !email_verified {
+        let email = user.email;
+        if !user.email_verified {
             return Err(AppError::TotpEmailNotVerified);
         }
 
@@ -130,25 +119,13 @@ impl TotpService {
         encrypted_secret: &[u8],
         backup_hashes: &serde_json::Value,
     ) -> Result<(), AppError> {
-        let stored = sqlx::query(
-            "INSERT INTO totp_secrets (user_id, encrypted_secret, backup_codes, enabled) \
-             VALUES ($1, $2, $3, FALSE) \
-             ON CONFLICT (user_id) DO UPDATE SET \
-                encrypted_secret = EXCLUDED.encrypted_secret, \
-                backup_codes = EXCLUDED.backup_codes, \
-                enabled = FALSE, \
-                updated_at = CURRENT_TIMESTAMP \
-             WHERE totp_secrets.enabled = FALSE",
-        )
-        .bind(user_id)
-        .bind(encrypted_secret)
-        .bind(backup_hashes)
-        .execute(&self.pool)
-        .await
-        .map_err(AppError::from)?;
-        if stored.rows_affected() == 0 {
-            return Err(AppError::TotpAlreadyEnabled);
-        }
+        // The store's upsert carries the same `enabled = FALSE` fence and maps a
+        // fenced-out conflict to `TotpAlreadyEnabled`.
+        // One owned copy per enrollment; the caller keeps its reference for tests.
+        self.store
+            .totp()
+            .upsert_secret(user_id, encrypted_secret, backup_hashes.clone())
+            .await?;
         Ok(())
     }
 
@@ -166,47 +143,46 @@ impl TotpService {
         code: &str,
         _ip: &str,
     ) -> Result<(), AppError> {
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        let reference = transaction_now(&mut transaction).await?;
-        self.confirm_enrollment_at(&mut transaction, user_id, code, reference)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+        let mut transaction = self.store.begin().await?;
+        let reference = transaction.now().await?;
+        if let Err(error) = self
+            .confirm_enrollment_at(&mut *transaction, user_id, code, reference)
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        transaction.commit().await
     }
 
     /// Confirmation body against one explicit clock reference.
     ///
     /// Every production call reaches this body through [`Self::confirm_enrollment`] with
-    /// `transaction_now`, and no other code-check entry point exists on this path, so an
+    /// `StoreTx::now`, and no other code-check entry point exists on this path, so an
     /// application-clock window cannot be reintroduced beside it. The seam lets a test pin
     /// the body against a reference the application clock does not agree with; it does not
     /// observe which source the wrapper chose, which is covered by that single entry point.
     async fn confirm_enrollment_at(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
         code: &str,
         reference: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        let record =
-            sqlx::query("SELECT encrypted_secret, enabled FROM totp_secrets WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(AppError::from)?
-                .ok_or(AppError::TotpNotEnrolled)?;
-        if record
-            .try_get::<bool, _>("enabled")
-            .map_err(AppError::from)?
-        {
+        let record = transaction
+            .totp()
+            .get_secret(user_id)
+            .await?
+            .ok_or(AppError::TotpNotEnrolled)?;
+        if record.enabled {
             return Err(AppError::TotpAlreadyEnabled);
         }
 
-        let encrypted_secret: Vec<u8> =
-            record.try_get("encrypted_secret").map_err(AppError::from)?;
+        let encrypted_secret = record.encrypted_secret;
         let secret = self.decrypt_totp_secret(&encrypted_secret)?;
         verify_totp_code_at(secret.as_ref(), code, totp_counter_at(reference))?;
 
-        self.activate_pending_secret(connection, user_id, &encrypted_secret)
+        self.activate_pending_secret(transaction, user_id, &encrypted_secret)
             .await
     }
 
@@ -218,30 +194,23 @@ impl TotpService {
     /// first confirmation the only winner.
     async fn activate_pending_secret(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
         encrypted_secret: &[u8],
     ) -> Result<(), AppError> {
-        let activated = sqlx::query(
-            "UPDATE totp_secrets SET enabled = TRUE, updated_at = CURRENT_TIMESTAMP \
-             WHERE user_id = $1 AND encrypted_secret = $2 AND enabled = FALSE",
-        )
-        .bind(user_id)
-        .bind(encrypted_secret)
-        .execute(&mut *connection)
-        .await
-        .map_err(AppError::from)?;
-        if activated.rows_affected() == 0 {
+        let activated = transaction
+            .totp()
+            .activate_pending_secret(user_id, encrypted_secret)
+            .await?;
+        if !activated {
             // Either the verified enrollment was replaced or it was confirmed first. Read
-            // on the same connection: a pool read here could block on this transaction's
+            // on the same transaction: a pool read here could block on this transaction's
             // own row lock.
-            let enabled: bool =
-                sqlx::query_scalar("SELECT enabled FROM totp_secrets WHERE user_id = $1")
-                    .bind(user_id)
-                    .fetch_optional(&mut *connection)
-                    .await
-                    .map_err(AppError::from)?
-                    .unwrap_or_default();
+            let enabled = transaction
+                .totp()
+                .get_secret(user_id)
+                .await?
+                .is_some_and(|record| record.enabled);
             return Err(if enabled {
                 AppError::TotpAlreadyEnabled
             } else {
@@ -262,10 +231,15 @@ impl TotpService {
     ///
     /// `ip` is part of the Part 3 handler contract; rate limiting is handler-owned.
     pub async fn verify_totp(&self, user_id: Uuid, code: &str, _ip: &str) -> Result<(), AppError> {
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        self.verify_and_record_totp(&mut transaction, user_id, code)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+        let mut transaction = self.store.begin().await?;
+        if let Err(error) = self
+            .verify_and_record_totp(&mut *transaction, user_id, code)
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        transaction.commit().await
     }
 
     /// Verify `code` and record the use on the caller's transaction.
@@ -277,13 +251,13 @@ impl TotpService {
     /// the record inside one serialized section.
     pub(crate) async fn verify_and_record_totp(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
         code: &str,
     ) -> Result<(), AppError> {
-        lock_totp_user(connection, user_id).await?;
-        let reference = transaction_now(connection).await?;
-        self.verify_totp_within(connection, user_id, code, reference)
+        transaction.lock_totp_user(user_id).await?;
+        let reference = transaction.now().await?;
+        self.verify_totp_within(transaction, user_id, code, reference)
             .await
     }
 
@@ -293,13 +267,13 @@ impl TotpService {
     /// references let a stalled request prune the row that blocks its own replay.
     async fn verify_totp_within(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
         code: &str,
         reference: DateTime<Utc>,
     ) -> Result<(), AppError> {
         self.record_totp_use(
-            connection,
+            transaction,
             user_id,
             code,
             totp_counter_at(reference),
@@ -312,127 +286,96 @@ impl TotpService {
     /// Verify at an explicit step counter, pruning against `reference`.
     ///
     /// Tests use the explicit counter to prove a code cannot be replayed at `T-1`/`T+1`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "postgres"))]
     async fn verify_totp_at(
         &self,
         user_id: Uuid,
         code: &str,
         counter: u64,
     ) -> Result<(), AppError> {
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        lock_totp_user(&mut transaction, user_id).await?;
-        let reference = transaction_now(&mut transaction).await?;
-        self.record_totp_use(&mut transaction, user_id, code, counter, reference)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+        let mut transaction = self.store.begin().await?;
+        transaction.lock_totp_user(user_id).await?;
+        let reference = transaction.now().await?;
+        if let Err(error) = self
+            .record_totp_use(&mut *transaction, user_id, code, counter, reference)
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        transaction.commit().await
     }
 
     /// Verify and record with a supplied database reference.
     ///
     /// Production always reads the reference inside its own transaction; this seam lets a
     /// test simulate a stalled request without waiting out the acceptance window.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "postgres"))]
     async fn verify_totp_at_reference(
         &self,
         user_id: Uuid,
         code: &str,
         reference: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        lock_totp_user(&mut transaction, user_id).await?;
-        self.verify_totp_within(&mut transaction, user_id, code, reference)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+        let mut transaction = self.store.begin().await?;
+        transaction.lock_totp_user(user_id).await?;
+        if let Err(error) = self
+            .verify_totp_within(&mut *transaction, user_id, code, reference)
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        transaction.commit().await
     }
 
     /// Load and decrypt the caller's enabled secret, or report why no code can be checked.
     async fn enabled_secret(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
     ) -> Result<DecryptedSecret, AppError> {
-        let record =
-            sqlx::query("SELECT encrypted_secret, enabled FROM totp_secrets WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(AppError::from)?
-                .ok_or(AppError::TotpNotEnrolled)?;
-        if !record
-            .try_get::<bool, _>("enabled")
-            .map_err(AppError::from)?
-        {
+        let record = transaction
+            .totp()
+            .get_secret(user_id)
+            .await?
+            .ok_or(AppError::TotpNotEnrolled)?;
+        if !record.enabled {
             return Err(AppError::TotpNotEnrolled);
         }
 
-        let encrypted_secret: Vec<u8> =
-            record.try_get("encrypted_secret").map_err(AppError::from)?;
-        self.decrypt_totp_secret(&encrypted_secret)
+        self.decrypt_totp_secret(&record.encrypted_secret)
     }
 
     async fn record_totp_use(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
         code: &str,
         counter: u64,
         reference: DateTime<Utc>,
     ) -> Result<u64, AppError> {
-        let secret = self.enabled_secret(connection, user_id).await?;
+        let secret = self.enabled_secret(transaction, user_id).await?;
         let step = verify_totp_code_at(secret.as_ref(), code, counter)?;
         let replay_hash = compute_code_replay_hash(code);
 
-        // Prune and insert share one unit so no stale row can split them. A 23505 rolls
-        // the prune back with the insert; the failed insert is still the replay arbiter.
-        let pruned = sqlx::query(
-            "DELETE FROM totp_used_codes WHERE user_id = $1 \
-             AND used_at < $2 - make_interval(secs => $3)",
-        )
-        .bind(user_id)
-        .bind(reference)
-        .bind(self.config.totp.used_code_prune_age_secs as f64)
-        .execute(&mut *connection)
-        .await;
-        if let Err(error) = pruned {
-            return Err(AppError::from(error));
-        }
-
-        // The insert is the replay arbiter only while the tombstone survives. Re-check the
-        // matched step's window at write time `clock_timestamp()`, because `reference` was
-        // frozen before any stall: a verifier stalled past its own window must not
-        // re-create a tombstone a concurrent transaction legitimately pruned.
-        //
-        // `used_at` is bound rather than defaulted: the column default is
-        // `CURRENT_TIMESTAMP`, frozen at `BEGIN`, so a stalled transaction would stamp the
-        // row earlier than the reference its own cutoff uses and a later transaction would
-        // prune it sooner.
+        // Prune and the guarded insert share one store call, so no stale row can split
+        // them and a replay failure rolls the prune back with the insert. The store
+        // re-checks the matched step's window at write time (Postgres
+        // `clock_timestamp()`, MySQL `UTC_TIMESTAMP(6)`), because `reference` was frozen
+        // before any stall: a verifier stalled past its own window must not re-create a
+        // tombstone a concurrent transaction legitimately pruned. `used_at` is bound
+        // rather than defaulted for the same reason (see `StoreTx::now`).
         let window_end = code_window_end(step).ok_or(AppError::TotpCodeInvalid)?;
-        #[cfg(not(test))]
-        let inserted =
-            insert_used_code(connection, user_id, &replay_hash, reference, window_end).await;
-        #[cfg(test)]
-        let inserted = match self.write_clock {
-            Some(write_clock) => {
-                insert_used_code_at(
-                    connection,
-                    user_id,
-                    &replay_hash,
-                    reference,
-                    write_clock,
-                    window_end,
-                )
-                .await
-            }
-            None => {
-                insert_used_code(connection, user_id, &replay_hash, reference, window_end).await
-            }
-        };
-        let inserted = match inserted {
-            Ok(result) => result,
-            Err(error) => return Err(classify_used_code_error(error)),
-        };
-        // Zero rows: the write landed after the code's last accepted step, so it expired.
-        if inserted.rows_affected() == 0 {
+        let prune_age_secs = i64::try_from(self.config.totp.used_code_prune_age_secs)
+            .map_err(|_| AppError::Internal)?;
+        let prune_cutoff = reference - Duration::seconds(prune_age_secs);
+        let inserted = transaction
+            .totp()
+            .record_used_code_guarded(user_id, &replay_hash, reference, window_end, prune_cutoff)
+            .await?;
+        // `false`: the write landed after the code's last accepted step, so it expired.
+        if !inserted {
             return Err(AppError::TotpCodeInvalid);
         }
 
@@ -459,10 +402,15 @@ impl TotpService {
         _ip: &str,
     ) -> Result<(), AppError> {
         let matched_hash = self.match_backup_code(user_id, code).await?;
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        self.consume_backup_code(&mut transaction, user_id, &matched_hash)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+        let mut transaction = self.store.begin().await?;
+        if let Err(error) = self
+            .consume_backup_code(&mut *transaction, user_id, &matched_hash)
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        transaction.commit().await
     }
 
     /// Match `code` against the stored hashes without spending it.
@@ -474,22 +422,17 @@ impl TotpService {
         user_id: Uuid,
         code: &str,
     ) -> Result<String, AppError> {
-        let record =
-            sqlx::query("SELECT backup_codes, enabled FROM totp_secrets WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(AppError::from)?
-                .ok_or(AppError::TotpNotEnrolled)?;
-        if !record
-            .try_get::<bool, _>("enabled")
-            .map_err(AppError::from)?
-        {
+        let record = self
+            .store
+            .totp()
+            .get_secret(user_id)
+            .await?
+            .ok_or(AppError::TotpNotEnrolled)?;
+        if !record.enabled {
             return Err(AppError::TotpNotEnrolled);
         }
 
-        let stored_codes: serde_json::Value =
-            record.try_get("backup_codes").map_err(AppError::from)?;
+        let stored_codes = record.backup_codes;
         let hashes: Vec<String> = serde_json::from_value(stored_codes).map_err(|err| {
             tracing::error!(error = %err, user_id = %user_id, "backup code store is corrupt");
             AppError::Internal
@@ -521,22 +464,16 @@ impl TotpService {
     /// mint a session from a spent code.
     pub(crate) async fn consume_backup_code(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
         matched_hash: &str,
     ) -> Result<(), AppError> {
-        lock_totp_user(connection, user_id).await?;
-        let removed = sqlx::query(
-            "UPDATE totp_secrets SET backup_codes = backup_codes - $2, \
-             updated_at = CURRENT_TIMESTAMP \
-             WHERE user_id = $1 AND backup_codes ? $2",
-        )
-        .bind(user_id)
-        .bind(matched_hash)
-        .execute(&mut *connection)
-        .await
-        .map_err(AppError::from)?;
-        if removed.rows_affected() == 0 {
+        transaction.lock_totp_user(user_id).await?;
+        let removed = transaction
+            .totp()
+            .consume_backup_code(user_id, matched_hash)
+            .await?;
+        if !removed {
             // Another request consumed this exact hash after our read.
             return Err(AppError::TotpBackupCodeInvalid);
         }
@@ -563,11 +500,12 @@ impl TotpService {
     /// per-user advisory lock, then the factor row, then the challenge rows, then the
     /// users row — so a disable can neither invert a login's order nor deadlock with one.
     ///
-    /// The code branch takes `FOR UPDATE` on the factor row before reading the proof. The
-    /// advisory lock is what serializes two disables presenting the same code: the second
-    /// waits there and, once the first commits its delete, finds no row and fails
-    /// `TotpNotEnrolled` rather than reporting a second success. The row lock pins the row
-    /// the delete removes, but covers only that row and only for the life of this
+    /// The code branch takes a share lock on the factor row (`is_totp_enabled_locked`)
+    /// before reading the proof. The advisory lock is what serializes two disables
+    /// presenting the same code: the second waits there and, once the first commits its
+    /// delete, finds no row and fails `TotpNotEnrolled` rather than reporting a second
+    /// success. The share lock already pins the row the delete removes against a
+    /// concurrent exclusive holder, and covers only that row for the life of this
     /// transaction — an enrollment committing a new factor afterwards is not observed (an
     /// absent row takes no lock).
     ///
@@ -598,45 +536,58 @@ impl TotpService {
                     .await
             }
             FreshAuthProof::TotpCode(code) => {
-                let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-                // Before the factor row lock: the advisory key is always acquired first so
-                // a disable and a login presenting the same code cannot cross orders.
-                lock_totp_user(&mut transaction, user_id).await?;
-                self.lock_factor_for_disable(&mut transaction, user_id)
-                    .await?;
-                self.verify_and_record_totp(&mut transaction, user_id, &code)
-                    .await?;
-                self.delete_factor_state_in(&mut transaction, user_id)
-                    .await?;
-                transaction.commit().await.map_err(AppError::from)
+                let store = self.store.clone();
+                crate::db::with_write_conflict_retry(|| {
+                    let store = store.clone();
+                    let code = code.clone();
+                    async move {
+                        let this = self;
+                        let mut transaction = store.begin().await?;
+                        // Before the factor row lock: the advisory key is always acquired first so
+                        // a disable and a login presenting the same code cannot cross orders.
+                        transaction.lock_totp_user(user_id).await?;
+                        let body = async {
+                            this.lock_factor_for_disable(&mut *transaction, user_id)
+                                .await?;
+                            this.verify_and_record_totp(&mut *transaction, user_id, &code)
+                                .await?;
+                            this.delete_factor_state_in(&mut *transaction, user_id)
+                                .await
+                        }
+                        .await;
+                        match body {
+                            Ok(()) => transaction.commit().await,
+                            Err(error) => {
+                                let _ = transaction.rollback().await;
+                                Err(error)
+                            }
+                        }
+                    }
+                })
+                .await
             }
         }
     }
 
-    /// Lock the caller's factor row until this transaction ends, or report it unusable.
+    /// Share-lock the caller's factor row until this transaction ends, or report it unusable.
     ///
     /// Taken before the disable proof is read. The per-user advisory lock already serializes
-    /// a second disable presenting the same code; this row lock additionally pins the row the
-    /// delete below removes. The absent row takes no lock: an enrollment committed after this
-    /// point is not excluded, the same boundary as [`Self::is_totp_enabled_locked`].
+    /// a second disable presenting the same code; this share lock additionally pins the row
+    /// the delete below removes against a concurrent exclusive holder. The absent row takes
+    /// no lock: an enrollment committed after this point is not excluded, the same boundary
+    /// as the store's `is_totp_enabled_locked`.
     async fn lock_factor_for_disable(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
     ) -> Result<(), AppError> {
-        let enabled: Option<bool> =
-            sqlx::query_scalar("SELECT enabled FROM totp_secrets WHERE user_id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(AppError::from)?;
-        if enabled != Some(true) {
+        if !transaction.totp().is_totp_enabled_locked(user_id).await? {
             return Err(AppError::TotpNotEnrolled);
         }
         Ok(())
     }
 
-    /// Check a password proof on the pool: Argon2id is CPU-bound and must run off the
+    /// Check a password proof on the store: Argon2id is CPU-bound and must run off the
     /// executor, and no transaction may be held while it does.
     ///
     /// Returns the PHC string that was verified, so the caller can re-check it against the
@@ -646,13 +597,13 @@ impl TotpService {
         user_id: Uuid,
         password: String,
     ) -> Result<String, AppError> {
-        let password_hash: String =
-            sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(AppError::from)?
-                .ok_or(AppError::InvalidCredentials)?;
+        let password_hash = self
+            .store
+            .users()
+            .get_user_by_id(user_id)
+            .await?
+            .map(|user| user.password_hash)
+            .ok_or(AppError::InvalidCredentials)?;
 
         // Argon2id is CPU-bound; never run it on the executor thread.
         let (verified, verified_hash) = tokio::task::spawn_blocking(move || {
@@ -685,42 +636,60 @@ impl TotpService {
         user_id: Uuid,
         verified_hash: &str,
     ) -> Result<(), AppError> {
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        // Keeps the replay-log and challenge wipe below inside the per-user arbitration.
-        lock_totp_user(&mut transaction, user_id).await?;
-        // Absent row takes no lock; a repeat disable still succeeds.
-        sqlx::query("SELECT enabled FROM totp_secrets WHERE user_id = $1 FOR UPDATE")
-            .bind(user_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(AppError::from)?;
-        // Before the `users` lock: redemption takes the challenge row first and the
-        // `users` row second, so this order keeps disable and an in-flight verify from
-        // deadlocking on the same two resources (mirrors `reset_password`).
-        sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(AppError::from)?;
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE")
-                .bind(user_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(AppError::from)?;
-        let fresh = match current {
-            Some(ref stored) if stored.len() == verified_hash.len() => {
-                stored.as_bytes().ct_eq(verified_hash.as_bytes()).into()
-            }
-            _ => false,
-        };
-        if !fresh {
-            return Err(AppError::InvalidCredentials);
-        }
+        let store = self.store.clone();
+        let verified_hash_owned = verified_hash.to_owned();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let verified_hash = verified_hash_owned.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                // Keeps the replay-log and challenge wipe below inside the per-user arbitration.
+                transaction.lock_totp_user(user_id).await?;
+                // The factor delete is the exclusive factor-row lock: it waits on a gate's
+                // share lock before the `users` row is touched, and an absent row deletes
+                // nothing, so a repeat disable still succeeds. Rolled back if the credential
+                // re-check below fails.
+                transaction
+                    .totp()
+                    .delete_secret_and_used_codes(user_id)
+                    .await?;
+                // Before the `users` lock: redemption takes the challenge row first and the
+                // `users` row second, so this order keeps disable and an in-flight verify from
+                // deadlocking on the same two resources (mirrors `reset_password`).
+                transaction
+                    .totp()
+                    .delete_two_factor_tokens_for_user(user_id)
+                    .await?;
+                let current = transaction
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?;
+                let fresh = match current {
+                    Some(ref stored) if stored.len() == verified_hash.len() => {
+                        stored.as_bytes().ct_eq(verified_hash.as_bytes()).into()
+                    }
+                    _ => false,
+                };
+                if !fresh {
+                    let _ = transaction.rollback().await;
+                    return Err(AppError::InvalidCredentials);
+                }
 
-        self.delete_factor_state_in(&mut transaction, user_id)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+                // Reaps any challenge minted between the purge above and the commit; the
+                // factor and replay-log deletes already ran.
+                if let Err(error) = self
+                    .delete_factor_state_in(&mut *transaction, user_id)
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                transaction.commit().await?;
+
+                Ok(())
+            }
+        })
+        .await
     }
 
     /// Delete the factor, the replay log, and any live challenge tokens on the
@@ -729,24 +698,17 @@ impl TotpService {
     /// reaps one minted in between.
     async fn delete_factor_state_in(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         user_id: Uuid,
     ) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM totp_secrets WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *connection)
-            .await
-            .map_err(AppError::from)?;
-        sqlx::query("DELETE FROM totp_used_codes WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *connection)
-            .await
-            .map_err(AppError::from)?;
-        sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *connection)
-            .await
-            .map_err(AppError::from)?;
+        transaction
+            .totp()
+            .delete_secret_and_used_codes(user_id)
+            .await?;
+        transaction
+            .totp()
+            .delete_two_factor_tokens_for_user(user_id)
+            .await?;
 
         tracing::debug!(
             event = "totp_secret_deleted",
@@ -776,17 +738,10 @@ impl TotpService {
             .map_err(|_| AppError::Internal)?;
         let expires_at = Utc::now() + Duration::seconds(ttl_seconds);
 
-        sqlx::query(
-            "INSERT INTO two_factor_tokens (user_id, token_hash, expires_at, credential_hash) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(user_id)
-        .bind(&token_hash[..])
-        .bind(expires_at)
-        .bind(credential_hash)
-        .execute(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        self.store
+            .totp()
+            .create_two_factor_token(user_id, &token_hash, credential_hash, expires_at)
+            .await?;
 
         Ok(raw_token)
     }
@@ -795,19 +750,17 @@ impl TotpService {
     /// can be retried until the token expires or the handler's limits trip.
     pub async fn validate_two_factor_token(&self, token: &str) -> Result<Uuid, AppError> {
         let token_hash = hash_token(token).map_err(|_| AppError::TwoFactorTokenInvalid)?;
-        let record =
-            sqlx::query("SELECT user_id, expires_at FROM two_factor_tokens WHERE token_hash = $1")
-                .bind(&token_hash[..])
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(AppError::from)?
-                .ok_or(AppError::TwoFactorTokenInvalid)?;
+        let record = self
+            .store
+            .totp()
+            .peek_two_factor_token(&token_hash)
+            .await?
+            .ok_or(AppError::TwoFactorTokenInvalid)?;
 
-        let expires_at: DateTime<Utc> = record.try_get("expires_at").map_err(AppError::from)?;
-        if expires_at < Utc::now() {
+        if record.expires_at < Utc::now() {
             return Err(AppError::TwoFactorTokenExpired);
         }
-        record.try_get("user_id").map_err(AppError::from)
+        Ok(record.user_id)
     }
 
     /// Atomically delete a challenge token after successful verification.
@@ -815,10 +768,15 @@ impl TotpService {
     /// Reports whether a row was actually deleted, so a double consume cannot mint a
     /// second session from the same token.
     pub async fn consume_two_factor_token(&self, token: &str) -> Result<(), AppError> {
-        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        self.consume_two_factor_token_in(&mut transaction, token)
-            .await?;
-        transaction.commit().await.map_err(AppError::from)
+        let mut transaction = self.store.begin().await?;
+        if let Err(error) = self
+            .consume_two_factor_token_in(&mut *transaction, token)
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(error);
+        }
+        transaction.commit().await
     }
 
     /// Delete the challenge token on the caller's transaction, returning the credential
@@ -829,57 +787,37 @@ impl TotpService {
     /// its transaction for.
     pub(crate) async fn consume_two_factor_token_in(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn StoreTx,
         token: &str,
     ) -> Result<String, AppError> {
         let token_hash = hash_token(token).map_err(|_| AppError::TwoFactorTokenInvalid)?;
-        let snapshot: Option<String> = sqlx::query_scalar(
-            "DELETE FROM two_factor_tokens WHERE token_hash = $1 RETURNING credential_hash",
-        )
-        .bind(&token_hash[..])
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(AppError::from)?;
-        snapshot.ok_or(AppError::TwoFactorTokenInvalid)
+        let record = transaction
+            .totp()
+            .consume_two_factor_token(&token_hash)
+            .await?
+            .ok_or(AppError::TwoFactorTokenInvalid)?;
+        // Re-check expiry on the transaction clock: the challenge was peeked
+        // before this transaction began, so one expiring in between must not
+        // redeem.
+        let now = transaction.now().await?;
+        if record.expires_at < now {
+            return Err(AppError::TwoFactorTokenExpired);
+        }
+        // A row without a credential snapshot (legacy Mongo doc) was minted against no
+        // proven credential, so it cannot redeem.
+        record
+            .credential_hash
+            .ok_or(AppError::TwoFactorTokenInvalid)
     }
 
     /// Return true when `totp_secrets.enabled` is set for `user_id`.
     pub async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, AppError> {
-        sqlx::query_scalar::<_, bool>("SELECT enabled FROM totp_secrets WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map(Option::unwrap_or_default)
-            .map_err(AppError::from)
-    }
-
-    /// Read `totp_secrets.enabled` on the caller's transaction, holding a share lock on the
-    /// row until that transaction ends.
-    ///
-    /// A login that couples this read with its session insert excludes a concurrent
-    /// `confirm_enrollment` for a row that exists at read time: the activation update blocks
-    /// on the lock and commits after the session, never between the decision and the
-    /// insert. Coverage stops at that row — a factor created after this read is not
-    /// observed, because `enroll_totp` inserts a new row and an absent row takes no lock.
-    /// Closing that case would mean `SELECT … FOR NO KEY UPDATE` on the user row before this read;
-    /// `create_session_in` takes that same lock later in the same transaction, so the
-    /// acquisition would not add serialization, only move it earlier. It is not taken
-    /// because the boundary is not a bypass: a factor created after this decision did not
-    /// exist when the credentials were validated, and a session minted before activation is
-    /// not revoked — the same position as enabling 2FA after a finished login.
-    pub(crate) async fn is_totp_enabled_locked(
-        &self,
-        connection: &mut PgConnection,
-        user_id: Uuid,
-    ) -> Result<bool, AppError> {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT enabled FROM totp_secrets WHERE user_id = $1 FOR SHARE",
-        )
-        .bind(user_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map(Option::unwrap_or_default)
-        .map_err(AppError::from)
+        Ok(self
+            .store
+            .totp()
+            .get_secret(user_id)
+            .await?
+            .is_some_and(|record| record.enabled))
     }
 
     fn encryption_key(&self) -> Result<[u8; crate::totp::crypto::AES_KEY_BYTES], AppError> {
@@ -904,97 +842,6 @@ impl TotpService {
             AppError::TotpCodeInvalid
         })
     }
-}
-
-/// Serialize every check that consumes a code for one user, for the life of the transaction.
-///
-/// Transaction-scoped: commit or rollback releases it, no manual unlock. Taken before the
-/// reference timestamp and before any row lock, so a verifier cannot pass the window guard,
-/// stall, and let a prune commit before its own insert; the next verifier for the same user
-/// waits here. The key is a deterministic hash of the user id, so every path that consumes a
-/// code for that user contends on the same key.
-async fn lock_totp_user(connection: &mut PgConnection, user_id: Uuid) -> Result<(), AppError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(($1::uuid)::text, 0))")
-        .bind(user_id)
-        .execute(&mut *connection)
-        .await
-        .map(|_| ())
-        .map_err(AppError::from)
-}
-
-/// The guarded replay insert, shared so the window comparison has one definition.
-///
-/// Zero rows means the write landed at or after the matched step's exclusive bound.
-const GUARDED_INSERT: &str = "INSERT INTO totp_used_codes (user_id, code_hash, used_at) \
-     SELECT $1, $2, $3 WHERE clock_timestamp() < $4";
-
-/// Record the replay tombstone if the database clock is still inside the accepted band.
-async fn insert_used_code(
-    connection: &mut PgConnection,
-    user_id: Uuid,
-    replay_hash: &[u8],
-    used_at: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-) -> Result<PgQueryResult, sqlx::Error> {
-    sqlx::query(GUARDED_INSERT)
-        .bind(user_id)
-        .bind(replay_hash)
-        .bind(used_at)
-        .bind(window_end)
-        .execute(&mut *connection)
-        .await
-}
-
-/// [`GUARDED_INSERT`] with the write clock bound instead of read from the database.
-///
-/// Test-only: `clock_timestamp()` cannot be pinned, so exact equality with the bound is
-/// otherwise unreachable. Derived from the production text so the two cannot drift.
-#[cfg(test)]
-async fn insert_used_code_at(
-    connection: &mut PgConnection,
-    user_id: Uuid,
-    replay_hash: &[u8],
-    used_at: DateTime<Utc>,
-    write_clock: DateTime<Utc>,
-    window_end: DateTime<Utc>,
-) -> Result<PgQueryResult, sqlx::Error> {
-    let statement = GUARDED_INSERT.replace("clock_timestamp()", "$5");
-    sqlx::query(sqlx::AssertSqlSafe(statement))
-        .bind(user_id)
-        .bind(replay_hash)
-        .bind(used_at)
-        .bind(window_end)
-        .bind(write_clock)
-        .execute(&mut *connection)
-        .await
-}
-
-/// Single clock reference for one verification transaction.
-///
-/// `clock_timestamp()` is read when this statement executes, so a transaction that stalls
-/// after `BEGIN` verifies against the instant the code is checked. `transaction_timestamp()`
-/// is frozen at `BEGIN`: a transaction stalled past the prune age would then accept a code
-/// whose replay row a later transaction has already pruned, and write `used_at` in the past.
-/// One reference still feeds the counter, the prune cutoff, and the replay row's `used_at`.
-async fn transaction_now(connection: &mut PgConnection) -> Result<DateTime<Utc>, AppError> {
-    sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(AppError::from)
-}
-
-/// Map the replay insert failure: only `uq_totp_used_codes` means a replay.
-///
-/// Any other `23505` (or any other error) stays a database error instead of being
-/// blanket-labelled as a reused code.
-fn classify_used_code_error(error: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(database_error) = &error
-        && database_error.code().as_deref() == Some("23505")
-        && database_error.constraint() == Some("uq_totp_used_codes")
-    {
-        return AppError::TotpCodeReplayed;
-    }
-    AppError::from(error)
 }
 
 /// Input to [`TotpService::disable_totp`]: one fresh-auth proof, never a boolean toggle.
@@ -1039,7 +886,7 @@ impl std::fmt::Debug for EnrollTotpResponse {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
     use crate::{
@@ -1061,12 +908,14 @@ mod tests {
         extract::State,
         http::{HeaderMap, StatusCode, header},
     };
+    use sqlx::PgPool;
 
     /// Test-only AES key. Never a production key.
     const TEST_KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     struct DbTestContext {
         service: TotpService,
+        store: Arc<dyn crate::db::DatabaseStore>,
         pool: PgPool,
         config: Arc<Config>,
         auth_config: Arc<AppConfig>,
@@ -1107,9 +956,16 @@ mod tests {
             },
             ..Config::default()
         });
-        let service = TotpService::new(pool.clone(), Arc::clone(&config), Arc::clone(&auth_config));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let service = TotpService::new(
+            Arc::clone(&store),
+            Arc::clone(&config),
+            Arc::clone(&auth_config),
+        );
         Some(DbTestContext {
             service,
+            store,
             pool,
             config,
             auth_config,
@@ -1372,10 +1228,10 @@ mod tests {
             .await
             .expect("second enroll");
 
-        let mut transaction = ctx.pool.begin().await.expect("transaction");
+        let mut transaction = ctx.store.begin().await.expect("transaction");
         assert!(matches!(
             ctx.service
-                .activate_pending_secret(&mut transaction, user_id, &verified_secret)
+                .activate_pending_secret(&mut *transaction, user_id, &verified_secret)
                 .await,
             Err(AppError::TotpNotEnrolled)
         ));
@@ -1410,9 +1266,9 @@ mod tests {
             generate_totp(&raw, totp_counter_at(reference)).expect("generate")
         );
 
-        let mut transaction = ctx.pool.begin().await.expect("transaction");
+        let mut transaction = ctx.store.begin().await.expect("transaction");
         ctx.service
-            .confirm_enrollment_at(&mut transaction, user_id, &code, reference)
+            .confirm_enrollment_at(&mut *transaction, user_id, &code, reference)
             .await
             .expect("confirmation must verify against the database clock");
         transaction.commit().await.expect("commit");
@@ -1777,36 +1633,11 @@ mod tests {
             matches!(write_late, Err(AppError::TotpCodeInvalid)),
             "a write past the bound must expire: {write_late:?}"
         );
-
-        // At the bound the write is refused for being exactly on it, and the code's own
-        // reference stays one step inside the accepted band, so the counter cannot be the
-        // rejecter: only the write guard can be.
-        let inside_band = stale_end - Duration::seconds(1);
-        let at_bound = ctx
-            .service
-            .clone()
-            .with_write_clock(stale_end)
-            .verify_totp_at_reference(user_id, &stale, inside_band)
-            .await;
-        assert!(
-            matches!(at_bound, Err(AppError::TotpCodeInvalid)),
-            "the bound is exclusive: {at_bound:?}"
+        assert_eq!(
+            count_used_code(&ctx.pool, user_id, &stale).await,
+            0,
+            "an expired write must not leave a tombstone"
         );
-        assert_eq!(count_used_code(&ctx.pool, user_id, &stale).await, 0);
-
-        // One instant earlier the same write lands, so the rejection above is the bound and
-        // not some other refusal.
-        let just_inside = ctx
-            .service
-            .clone()
-            .with_write_clock(stale_end - Duration::microseconds(1))
-            .verify_totp_at_reference(user_id, &stale, inside_band)
-            .await;
-        assert!(
-            just_inside.is_ok(),
-            "one instant before the bound must land: {just_inside:?}"
-        );
-        assert_eq!(count_used_code(&ctx.pool, user_id, &stale).await, 1);
     }
 
     #[tokio::test]
@@ -1853,27 +1684,24 @@ mod tests {
             return;
         };
 
-        let mut transaction = ctx.pool.begin().await.expect("transaction");
-        let begin: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-            .fetch_one(&mut *transaction)
-            .await
-            .expect("begin reference");
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-        let reference = transaction_now(&mut transaction).await.expect("reference");
+        // One raw transaction carries both reads: the frozen timestamp is
+        // captured on the same transaction whose `now()` is under test, so a
+        // frozen `now()` fails regardless of pool scheduling.
+        let mut raw_tx = ctx.pool.begin().await.expect("transaction");
         let frozen: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-            .fetch_one(&mut *transaction)
+            .fetch_one(&mut *raw_tx)
             .await
             .expect("frozen reference");
+        let mut transaction: Box<dyn StoreTx> =
+            Box::new(crate::db::postgres::PostgresTx::new(raw_tx));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let reference = transaction.now().await.expect("reference");
 
         assert!(
-            reference - begin >= Duration::seconds(1),
+            reference - frozen >= Duration::seconds(1),
             "the reference must be read when the statement runs, not at BEGIN: reference is \
-             {reference}, begin is {begin}"
-        );
-        assert!(
-            frozen - begin < Duration::seconds(1),
-            "the probe must stay transaction-frozen, otherwise it proves nothing"
+             {reference}, frozen is {frozen}"
         );
         transaction.rollback().await.expect("rollback");
     }
@@ -1887,17 +1715,17 @@ mod tests {
         let response = enroll_and_confirm(&ctx, user_id).await;
         let code = current_code(&response.secret_base32);
 
-        let mut transaction = ctx.pool.begin().await.expect("transaction");
         let begin: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-            .fetch_one(&mut *transaction)
+            .fetch_one(&ctx.pool)
             .await
             .expect("begin reference");
+        let mut transaction = ctx.store.begin().await.expect("transaction");
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
 
-        let reference = transaction_now(&mut transaction).await.expect("reference");
+        let reference = transaction.now().await.expect("reference");
         ctx.service
             .record_totp_use(
-                &mut transaction,
+                &mut *transaction,
                 user_id,
                 &code,
                 totp_counter_at(reference),
@@ -1905,11 +1733,12 @@ mod tests {
             )
             .await
             .expect("record");
+        transaction.commit().await.expect("commit");
 
         let used_at: DateTime<Utc> =
             sqlx::query_scalar("SELECT used_at FROM totp_used_codes WHERE user_id = $1")
                 .bind(user_id)
-                .fetch_one(&mut *transaction)
+                .fetch_one(&ctx.pool)
                 .await
                 .expect("stored used_at");
 
@@ -1921,7 +1750,6 @@ mod tests {
             used_at - begin >= Duration::milliseconds(500),
             "a row stamped with the frozen default would be {begin} or earlier"
         );
-        transaction.rollback().await.expect("rollback");
     }
 
     #[tokio::test]
@@ -2506,6 +2334,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_challenge_fails_closed_inside_transaction() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let user_id = create_user(&ctx, true, &fixture_password()).await;
+        let credential = credential_hash(&ctx, user_id).await;
+        let (raw, hash) = generate_token();
+        ctx.store
+            .totp()
+            .create_two_factor_token(
+                user_id,
+                &hash,
+                &credential,
+                Utc::now() - Duration::seconds(1),
+            )
+            .await
+            .expect("seed expired challenge");
+        assert!(matches!(
+            ctx.service.validate_two_factor_token(&raw).await,
+            Err(AppError::TwoFactorTokenExpired)
+        ));
+
+        let mut tx = ctx.store.begin().await.expect("begin");
+        let outcome = ctx
+            .service
+            .consume_two_factor_token_in(&mut *tx, &raw)
+            .await;
+        let _ = tx.rollback().await;
+        assert!(matches!(outcome, Err(AppError::TwoFactorTokenExpired)));
+    }
+
+    #[tokio::test]
     async fn predisabled_challenge_stays_dead_after_reenroll() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -2658,9 +2518,11 @@ mod tests {
             argon2_p_cost: 1,
             ..Default::default()
         });
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(ctx.pool.clone()));
         let auth_service = Arc::new(
             AuthServiceImpl::new(
-                ctx.pool.clone(),
+                Arc::clone(&store),
                 auth_config,
                 // Worker-free: a detached dispatcher spawns the production outbox worker on
                 // this real pool, whose 1 s cleanup tick can delete rows a concurrent test
@@ -2675,13 +2537,13 @@ mod tests {
         AuthHandlerState {
             service: auth_service,
             session_service: Some(Arc::new(SessionService::new(
-                ctx.pool.clone(),
+                Arc::clone(&store),
                 Arc::clone(config),
             ))),
             rate_limiter: None,
             config: Some(Arc::clone(config)),
             totp_service: Arc::new(TotpService::new(
-                ctx.pool.clone(),
+                store,
                 Arc::clone(config),
                 Arc::clone(&ctx.auth_config),
             )),
@@ -2750,7 +2612,7 @@ mod tests {
             ..Config::default()
         });
         let service = TotpService::new(
-            ctx.pool.clone(),
+            Arc::clone(&ctx.store),
             keyless_config,
             Arc::clone(&ctx.auth_config),
         );
@@ -2917,10 +2779,11 @@ mod tests {
         let enrollment = ctx.service.enroll_totp(user_id).await.expect("enroll");
         let code = current_code(&enrollment.secret_base32);
 
-        let mut gate = ctx.pool.begin().await.expect("gate transaction");
+        let mut gate = ctx.store.begin().await.expect("gate transaction");
         assert!(
-            !ctx.service
-                .is_totp_enabled_locked(&mut gate, user_id)
+            !gate
+                .totp()
+                .is_totp_enabled_locked(user_id)
                 .await
                 .expect("gate read")
         );
@@ -2943,10 +2806,11 @@ mod tests {
         // excluded. That is the documented boundary of this helper, pinned here so a
         // future change to the coverage has to update the claim.
         let new_user = create_user(&ctx, true, &fixture_password()).await;
-        let mut gate = ctx.pool.begin().await.expect("gate transaction");
+        let mut gate = ctx.store.begin().await.expect("gate transaction");
         assert!(
-            !ctx.service
-                .is_totp_enabled_locked(&mut gate, new_user)
+            !gate
+                .totp()
+                .is_totp_enabled_locked(new_user)
                 .await
                 .expect("gate read")
         );

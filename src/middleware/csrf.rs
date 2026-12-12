@@ -204,7 +204,7 @@ pub async fn maybe_attach_csrf_cookie(
     response
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
     use axum::{
@@ -213,11 +213,13 @@ mod tests {
         middleware::from_fn_with_state,
         routing::{get, post},
     };
+    #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
     use crate::{config::Config, error::ErrorResponse};
 
+    #[cfg(feature = "postgres")]
     fn test_app_state() -> AppState {
         let cfg = Config {
             database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
@@ -229,6 +231,7 @@ mod tests {
         AppState::new(pool, cfg).expect("AppState::new")
     }
 
+    #[cfg(feature = "postgres")]
     fn test_router(state: AppState) -> Router {
         Router::new()
             .route("/test", get(|| async { "get_ok" }))
@@ -286,6 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn safe_method_get_issues_bound_csrf_cookie() {
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
@@ -308,6 +312,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn safe_method_get_with_wrong_csrf_cookie_overwrites_with_bound() {
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
@@ -331,6 +336,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn safe_method_get_with_bound_csrf_cookie_does_not_reissue() {
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
@@ -352,6 +358,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn safe_method_get_without_session_issues_nothing() {
         let state = test_app_state();
         let app = test_router(state);
@@ -379,6 +386,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn bearer_token_bypasses_csrf_on_post() {
         let state = test_app_state();
         let app = test_router(state);
@@ -395,6 +403,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn bearer_with_session_cookie_does_not_bypass_csrf() {
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
@@ -417,6 +426,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn matching_cookie_and_header_passes_on_post() {
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
@@ -438,6 +448,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn missing_header_returns_403_csrf_token_missing() {
         let state = test_app_state();
         let app = test_router(state);
@@ -458,6 +469,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn missing_cookie_returns_403_csrf_token_missing() {
         let state = test_app_state();
         let app = test_router(state);
@@ -478,6 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn token_mismatch_returns_403_csrf_token_invalid() {
         let state = test_app_state();
         let app = test_router(state);
@@ -499,6 +512,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn different_length_tokens_return_403_without_panic() {
         let state = test_app_state();
         let app = test_router(state);
@@ -520,6 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn empty_tokens_in_cookie_and_header_rejected_as_missing() {
         let state = test_app_state();
         let app = test_router(state);
@@ -541,6 +556,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn whitespace_tokens_rejected_as_missing() {
         let state = test_app_state();
         let app = test_router(state);
@@ -562,6 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn sixty_four_char_matching_tokens_pass() {
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
@@ -583,6 +600,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn oauth_callback_post_routes_bypass_csrf_even_with_session_cookie() {
         let state = test_app_state();
         let app = Router::new()
@@ -610,6 +628,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn oauth_link_unlink_and_non_exact_callback_paths_enforce_csrf() {
         let state = test_app_state();
         let app = Router::new()

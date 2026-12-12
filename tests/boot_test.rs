@@ -1,3 +1,4 @@
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::str::FromStr;
 
 use axum::{
@@ -5,11 +6,15 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::Utc;
+#[cfg(feature = "postgres")]
+use metal_auth::{AppConfig, EmailDispatcher, ProviderConfig};
 use metal_auth::{
-    AppConfig, AppError, AppState, Auth, Config, ConfigError, EmailDispatcher, ErrorCode,
-    ErrorResponse, PasswordResetToken, ProviderConfig, Session, User, UserResponse,
+    AppError, AppState, Auth, Config, ConfigError, PasswordResetToken, Session, User, UserResponse,
     VerificationToken,
 };
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use metal_auth::{ErrorCode, ErrorResponse};
+#[cfg(feature = "postgres")]
 use sqlx::PgPool;
 use tower::Service;
 use uuid::Uuid;
@@ -47,6 +52,7 @@ fn test_config() -> Config {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_facade_rejects_keyless_totp_config() {
     let mut cfg = test_config();
     cfg.totp.encryption_key = None;
@@ -67,6 +73,7 @@ async fn test_auth_facade_rejects_keyless_totp_config() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_keyed_config_serves_the_totp_verification_route() {
     let cfg = test_config();
 
@@ -164,6 +171,7 @@ async fn mongo_store_builds_router() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_facade_and_router_boot() {
     let cfg = test_config();
 
@@ -232,6 +240,7 @@ async fn test_auth_facade_and_router_boot() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_gracefully_on_invalid_db() {
     let cfg = Config {
         database_url: "postgres://invalid_user:invalid_pass@127.0.0.1:54329/nonexistent".into(),
@@ -293,6 +302,7 @@ fn test_facade_re_exported_models_contract() {
     assert_eq!(r_token.token_hash.len(), 32);
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 #[test]
 fn test_facade_re_exported_error_contract() {
     use std::error::Error;
@@ -362,6 +372,7 @@ fn test_facade_re_exported_error_contract() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_fails_fast_on_invalid_cors() {
     let cfg = Config {
         allowed_origins: vec!["invalid\norigin".into()],
@@ -377,6 +388,7 @@ async fn test_auth_boot_fails_fast_on_invalid_cors() {
     ));
 }
 
+#[cfg(feature = "postgres")]
 fn oauth_enabled_test_config() -> Config {
     let mut cfg = test_config();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
@@ -398,6 +410,7 @@ fn oauth_enabled_test_config() -> Config {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_with_oauth_enabled_serves_initiate() {
     let cfg = oauth_enabled_test_config();
 
@@ -416,6 +429,7 @@ async fn test_auth_boot_with_oauth_enabled_serves_initiate() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_initiate_sets_state_cookie_attributes() {
     let cfg = oauth_enabled_test_config();
     assert!(cfg.session.cookie_secure, "precondition: secure cookies");
@@ -455,6 +469,7 @@ async fn test_oauth_initiate_sets_state_cookie_attributes() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_routes_emit_no_store_on_both_mounts() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");
@@ -479,6 +494,7 @@ async fn test_oauth_routes_emit_no_store_on_both_mounts() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_preflight_options_on_oauth_route() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");
@@ -520,6 +536,7 @@ async fn test_oauth_preflight_options_on_oauth_route() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_initiate_rejects_oversized_redirect_url() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");
@@ -550,6 +567,7 @@ async fn test_oauth_initiate_rejects_oversized_redirect_url() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_with_oauth_disabled_fails_oauth_route_per_request() {
     let cfg = test_config();
 
@@ -572,6 +590,7 @@ async fn test_auth_boot_with_oauth_disabled_fails_oauth_route_per_request() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_fails_fast_on_invalid_oauth_secret() {
     let mut cfg = test_config();
     cfg.oauth.state_secret = "short".to_string();
@@ -600,6 +619,7 @@ async fn test_auth_boot_fails_fast_on_invalid_oauth_secret() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_rejects_sync_email_dispatch() {
     let cfg = Config {
         async_email_dispatch: false,
@@ -618,6 +638,7 @@ async fn test_auth_boot_rejects_sync_email_dispatch() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_fast_on_invalid_cors_before_db() {
     let cfg = Config {
         database_url: "postgres://localhost/test".into(),
@@ -633,6 +654,7 @@ async fn test_auth_new_fails_fast_on_invalid_cors_before_db() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_with_database_error_on_malformed_url() {
     let cfg = Config {
         database_url: "postgres://localhost/test?sslmode=bogus".into(),
@@ -661,6 +683,7 @@ async fn test_auth_new_fails_with_config_error_on_missing_scheme() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn state_auth_config_is_derived_from_config() {
     let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
     let auth = AppConfig {
@@ -679,6 +702,7 @@ async fn state_auth_config_is_derived_from_config() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn invalid_auth_config_is_rejected_by_every_constructor() {
     let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
     let invalid = || Config {
@@ -709,6 +733,7 @@ async fn invalid_auth_config_is_rejected_by_every_constructor() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn new_with_store_rejects_store_backend_mismatch() {
     let mut cfg = test_config();
     cfg.database_url = "mysql://user:pass@localhost:3306/metal_auth_test".into();
@@ -756,6 +781,7 @@ async fn new_with_store_accepts_mongo_store() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_migration_applies_on_fresh_db_schema() {
     dotenvy::dotenv().ok();
     // A missing DATABASE_URL fails here: returning early would report a

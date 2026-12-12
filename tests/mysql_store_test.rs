@@ -892,7 +892,8 @@ async fn test_mysql_concurrency_gap_lock_totp_enrollment() {
         .expect("create user");
 
     // Spawn 10 concurrent tasks attempting TOTP enrollment for the same user concurrently.
-    // Parent user row lock prevents InnoDB gap-lock deadlocks.
+    // Absent-row enrollments take no totp_secrets lock before the user row
+    // lock, so they serialize there without gap-lock deadlock.
     let mut handles = Vec::new();
     for _ in 0..10 {
         let store_clone = store.clone();
@@ -918,6 +919,139 @@ async fn test_mysql_concurrency_gap_lock_totp_enrollment() {
         successes, 10,
         "all un-enabled secret upserts should succeed without deadlocks"
     );
+}
+
+#[tokio::test]
+async fn test_mysql_enrollment_and_login_gate_do_not_deadlock() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!(
+            "skipping test_mysql_enrollment_and_login_gate_do_not_deadlock: MYSQL_URL not set"
+        );
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    let email = format!("lockorder_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    // Pending factor: the repeat-enrollment path this lock order guards.
+    store
+        .totp()
+        .upsert_secret(user.id, &[1, 2, 3], serde_json::json!(["bc1"]))
+        .await
+        .expect("seed pending secret");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let store_clone = store.clone();
+        let user_id = user.id;
+        handles.push(tokio::spawn(async move {
+            store_clone
+                .totp()
+                .upsert_secret(user_id, &[4, 5, 6], serde_json::json!(["bc2"]))
+                .await
+                .map(|_| ())
+        }));
+    }
+    for _ in 0..8 {
+        let store_clone = store.clone();
+        let user_id = user.id;
+        handles.push(tokio::spawn(async move {
+            let mut tx = store_clone.begin().await?;
+            // Login order: share-lock the factor, then lock the user row.
+            tx.totp().is_totp_enabled_locked(user_id).await?;
+            tx.users().get_password_hash_locked(user_id).await?;
+            tx.rollback().await
+        }));
+    }
+
+    for handle in handles {
+        match handle.await.expect("task panicked") {
+            Ok(()) => {}
+            Err(metal_auth::AppError::TotpAlreadyEnabled) => {}
+            Err(other) => panic!("enrollment/login pair must not deadlock or error: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_mysql_dropped_tx_releases_totp_lock() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!("skipping test_mysql_dropped_tx_releases_totp_lock: MYSQL_URL not set");
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    let user_id = Uuid::new_v4();
+
+    let mut tx = store.begin().await.expect("begin tx");
+    tx.lock_totp_user(user_id).await.expect("lock totp user");
+    // Begin tx2 before dropping tx: tx holds its pooled connection, so
+    // tx2 runs on a different session whose GET_LOCK blocks until tx's
+    // lock is released. (Beginning tx2 after the drop could reuse tx's
+    // leaked session, where GET_LOCK is re-entrant and passes instantly
+    // even with no release — a false pass.)
+    let mut tx2 = store.begin().await.expect("begin second tx");
+    // Drop without commit/rollback (cancel/panic path): the session-scoped
+    // GET_LOCK must still be released on that connection.
+    drop(tx);
+
+    let acquired = tokio::time::timeout(Duration::from_secs(10), tx2.lock_totp_user(user_id)).await;
+    assert!(
+        matches!(&acquired, Ok(Ok(()))),
+        "second tx must acquire the dropped tx's TOTP lock, got: {:?}",
+        acquired.map(|r| r.map_err(|e| e.to_string()))
+    );
+    tx2.rollback().await.expect("rollback second tx");
+}
+
+#[tokio::test]
+async fn test_mysql_totp_lock_acquisition_times_out_bounded() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!("skipping test_mysql_totp_lock_acquisition_times_out_bounded: MYSQL_URL not set");
+        return;
+    };
+    let store = MySqlStore::new(pool.clone());
+    let user_id = Uuid::new_v4();
+    let lock_name = format!("metal-auth-totp-{user_id}");
+
+    // Hold the per-user lock from a raw second connection.
+    let mut holder = pool.acquire().await.expect("acquire holder conn");
+    let held: i64 = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+        .bind(&lock_name)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("holder GET_LOCK");
+    assert_eq!(held, 1);
+
+    let mut tx = store.begin().await.expect("begin tx");
+    let started = std::time::Instant::now();
+    let result = tx.lock_totp_user(user_id).await;
+    let elapsed = started.elapsed();
+
+    let err = result.expect_err("contended lock must time out, not wait forever");
+    assert!(
+        matches!(&err, metal_auth::AppError::Database(_)),
+        "timeout must surface as Database error, got {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("failed to acquire per-user TOTP lock")
+            || format!("{err:?}").contains("failed to acquire per-user TOTP lock"),
+        "timeout must keep the existing acquisition message, got {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(25) && elapsed < Duration::from_secs(60),
+        "bounded wait expected ~30s, took {elapsed:?}"
+    );
+    tx.rollback().await.expect("rollback after timeout");
+    let _: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+        .bind(&lock_name)
+        .fetch_optional(&mut *holder)
+        .await
+        .ok()
+        .flatten();
 }
 
 #[tokio::test]
@@ -971,4 +1105,168 @@ async fn test_mysql_concurrency_single_use_token_race() {
         count, 1,
         "exactly one concurrent consumer must acquire the token"
     );
+}
+
+#[tokio::test]
+async fn test_mysql_consume_backup_code_wildcard_literal() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!("skipping test_mysql_consume_backup_code_wildcard_literal: MYSQL_URL not set");
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    let email = format!("bcesc_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+
+    // PHC-shaped plain value first: escaped == raw, behaviour unchanged.
+    let plain = "$argon2id$v=19$m=16,t=2,p=1$c2FsdA$aGFzaA";
+    let wildcard = "100%_\\literal";
+    store
+        .totp()
+        .upsert_secret(
+            user.id,
+            &[1, 2, 3],
+            serde_json::json!([plain, wildcard, "neighbour"]),
+        )
+        .await
+        .expect("seed backup codes");
+
+    assert!(
+        store
+            .totp()
+            .consume_backup_code(user.id, wildcard)
+            .await
+            .expect("consume wildcard-bearing code")
+    );
+    let secret = store
+        .totp()
+        .get_secret(user.id)
+        .await
+        .expect("read secret")
+        .expect("secret present");
+    assert_eq!(
+        secret.backup_codes,
+        serde_json::json!([plain, "neighbour"]),
+        "exactly the wildcard-bearing element removed, neighbours intact"
+    );
+
+    assert!(
+        store
+            .totp()
+            .consume_backup_code(user.id, plain)
+            .await
+            .expect("consume plain PHC-shaped code")
+    );
+    let secret = store
+        .totp()
+        .get_secret(user.id)
+        .await
+        .expect("read secret")
+        .expect("secret present");
+    assert_eq!(secret.backup_codes, serde_json::json!(["neighbour"]));
+}
+
+#[tokio::test]
+async fn test_mysql_rival_reads_committed_value_after_lock_release() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!(
+            "skipping test_mysql_rival_reads_committed_value_after_lock_release: MYSQL_URL not set"
+        );
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    for i in 0..25 {
+        let email = format!("vis_{}@example.com", Uuid::new_v4());
+        let user = store
+            .users()
+            .create_user(&email, "old-hash")
+            .await
+            .expect("create user");
+        let new_hash = format!("new-hash-{i}");
+
+        let mut holder = store.begin().await.expect("begin holder");
+        holder
+            .lock_totp_user(user.id)
+            .await
+            .expect("holder takes TOTP lock");
+        holder
+            .users()
+            .update_password_hash(user.id, &new_hash)
+            .await
+            .expect("holder updates hash");
+
+        let mut rival = store.begin().await.expect("begin rival");
+        let rival_task = tokio::spawn(async move {
+            rival.lock_totp_user(user.id).await?;
+            let read = rival.users().get_user_by_id(user.id).await?;
+            rival.rollback().await?;
+            Ok::<_, metal_auth::AppError>(read.map(|u| u.password_hash))
+        });
+        // Let the rival block inside GET_LOCK before the holder commits.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        holder.commit().await.expect("holder commit");
+
+        let seen = rival_task
+            .await
+            .expect("rival task panicked")
+            .expect("rival lock+read");
+        assert_eq!(
+            seen.as_deref(),
+            Some(new_hash.as_str()),
+            "iteration {i}: rival first read after acquiring must see committed value"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_mysql_failed_manual_commit_propagates_error_and_lock_reacquirable_after_settle() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!(
+            "skipping test_mysql_failed_manual_commit_propagates_error_and_lock_reacquirable_after_settle: MYSQL_URL not set"
+        );
+        return;
+    };
+    use metal_auth::StoreTx;
+    let store = MySqlStore::new(pool.clone());
+    let mut raw_tx = pool.begin().await.expect("begin raw tx");
+    let conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+        .fetch_one(&mut *raw_tx)
+        .await
+        .expect("tx connection id");
+    let mut tx = Box::new(metal_auth::db::mysql::MySqlTx::new(raw_tx));
+    let user_id = Uuid::new_v4();
+    tx.lock_totp_user(user_id).await.expect("take TOTP lock");
+    // Kill the tx's own connection from a second connection. This proves
+    // only: (a) a manual COMMIT failing on a dead connection propagates
+    // as Err(AppError::Database); (b) after the failed commit settles/
+    // drops, the lock is acquirable within 10s — no leaked lock wedges
+    // the pool. KILL destroys the session, and session-scoped GET_LOCKs
+    // die with it, possibly before commit() runs. This test does NOT
+    // prove the lock is held between failed COMMIT and release; that
+    // ordering rests on the code trace in src/db/mysql.rs (COMMIT with
+    // `?` precedes the release loop; names cleared only after release)
+    // plus the rival-visibility loop directly above.
+    let mut holder = pool.acquire().await.expect("acquire holder");
+    sqlx::query(sqlx::AssertSqlSafe(format!("KILL {conn_id}")))
+        .execute(&mut *holder)
+        .await
+        .expect("kill tx connection");
+    let result = tx.commit().await;
+    assert!(
+        matches!(result, Err(metal_auth::AppError::Database(_))),
+        "manual COMMIT failure must propagate as Database error, got {result:?}"
+    );
+    // After the failed commit settles/drops, a fresh tx acquires the
+    // lock within 10s instead of hanging to the 30s bound.
+    let mut tx2 = store.begin().await.expect("begin rival");
+    let acquired = tokio::time::timeout(Duration::from_secs(10), tx2.lock_totp_user(user_id)).await;
+    assert!(
+        matches!(&acquired, Ok(Ok(()))),
+        "lock must be free after failed commit settles, got: {:?}",
+        acquired.map(|r| r.map_err(|e| e.to_string()))
+    );
+    tx2.rollback().await.expect("rollback rival");
 }

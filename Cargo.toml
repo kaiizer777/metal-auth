@@ -81,14 +81,12 @@ tracing = "0.1"
 [features]
 default = ["postgres"]
 postgres = ["dep:sqlx", "sqlx/postgres"]
-# sqlx/postgres below is a transitional bridge: the PgPool-typed service surface
-# (#120) must resolve under non-postgres builds until #119 retypes it store-backed.
-mysql = ["dep:sqlx", "sqlx/mysql", "sqlx/postgres"]
-mongodb = ["dep:mongodb", "dep:bson", "dep:sqlx", "sqlx/postgres"]
+mysql = ["dep:sqlx", "sqlx/mysql"]
+mongodb = ["dep:mongodb", "dep:bson"]
 test-utils = []
 
 [dev-dependencies]
-metal-auth = { path = ".", version = "0.1.0", features = ["test-utils"] }
+metal-auth = { path = ".", version = "0.1.0", default-features = false, features = ["test-utils"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -104,3 +102,103 @@ opt-level = 3
 
 [profile.test.package.blake2]
 opt-level = 3
+
+[[test]]
+name = "auth_journey_tests"
+path = "tests/auth_journey_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "issue39_rotate_reset_interleave"
+path = "tests/issue39_rotate_reset_interleave.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "login_reset_race_tests"
+path = "tests/login_reset_race_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "middleware_test"
+path = "tests/middleware_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "missing_db_url_contract_test"
+path = "tests/missing_db_url_contract_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "oauth_e2e_test"
+path = "tests/oauth_e2e_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "oauth_integration_test"
+path = "tests/oauth_integration_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "oauth_security_test"
+path = "tests/oauth_security_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "oauth_service_test"
+path = "tests/oauth_service_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "outbox_worker_tests"
+path = "tests/outbox_worker_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "password_reset_journey_tests"
+path = "tests/password_reset_journey_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "security_edge_journey_tests"
+path = "tests/security_edge_journey_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "security_tests"
+path = "tests/security_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "session_integration"
+path = "tests/session_integration.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "totp_credential_binding_test"
+path = "tests/totp_credential_binding_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "totp_e2e_test"
+path = "tests/totp_e2e_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "totp_handler_test"
+path = "tests/totp_handler_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "totp_migration_test"
+path = "tests/totp_migration_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "totp_security_test"
+path = "tests/totp_security_test.rs"
+required-features = ["postgres"]
+
+[[test]]
+name = "user_row_lock_strength_test"
+path = "tests/user_row_lock_strength_test.rs"
+required-features = ["postgres"]

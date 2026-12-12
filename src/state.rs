@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use sqlx::{PgPool, postgres::PgConnectOptions};
+#[cfg(feature = "postgres")]
+use sqlx::PgPool;
 
 use crate::{
     auth::service::AuthServiceImpl,
@@ -31,33 +32,8 @@ pub fn default_email_dispatcher(config: &Config) -> Arc<EmailDispatcher> {
     create_email_dispatcher(config, None)
 }
 
-/// Lazy pool standing in for backends whose services are still pool-typed.
-///
-/// Provably inert: the target is `metal-auth-placeholder.invalid` (RFC 2606
-/// `.invalid` never resolves) on port 1, set explicitly so `PGHOST`/`PGPORT`
-/// in the environment cannot redirect it at a real database (`new()` reads
-/// both). Any use fails fast with a connection error instead of touching the
-/// wrong DB's outbox/2FA tables. #119 removes it with the store-backed retype.
-pub(crate) fn placeholder_pool() -> PgPool {
-    tracing::warn!(
-        event = "placeholder_pool_in_use",
-        reason =
-            "pool-typed services pending #119 retype; DB-backed calls on this backend fail fast",
-    );
-    PgPool::connect_lazy_with(placeholder_options())
-}
-
-/// Options behind [`placeholder_pool`]; split out so tests pin the target
-/// without opening a connection.
-fn placeholder_options() -> PgConnectOptions {
-    PgConnectOptions::new()
-        .host("metal-auth-placeholder.invalid")
-        .port(1)
-}
-
 #[derive(Clone, Debug)]
 pub struct AppState {
-    pub pool: PgPool,
     pub store: Arc<dyn DatabaseStore>,
     pub config: Config,
     /// Always equal to `config.auth`; built here, never injected independently.
@@ -73,23 +49,12 @@ pub struct AppState {
 impl AppState {
     #[cfg(feature = "postgres")]
     pub fn new(pool: PgPool, config: Config) -> Result<Self, AppError> {
-        let store: Arc<dyn DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
-        Self::with_configs_dispatcher_and_store(pool, config, None, store)
+        let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        Self::with_configs_dispatcher_and_store(config, None, store)
     }
 
     pub fn new_with_store(store: Arc<dyn DatabaseStore>, config: Config) -> Result<Self, AppError> {
-        // The injected store selects the backend. Only Postgres builds a pool
-        // from the URL; other backends get an inert lazy placeholder
-        // (unroutable by construction, any use fails fast; pool-typed
-        // services are #119's scope).
-        let pool = match config.backend {
-            DatabaseBackend::Postgres => {
-                PgPool::connect_lazy(&config.database_url).map_err(AppError::from)?
-            }
-            DatabaseBackend::Mysql | DatabaseBackend::Mongodb => placeholder_pool(),
-        };
-        Self::with_configs_dispatcher_and_store(pool, config, None, store)
+        Self::with_configs_dispatcher_and_store(config, None, store)
     }
 
     pub fn with_oauth_service(mut self, service: Arc<OAuthService>) -> Self {
@@ -99,10 +64,8 @@ impl AppState {
 
     /// Builds an [`AppState`] from config, connecting what the configured backend needs.
     ///
-    /// Postgres reuses the pool-typed constructor; other backends pair the backend's
-    /// real store with an inert lazy placeholder pool (pool-typed services are
-    /// #119's scope; construction opens no connections). The outbox worker is
-    /// store-backed, so it starts on every backend (without a sender it performs maintenance only).
+    /// The outbox worker is store-backed, so it starts on every backend
+    /// (without a sender it performs maintenance only).
     /// `Config::validate` already rejects a backend whose
     /// Cargo feature is off, so the trailing arm is unreachable defense-in-depth.
     pub async fn with_dispatcher_for_backend(
@@ -120,23 +83,13 @@ impl AppState {
             DatabaseBackend::Mysql => {
                 let pool = crate::db::init_mysql_pool(&config).await?;
                 let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::MySqlStore::new(pool));
-                Self::with_configs_dispatcher_and_store(
-                    placeholder_pool(),
-                    config,
-                    Some(email_dispatcher),
-                    store,
-                )
+                Self::with_configs_dispatcher_and_store(config, Some(email_dispatcher), store)
             }
             #[cfg(feature = "mongodb")]
             DatabaseBackend::Mongodb => {
                 let store: Arc<dyn DatabaseStore> =
                     Arc::new(crate::db::mongo::init_mongo_store(&config).await?);
-                Self::with_configs_dispatcher_and_store(
-                    placeholder_pool(),
-                    config,
-                    Some(email_dispatcher),
-                    store,
-                )
+                Self::with_configs_dispatcher_and_store(config, Some(email_dispatcher), store)
             }
             #[allow(unreachable_patterns)]
             _ => Err(AppError::Config(ConfigError::InvalidValue {
@@ -161,13 +114,11 @@ impl AppState {
         config: Config,
         email_dispatcher: Option<Arc<EmailDispatcher>>,
     ) -> Result<Self, AppError> {
-        let store: Arc<dyn DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
-        Self::with_configs_dispatcher_and_store(pool, config, email_dispatcher, store)
+        let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        Self::with_configs_dispatcher_and_store(config, email_dispatcher, store)
     }
 
     pub fn with_configs_dispatcher_and_store(
-        pool: PgPool,
         config: Config,
         email_dispatcher: Option<Arc<EmailDispatcher>>,
         store: Arc<dyn DatabaseStore>,
@@ -211,23 +162,23 @@ impl AppState {
         });
 
         let auth_service = Arc::new(AuthServiceImpl::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&auth_config),
             dispatcher,
         )?);
 
         let shared_config = Arc::new(config.clone());
         let totp_service = Arc::new(TotpService::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&shared_config),
             Arc::clone(&auth_config),
         ));
         let session_service = Arc::new(SessionService::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&shared_config),
         ));
         let oauth_service = Arc::new(OAuthService::new(
-            pool.clone(),
+            Arc::clone(&store),
             shared_config,
             Arc::clone(&session_service),
             Arc::clone(&totp_service),
@@ -248,7 +199,6 @@ impl AppState {
         }
 
         Ok(Self {
-            pool,
             store,
             config,
             auth_config,
@@ -259,10 +209,6 @@ impl AppState {
             oauth_service,
             totp_service,
         })
-    }
-
-    pub fn db(&self) -> &PgPool {
-        &self.pool
     }
 
     /// Auth settings derived from [`Config::auth`] at construction; never injected.
@@ -322,13 +268,6 @@ mod tests {
         assert_eq!(dispatcher.base_url(), Some("https://example.com"));
     }
 
-    #[test]
-    fn placeholder_pool_target_is_unroutable() {
-        let options = super::placeholder_options();
-        assert_eq!(options.get_host(), "metal-auth-placeholder.invalid");
-        assert_eq!(options.get_port(), 1);
-    }
-
     #[tokio::test]
     async fn default_email_dispatcher_has_no_sender() {
         let config = valid_config();
@@ -345,6 +284,7 @@ mod tests {
         assert!(handle.is_none(), "no sender → dispatch returns None");
     }
 
+    #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn with_configs_and_dispatcher_rejects_invalid_config() {
         let bad_config = Config {
@@ -359,6 +299,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn app_state_initializes_session_service_and_rate_limiter() {
         let config = valid_config();
@@ -377,6 +318,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn app_state_initialization_does_not_panic_outside_tokio_runtime() {
         let config = valid_config();
@@ -436,12 +378,10 @@ mod tests {
             backend: DatabaseBackend::Mysql,
             ..valid_config()
         };
-        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::MySqlStore::new(
             sqlx::MySqlPool::connect_lazy("mysql://localhost/test").unwrap(),
         ));
         let state = AppState::with_configs_dispatcher_and_store(
-            pool,
             config,
             Some(sender_bearing_dispatcher()),
             store,
@@ -478,9 +418,7 @@ mod tests {
         let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::mongo::MongoStore::new(
             client, "test_db", false, true,
         ));
-        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let state = AppState::with_configs_dispatcher_and_store(
-            pool,
             config,
             Some(sender_bearing_dispatcher()),
             store,
@@ -501,12 +439,10 @@ mod tests {
     #[tokio::test]
     async fn injected_dispatcher_carries_store_on_postgres() {
         let config = valid_config();
-        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(
             PgPool::connect_lazy("postgres://localhost/test").unwrap(),
         ));
         let state = AppState::with_configs_dispatcher_and_store(
-            pool,
             config,
             Some(sender_bearing_dispatcher()),
             store,

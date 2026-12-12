@@ -91,9 +91,12 @@ async fn setup_app_with_providers(providers: HashMap<String, Arc<dyn OAuthProvid
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg.clone());
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
     let oauth_service = Arc::new(OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         Arc::clone(&session_service),
         Arc::clone(&app.state.totp_service),
@@ -444,7 +447,7 @@ async fn e2e_unverified_oauth_email_rejected() {
 
     assert_eq!(cb_resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(cb_resp.error_code(), Some(ErrorCode::OAuthEmailUnverified));
-    assert_eq!(count_users_by_email(&app.pool, &email).await.unwrap(), 0);
+    assert_eq!(count_users_by_email(app.pool(), &email).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -478,7 +481,7 @@ async fn e2e_x_missing_email_rejected() {
     let mut providers = HashMap::new();
     providers.insert("x".to_string(), x_provider(&server, "x-secret"));
     let app = setup_app_with_providers(providers).await;
-    let users_before = count_users(&app.pool).await.unwrap();
+    let users_before = count_users(app.pool()).await.unwrap();
 
     let (state, state_cookie) = start_oauth_flow(&app, "x").await;
     let cb_req = callback_request(&app, "x", "code-x-noemail", &state, &state_cookie, true);
@@ -486,7 +489,7 @@ async fn e2e_x_missing_email_rejected() {
 
     assert_eq!(cb_resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(cb_resp.error_code(), Some(ErrorCode::OAuthEmailRequired));
-    assert_eq!(count_users(&app.pool).await.unwrap(), users_before);
+    assert_eq!(count_users(app.pool()).await.unwrap(), users_before);
 }
 
 #[tokio::test]
@@ -548,7 +551,7 @@ async fn e2e_pkce_verifier_mismatch_rejected() {
         discord_provider(&server, "discord-secret"),
     );
     let app = setup_app_with_providers(providers).await;
-    let users_before = count_users(&app.pool).await.unwrap();
+    let users_before = count_users(app.pool()).await.unwrap();
 
     let (state, state_cookie, code_challenge) =
         start_oauth_flow_with_challenge(&app, "discord").await;
@@ -568,7 +571,7 @@ async fn e2e_pkce_verifier_mismatch_rejected() {
         extract_cookie_val(&cb_resp.headers, &app.state.config.session.cookie_name).is_none(),
         "session cookie must not be issued on PKCE failure"
     );
-    assert_eq!(count_users(&app.pool).await.unwrap(), users_before);
+    assert_eq!(count_users(app.pool()).await.unwrap(), users_before);
 }
 
 #[tokio::test(flavor = "current_thread")]

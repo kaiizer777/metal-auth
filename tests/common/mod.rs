@@ -8,10 +8,13 @@ use axum::{
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
+#[cfg(feature = "postgres")]
+use metal_auth::User;
 use metal_auth::{
-    AppConfig, AppState, Config, EmailDispatcher, ErrorCode, User,
+    AppConfig, AppState, Config, EmailDispatcher, ErrorCode,
     email::test_utils::CapturingEmailSender,
 };
+#[cfg(feature = "postgres")]
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -26,6 +29,7 @@ use uuid::Uuid;
 pub static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Process-wide setup serializer: creating and migrating the binary database once.
+#[cfg(feature = "postgres")]
 static SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Database name for this test binary, derived from `DATABASE_URL` and the binary name.
@@ -35,6 +39,7 @@ static SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// rows another binary just seeded. `DB_LOCK` cannot help across processes. Giving each
 /// binary its own `{base}_{binary}` database (created on first use; `init_pool` migrates
 /// it) isolates all of them without touching `src/`. Lib tests keep the base database.
+#[cfg(feature = "postgres")]
 fn binary_database_name(base_url: &str) -> String {
     let base = database_name_of(base_url);
     let stem = std::env::current_exe()
@@ -64,6 +69,7 @@ fn binary_database_name(base_url: &str) -> String {
 }
 
 /// Path segment of a Postgres URL (`db` in `postgres://host/db?opt=1`), without decoding.
+#[cfg(feature = "postgres")]
 fn database_name_of(url: &str) -> &str {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
     let path_start = after_scheme.find('/').map(|i| i + 1).unwrap_or(0);
@@ -80,6 +86,7 @@ fn database_name_of(url: &str) -> &str {
 }
 
 /// Swaps the path segment of a Postgres URL, preserving authority and query string.
+#[cfg(feature = "postgres")]
 fn with_database_name(url: &str, db_name: &str) -> String {
     let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
     let after_scheme = &url[scheme_end..];
@@ -100,6 +107,7 @@ fn with_database_name(url: &str, db_name: &str) -> String {
 
 /// Creates the binary database when missing; a name clash with another binary is impossible
 /// because the name carries this binary's stem, and same-process setups hold `SETUP_LOCK`.
+#[cfg(feature = "postgres")]
 async fn ensure_binary_database(admin_url: &str, db_name: &str) {
     let admin = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -201,6 +209,7 @@ pub fn install_global_log_sink() {
 }
 
 /// Truncates all authentication and session domain tables with CASCADE.
+#[cfg(feature = "postgres")]
 pub async fn truncate_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "TRUNCATE TABLE users, sessions, verification_tokens, password_reset_tokens, email_outbox, oauth_accounts CASCADE",
@@ -261,7 +270,8 @@ impl TestResponse {
 #[derive(Clone)]
 pub struct TestApp {
     pub router: axum::Router,
-    pub pool: PgPool,
+    #[cfg(feature = "postgres")]
+    pub pool: Option<PgPool>,
     pub state: AppState,
     pub email_sender: Arc<CapturingEmailSender>,
     pub base_url: String,
@@ -336,9 +346,18 @@ impl TestApp {
         self.dispatch(req).await
     }
 
+    /// Live Postgres pool. Panics on non-Postgres test apps; use `state.store()` there.
+    #[cfg(feature = "postgres")]
+    pub fn pool(&self) -> &PgPool {
+        self.pool
+            .as_ref()
+            .expect("pool() called on a non-Postgres TestApp; use state.store() instead")
+    }
+
     /// Convenience truncation helper using the test app's pool.
+    #[cfg(feature = "postgres")]
     pub async fn truncate(&self) -> Result<(), sqlx::Error> {
-        truncate_tables(&self.pool).await
+        truncate_tables(self.pool()).await
     }
 
     /// Explicitly drops the isolated test MongoDB database if this [`TestApp`] was
@@ -423,6 +442,7 @@ pub fn dynamic_ip() -> String {
 }
 
 /// DB query helper: counts total rows in the `users` table.
+#[cfg(feature = "postgres")]
 pub async fn count_users(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(pool)
@@ -430,6 +450,7 @@ pub async fn count_users(pool: &PgPool) -> Result<i64, sqlx::Error> {
 }
 
 /// DB query helper: counts rows in `users` matching the given email.
+#[cfg(feature = "postgres")]
 pub async fn count_users_by_email(pool: &PgPool, email: &str) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(email)
@@ -438,6 +459,7 @@ pub async fn count_users_by_email(pool: &PgPool, email: &str) -> Result<i64, sql
 }
 
 /// DB query helper: counts verification tokens for a specific user ID.
+#[cfg(feature = "postgres")]
 pub async fn count_verification_tokens_for_user(
     pool: &PgPool,
     user_id: Uuid,
@@ -449,6 +471,7 @@ pub async fn count_verification_tokens_for_user(
 }
 
 /// DB query helper: counts password reset tokens for a specific user ID.
+#[cfg(feature = "postgres")]
 pub async fn count_reset_tokens_for_user(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE user_id = $1")
         .bind(user_id)
@@ -457,6 +480,7 @@ pub async fn count_reset_tokens_for_user(pool: &PgPool, user_id: Uuid) -> Result
 }
 
 /// DB query helper: checks whether a user's email has been verified.
+#[cfg(feature = "postgres")]
 pub async fn is_email_verified(pool: &PgPool, user_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
         .bind(user_id)
@@ -465,6 +489,7 @@ pub async fn is_email_verified(pool: &PgPool, user_id: Uuid) -> Result<bool, sql
 }
 
 /// DB query helper: fetches a complete user row by user ID.
+#[cfg(feature = "postgres")]
 pub async fn get_user_by_id(pool: &PgPool, user_id: Uuid) -> Result<User, sqlx::Error> {
     sqlx::query_as::<_, User>(
         "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE id = $1",
@@ -475,6 +500,7 @@ pub async fn get_user_by_id(pool: &PgPool, user_id: Uuid) -> Result<User, sqlx::
 }
 
 /// DB query helper: expires all password reset tokens for a user (sets expires_at to 1 hour in the past).
+#[cfg(feature = "postgres")]
 pub async fn expire_reset_tokens_for_user(pool: &PgPool, user_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE password_reset_tokens SET expires_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1",
@@ -486,6 +512,7 @@ pub async fn expire_reset_tokens_for_user(pool: &PgPool, user_id: Uuid) -> Resul
 }
 
 /// DB query helper: expires all verification tokens for a user (sets expires_at to 1 hour in the past).
+#[cfg(feature = "postgres")]
 pub async fn expire_verification_tokens_for_user(
     pool: &PgPool,
     user_id: Uuid,
@@ -500,6 +527,7 @@ pub async fn expire_verification_tokens_for_user(
 }
 
 /// DB query helper: returns total count of outbox records.
+#[cfg(feature = "postgres")]
 pub async fn count_outbox_rows(pool: &PgPool) -> Result<i64, sqlx::Error> {
     let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM email_outbox")
         .fetch_one(pool)
@@ -508,6 +536,7 @@ pub async fn count_outbox_rows(pool: &PgPool) -> Result<i64, sqlx::Error> {
 }
 
 /// DB query helper: returns all outbox records for a given recipient.
+#[cfg(feature = "postgres")]
 pub async fn get_outbox_rows_for_recipient(
     pool: &PgPool,
     recipient: &str,
@@ -540,6 +569,7 @@ pub fn test_auth_config() -> AppConfig {
 }
 
 /// Initializes a live-DB test app with the Argon2 floor and blocking email dispatcher.
+#[cfg(feature = "postgres")]
 pub async fn setup_test_app() -> Option<TestApp> {
     setup_test_app_with(|_| {}).await
 }
@@ -548,10 +578,12 @@ pub async fn setup_test_app() -> Option<TestApp> {
 ///
 /// `AppState` owns its `Config`, so settings a test depends on — TOTP rate-limit budgets in
 /// particular — must be fixed before the state is built.
+#[cfg(feature = "postgres")]
 pub async fn setup_test_app_with(customize: impl FnOnce(&mut Config)) -> Option<TestApp> {
     setup_test_app_inner(customize).await
 }
 
+#[cfg(feature = "postgres")]
 async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
@@ -643,7 +675,8 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
 
     Some(TestApp {
         router,
-        pool,
+        #[cfg(feature = "postgres")]
+        pool: Some(pool),
         state,
         email_sender,
         base_url: "https://example.com".into(),
@@ -655,12 +688,6 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
 /// Initializes a live MySQL test app with the Argon2 floor and capturing email sender.
 /// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset, not a `mysql://` URL, or the
 /// database cannot be reached or migrated.
-///
-/// # Note on `app.pool`
-/// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
-/// pool rather than the live MySQL pool. For database operations, tests and callers must
-/// use [`app.state.store()`] or [`TestApp::state`]'s store rather than `app.pool` (which
-/// will fail on any query).
 #[cfg(feature = "mysql")]
 pub async fn setup_mysql_test_app() -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
@@ -716,11 +743,6 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         trust_proxy_hops: 1,
     };
 
-    // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
-    // unreachable placeholder pool. Callers must use app.state.store() instead of app.pool.
-    let placeholder_pool =
-        sqlx::PgPool::connect_lazy("postgres://metal-auth-placeholder.invalid:1/placeholder")
-            .expect("lazy placeholder pool");
     let email_sender = Arc::new(CapturingEmailSender::new());
     let dispatcher = Arc::new(
         EmailDispatcher::new_blocking(
@@ -730,19 +752,15 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         .with_base_url("https://example.com"),
     );
 
-    let state = AppState::with_configs_dispatcher_and_store(
-        placeholder_pool.clone(),
-        cfg,
-        Some(dispatcher),
-        store,
-    )
-    .expect("setup_mysql_test_app: create test app state");
+    let state = AppState::with_configs_dispatcher_and_store(cfg, Some(dispatcher), store)
+        .expect("setup_mysql_test_app: create test app state");
     let router = metal_auth::handler::create_router(state.clone())
         .expect("setup_mysql_test_app: create router");
 
     Some(TestApp {
         router,
-        pool: placeholder_pool,
+        #[cfg(feature = "postgres")]
+        pool: None,
         state,
         email_sender,
         base_url: "https://example.com".into(),
@@ -865,11 +883,7 @@ impl MongoTestFixture {
 /// Panics if `MONGODB_URI` (or `MONGODB_URL` / `MONGO_URL`) is unset, not a `mongodb://` URL,
 /// or the server cannot be reached.
 ///
-/// # Note on `app.pool`
-/// The returned [`TestApp::pool`] contains an unreachable PostgreSQL mock/placeholder
-/// pool rather than the live MongoDB pool. For database operations, tests and callers must
-/// use [`app.state.store()`] or [`TestApp::state`]'s store rather than `app.pool` (which
-/// will fail on any query). Each call uses an isolated database name to prevent race conditions.
+/// Each call uses an isolated database name to prevent race conditions.
 #[cfg(feature = "mongodb")]
 pub async fn setup_mongo_test_app() -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
@@ -951,11 +965,6 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         trust_proxy_hops: 1,
     };
 
-    // Note: TestApp requires a PgPool, so non-PostgreSQL backend fixtures provide an
-    // unreachable placeholder pool. Callers must use app.state.store() instead of app.pool.
-    let placeholder_pool =
-        sqlx::PgPool::connect_lazy("postgres://metal-auth-placeholder.invalid:1/placeholder")
-            .expect("lazy placeholder pool");
     let email_sender = Arc::new(CapturingEmailSender::new());
     let dispatcher = Arc::new(
         EmailDispatcher::new_blocking(
@@ -965,20 +974,16 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         .with_base_url("https://example.com"),
     );
 
-    let state = AppState::with_configs_dispatcher_and_store(
-        placeholder_pool.clone(),
-        cfg,
-        Some(dispatcher),
-        store,
-    )
-    .expect("setup_mongo_test_app: create test app state");
+    let state = AppState::with_configs_dispatcher_and_store(cfg, Some(dispatcher), store)
+        .expect("setup_mongo_test_app: create test app state");
     let router = metal_auth::handler::create_router(state.clone())
         .expect("setup_mongo_test_app: create router");
     let guard = Arc::new(MongoTestGuard::new(client, db_name));
 
     Some(TestApp {
         router,
-        pool: placeholder_pool,
+        #[cfg(feature = "postgres")]
+        pool: None,
         state,
         email_sender,
         base_url: "https://example.com".into(),
@@ -1233,6 +1238,7 @@ pub async fn enabled_user(
 }
 
 /// Resolves the user row behind an email so a journey can assert identity in `sessions`.
+#[cfg(feature = "postgres")]
 pub async fn user_id_for_email(pool: &PgPool, email: &str) -> Uuid {
     sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(email)
@@ -1241,6 +1247,7 @@ pub async fn user_id_for_email(pool: &PgPool, email: &str) -> Uuid {
         .expect("user row must exist for the journey email")
 }
 
+#[cfg(feature = "postgres")]
 pub async fn count_sessions_for_user(pool: &PgPool, user_id: Uuid) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
         .bind(user_id)

@@ -1223,17 +1223,18 @@ async fn test_distinct_ip_failures_do_not_lock_out_victim() {
 
     let (ctrl_email, ctrl_password) = create_and_verify_user(&app).await;
     let max = app.state.config.rate_limit.max_attempts;
-    app.state
-        .rate_limiter
-        .reset_account(&ctrl_email)
-        .await
-        .unwrap();
+    let nobody_email = "nobody@example.com".to_string();
+    for email in [&ctrl_email, &nobody_email] {
+        app.state.rate_limiter.reset_account(email).await.unwrap();
+    }
 
     // Unauthenticated failures from rotating IPs charge only the
     // password-failure counter; they must never lock the victim out.
     // Every failure is the same 401, for existent and nonexistent emails.
-    for email in [ctrl_email.clone(), "nobody@example.com".to_string()] {
-        for _ in 0..max {
+    // max + 1 failures: the extra hit trips the account lockout, which
+    // stays wire-invisible (still the same 401 shape).
+    for email in [&ctrl_email, &nobody_email] {
+        for _ in 0..=max {
             let distinct_ip = dynamic_ip();
             let resp = app
                 .post_json_with_ip(
@@ -1243,7 +1244,24 @@ async fn test_distinct_ip_failures_do_not_lock_out_victim() {
                 )
                 .await;
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
         }
+    }
+
+    // The handler actually charged each account key: both accounts are
+    // in cooldown now. Without the post-failure charge neither row exists.
+    for email in [&ctrl_email, &nobody_email] {
+        let key = format!("account:{email}");
+        let cooldown = app
+            .state
+            .rate_limiter
+            .remaining_cooldown(&key)
+            .await
+            .expect("remaining cooldown");
+        assert!(
+            cooldown.is_some_and(|secs| secs > 0),
+            "account key {key} must be charged after failed credentials, got {cooldown:?}"
+        );
     }
 
     // The victim's correct login from a fresh IP succeeds (200, not 429).

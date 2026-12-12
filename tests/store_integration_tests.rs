@@ -1034,6 +1034,37 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
     ));
     shared.reset_rate_key(&dual_eq).await.expect("clear dual_eq");
 
+    // Evaluation precedes capacity: an at-max first key rejects as
+    // FirstRejected(Exceeded) even when the second new key cannot claim
+    // the full cap.
+    let prec_a = key("dual_prec_a");
+    let prec_b = key("dual_prec_b");
+    shared.set_test_now(Some(at(618)));
+    shared
+        .record_rate_hit(&prec_a, window, 1, None, 10)
+        .await
+        .expect("seed prec_a");
+    shared.set_test_now(Some(at(619)));
+    assert!(matches!(
+        shared
+            .record_rate_hits_dual(&prec_a, dual_spec(1), &prec_b, dual_spec(5), 1)
+            .await
+            .expect("precedence dual"),
+        DualRateHitOutcome::FirstRejected(RateHitRejection::Exceeded(_))
+    ));
+    shared.set_test_now(Some(at(619)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&prec_b, window, 5, None, 10)
+            .await
+            .expect("prec_b after precedence dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.reset_rate_key(&prec_a).await.expect("clear prec_a");
+    shared.reset_rate_key(&prec_b).await.expect("clear prec_b");
+
     // A rolled-back dual cannot erase a concurrent legitimate charge:
     // seed one attempt on dual_a, race a single charge against a dual
     // that fails capacity on dual_c, then dual_a holds exactly two.

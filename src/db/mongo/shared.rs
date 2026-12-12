@@ -547,6 +547,29 @@ async fn charge_one(
     Err(contention_error())
 }
 
+fn preview_rejection(
+    existing: Option<&RateLimitWindowDoc>,
+    spec: RateHitSpec,
+    now_us: i64,
+) -> Option<RateHitRejection> {
+    let (attempts, locked) = match existing {
+        Some(row) => (
+            decode_attempts(&row.attempts),
+            row.locked_until.map(bson_to_micros),
+        ),
+        None => (Vec::new(), None),
+    };
+    let eval = evaluate_rate_window(
+        &attempts,
+        locked,
+        now_us,
+        spec.window,
+        spec.max_attempts,
+        spec.cooldown,
+    );
+    rejection_of(eval.kind)
+}
+
 pub async fn record_rate_hits_dual(
     db: &Database,
     clock: &SharedTestClock,
@@ -559,13 +582,34 @@ pub async fn record_rate_hits_dual(
     let excluded_keys = [first_key, second_key];
     let equal_keys = first_key == second_key;
 
+    // Preview-evaluate both keys before claiming, so rejection precedence
+    // matches the other backends (evaluation before capacity). Charge-time
+    // re-evaluation under race still rolls back conditionally.
+    let first_row = find_window(db, first_key).await?;
+    let second_row = if equal_keys {
+        None
+    } else {
+        find_window(db, second_key).await?
+    };
+    let preview_now_us = now_micros(sample_now(clock));
+    if let Some(rejection) = preview_rejection(first_row.as_ref(), first, preview_now_us) {
+        return Ok(DualRateHitOutcome::FirstRejected(rejection));
+    }
+    if !equal_keys {
+        if let Some(rejection) =
+            preview_rejection(second_row.as_ref(), second, preview_now_us)
+        {
+            return Ok(DualRateHitOutcome::SecondRejected(rejection));
+        }
+    }
+
     // Determine both keys' existence and claim every new key's slot before
     // either insert, so a capacity loser writes neither row.
-    let first_existing = find_window(db, first_key).await?.is_some();
+    let first_existing = first_row.is_some();
     let second_existing = if equal_keys {
         first_existing
     } else {
-        find_window(db, second_key).await?.is_some()
+        second_row.is_some()
     };
     let first_new = !first_existing;
     let second_new = !equal_keys && !second_existing;

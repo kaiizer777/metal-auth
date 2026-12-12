@@ -12,6 +12,7 @@
 //! migration versions that no longer exist and sqlx fails closed. Drop that database — there is
 //! no upgrade path.
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use std::time::Duration;
 
 #[cfg(feature = "mysql")]
@@ -69,9 +70,11 @@ pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Total attempts for a transaction body fenced by a Mongo `$inc version`
 /// bump: 1 initial + 2 retries, mirroring `DEFAULT_MAX_RETRIES`.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 const WRITE_CONFLICT_MAX_ATTEMPTS: usize = 3;
 /// First write-conflict backoff, doubling per retry (50ms, then 100ms,
 /// no jitter), mirroring `DEFAULT_INITIAL_BACKOFF`.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 const WRITE_CONFLICT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Whether `err` is a MongoDB transient write conflict: the driver error
@@ -79,6 +82,7 @@ const WRITE_CONFLICT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 /// via `contains_label`) and server code 112 (`WriteConflict`). Message
 /// text is never inspected. Non-Mongo errors never classify, so Postgres
 /// and MySQL transaction bodies always run exactly once.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) fn is_transient_write_conflict(err: &AppError) -> bool {
     #[cfg(feature = "mongodb")]
     {
@@ -118,6 +122,7 @@ pub(crate) fn is_transient_write_conflict(err: &AppError) -> bool {
 /// and the closure re-reads fenced state on every attempt. Non-conflict
 /// errors return immediately; exhaustion returns the last error
 /// unchanged (fail-closed, the shape the commit already returned).
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) async fn with_write_conflict_retry<F, Fut, T>(mut attempt: F) -> Result<T, AppError>
 where
     F: FnMut() -> Fut,

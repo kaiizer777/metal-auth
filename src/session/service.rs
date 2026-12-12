@@ -761,4 +761,62 @@ mod tests {
             .await
             .expect("remove expiry-test user");
     }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn create_session_stamps_after_transaction_start() {
+        let Some(pool) = live_pool().await else {
+            eprintln!("SKIP: session stamp test needs DATABASE_URL");
+            return;
+        };
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'test-hash')")
+            .bind(user_id)
+            .bind(format!("stamp_{user_id}@example.com"))
+            .execute(&pool)
+            .await
+            .expect("seed stamp-test user");
+
+        let mut tx = store.begin().await.expect("begin");
+        let begin = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        let absolute_expires_at = Utc::now() + Duration::hours(1);
+        let session = tx
+            .sessions()
+            .create_session(
+                user_id,
+                "stamp-token-hash",
+                "cookie",
+                None,
+                absolute_expires_at,
+            )
+            .await
+            .expect("create session");
+        tx.commit().await.expect("commit");
+
+        assert!(
+            session.created_at - begin >= Duration::seconds(1),
+            "created_at must be stamped at insert, not transaction start: {} vs {begin}",
+            session.created_at
+        );
+        assert!(
+            session.last_active_at - begin >= Duration::seconds(1),
+            "last_active_at must be stamped at insert, not transaction start"
+        );
+        assert!(
+            Duration::seconds(0) <= absolute_expires_at - session.absolute_expires_at
+                && absolute_expires_at - session.absolute_expires_at < Duration::seconds(1),
+            "absolute expiry must be preserved: {} vs {absolute_expires_at}",
+            session.absolute_expires_at
+        );
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("remove stamp-test user");
+    }
 }

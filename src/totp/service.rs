@@ -1657,31 +1657,26 @@ mod tests {
             return;
         };
 
-        let mut probe = ctx.pool.begin().await.expect("transaction");
-        let begin: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-            .fetch_one(&mut *probe)
+        // One raw transaction carries both reads: the frozen timestamp is
+        // captured on the same transaction whose `now()` is under test, so a
+        // frozen `now()` fails regardless of pool scheduling.
+        let mut raw_tx = ctx.pool.begin().await.expect("transaction");
+        let frozen: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
+            .fetch_one(&mut *raw_tx)
             .await
-            .expect("begin reference");
-        let mut transaction = ctx.store.begin().await.expect("store transaction");
+            .expect("frozen reference");
+        let mut transaction: Box<dyn StoreTx> =
+            Box::new(crate::db::postgres::PostgresTx::new(raw_tx));
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
         let reference = transaction.now().await.expect("reference");
-        let frozen: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-            .fetch_one(&mut *probe)
-            .await
-            .expect("frozen reference");
 
         assert!(
-            reference - begin >= Duration::seconds(1),
+            reference - frozen >= Duration::seconds(1),
             "the reference must be read when the statement runs, not at BEGIN: reference is \
-             {reference}, begin is {begin}"
-        );
-        assert!(
-            frozen - begin < Duration::seconds(1),
-            "the probe must stay transaction-frozen, otherwise it proves nothing"
+             {reference}, frozen is {frozen}"
         );
         transaction.rollback().await.expect("rollback");
-        probe.rollback().await.expect("rollback");
     }
 
     #[tokio::test]

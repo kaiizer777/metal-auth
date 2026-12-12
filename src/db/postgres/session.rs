@@ -17,8 +17,8 @@ where
 {
     sqlx::query_as::<Postgres, Session>(
         r#"
-        INSERT INTO sessions (user_id, token_hash, session_type, csrf_token, absolute_expires_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO sessions (user_id, token_hash, session_type, csrf_token, absolute_expires_at, created_at, last_active_at)
+        VALUES ($1, $2, $3, $4, $5, clock_timestamp(), clock_timestamp())
         RETURNING id, user_id, token_hash, created_at, last_active_at, absolute_expires_at, session_type, csrf_token
         "#,
     )

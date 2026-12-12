@@ -1280,4 +1280,5 @@ async fn live_mongodb_bearer_journey() {
         return;
     };
     live_bearer_journey(&app).await;
+    app.teardown_mongo().await;
 }

@@ -556,6 +556,7 @@ struct FakeWindow {
 struct FakeSharedState {
     windows: HashMap<String, FakeWindow>,
     claims: HashMap<[u8; 32], DateTime<Utc>>,
+    shared_test_clock: Option<DateTime<Utc>>,
 }
 
 /// In-memory [`SharedStateStore`] fake for tests.
@@ -603,8 +604,34 @@ fn now_micros(now: DateTime<Utc>) -> i64 {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
+fn fake_now(state: &FakeSharedState) -> DateTime<Utc> {
+    state.shared_test_clock.unwrap_or_else(Utc::now)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn rejection_of_kind(kind: RateHitKind) -> Option<RateHitRejection> {
+    match kind {
+        RateHitKind::Admitted => None,
+        RateHitKind::Exceeded(secs) => Some(RateHitRejection::Exceeded(secs)),
+        RateHitKind::Lockout(secs) => Some(RateHitRejection::Lockout(secs)),
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 #[async_trait]
 impl SharedStateStore for InMemorySharedStateStore {
+    fn now(&self) -> DateTime<Utc> {
+        self.state
+            .lock()
+            .map_or_else(|_| Utc::now(), |state| fake_now(&state))
+    }
+
+    fn set_test_now(&self, now: Option<DateTime<Utc>>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.shared_test_clock = now;
+        }
+    }
+
     async fn record_rate_hit(
         &self,
         key: &str,
@@ -614,8 +641,8 @@ impl SharedStateStore for InMemorySharedStateStore {
         max_entries: usize,
     ) -> Result<RateHitOutcome, AppError> {
         self.check_error()?;
-        let now_us = now_micros(Utc::now());
         let mut state = self.lock()?;
+        let now_us = now_micros(fake_now(&state));
 
         let newly_inserted = !state.windows.contains_key(key);
         if newly_inserted {
@@ -674,17 +701,132 @@ impl SharedStateStore for InMemorySharedStateStore {
         Ok(outcome)
     }
 
+    async fn record_rate_hits_dual(
+        &self,
+        first_key: &str,
+        first: RateHitSpec,
+        second_key: &str,
+        second: RateHitSpec,
+        max_entries: usize,
+    ) -> Result<DualRateHitOutcome, AppError> {
+        self.check_error()?;
+        let mut state = self.lock()?;
+        let now_us = now_micros(fake_now(&state));
+        let stored = |state: &FakeSharedState, key: &str| {
+            state.windows.get(key).map_or_else(
+                || (Vec::new(), None),
+                |row| (row.attempts.clone(), row.locked_until),
+            )
+        };
+        let (first_attempts, first_locked) = stored(&state, first_key);
+        let eval_first = evaluate_rate_window(
+            &first_attempts,
+            first_locked,
+            now_us,
+            first.window,
+            first.max_attempts,
+            first.cooldown,
+        );
+        if let Some(rejection) = rejection_of_kind(eval_first.kind) {
+            return Ok(DualRateHitOutcome::FirstRejected(rejection));
+        }
+        let equal_keys = first_key == second_key;
+        let eval_second = if equal_keys {
+            evaluate_rate_window(
+                &eval_first.attempts,
+                eval_first.locked_until,
+                now_us,
+                second.window,
+                second.max_attempts,
+                second.cooldown,
+            )
+        } else {
+            let (second_attempts, second_locked) = stored(&state, second_key);
+            evaluate_rate_window(
+                &second_attempts,
+                second_locked,
+                now_us,
+                second.window,
+                second.max_attempts,
+                second.cooldown,
+            )
+        };
+        if let Some(rejection) = rejection_of_kind(eval_second.kind) {
+            return Ok(DualRateHitOutcome::SecondRejected(rejection));
+        }
+
+        let first_new = !state.windows.contains_key(first_key);
+        let second_new = !equal_keys && !state.windows.contains_key(second_key);
+        if first_new || second_new {
+            if max_entries == 0 {
+                return Ok(dual_capacity_outcome(first_new, second_new, max_entries));
+            }
+            let incoming = |key: &str| key == first_key || key == second_key;
+            let remaining = state
+                .windows
+                .iter()
+                .filter(|(key, row)| row.expires_at > now_us || incoming(key))
+                .count();
+            let new_count = usize::from(first_new) + usize::from(second_new);
+            let excess = (remaining + new_count).saturating_sub(max_entries);
+            if excess > 0 {
+                let evictable = state
+                    .windows
+                    .iter()
+                    .filter(|(key, row)| {
+                        row.expires_at > now_us && !incoming(key) && row.locked_until.is_none()
+                    })
+                    .count();
+                if evictable < excess {
+                    return Ok(dual_capacity_outcome(first_new, second_new, max_entries));
+                }
+            }
+            state
+                .windows
+                .retain(|key, row| row.expires_at > now_us || incoming(key));
+            for _ in 0..excess {
+                let victim = state
+                    .windows
+                    .iter()
+                    .filter(|(key, row)| row.locked_until.is_none() && !incoming(key))
+                    .min_by(|(ka, a), (kb, b)| {
+                        a.expires_at.cmp(&b.expires_at).then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(key, _)| key.clone());
+                let Some(victim) = victim else {
+                    return Ok(dual_capacity_outcome(first_new, second_new, max_entries));
+                };
+                state.windows.remove(&victim);
+            }
+        }
+
+        let window_of = |eval: &RateWindowEvaluation| FakeWindow {
+            attempts: eval.attempts.clone(),
+            locked_until: eval.locked_until,
+            expires_at: eval.expires_at,
+        };
+        if equal_keys {
+            state
+                .windows
+                .insert(first_key.to_string(), window_of(&eval_second));
+        } else {
+            state
+                .windows
+                .insert(first_key.to_string(), window_of(&eval_first));
+            state
+                .windows
+                .insert(second_key.to_string(), window_of(&eval_second));
+        }
+        Ok(DualRateHitOutcome::Admitted)
+    }
+
     async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
         self.check_error()?;
         let mut state = self.lock()?;
+        let now_us = now_micros(fake_now(&state));
         if let Some(row) = state.windows.get_mut(key) {
             row.attempts.pop();
-            row.expires_at = rate_row_expires_at(
-                &row.attempts,
-                row.locked_until,
-                now_micros(Utc::now()),
-                window,
-            );
+            row.expires_at = rate_row_expires_at(&row.attempts, row.locked_until, now_us, window);
         }
         Ok(())
     }
@@ -698,17 +840,18 @@ impl SharedStateStore for InMemorySharedStateStore {
     async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
         self.check_error()?;
         let state = self.lock()?;
+        let now_us = now_micros(fake_now(&state));
         Ok(match state.windows.get(key) {
-            Some(row) => remaining_cooldown_secs(row.locked_until, now_micros(Utc::now())),
+            Some(row) => remaining_cooldown_secs(row.locked_until, now_us),
             None => None,
         })
     }
 
     async fn prune_expired(&self) -> Result<u64, AppError> {
         self.check_error()?;
-        let now = Utc::now();
-        let now_us = now_micros(now);
         let mut state = self.lock()?;
+        let now = fake_now(&state);
+        let now_us = now_micros(now);
         let windows_before = state.windows.len();
         state.windows.retain(|_, row| row.expires_at > now_us);
         let claims_before = state.claims.len();
@@ -744,6 +887,34 @@ mod shared_state_tests {
 
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("valid test timestamp")
+    }
+
+    fn set_at(store: &InMemorySharedStateStore, secs: i64) {
+        store.set_test_now(Some(at(secs)));
+    }
+
+    async fn hit_at(
+        store: &InMemorySharedStateStore,
+        key: &str,
+        secs: i64,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> RateHitOutcome {
+        set_at(store, secs);
+        store
+            .record_rate_hit(key, window, max_attempts, cooldown, max_entries)
+            .await
+            .unwrap()
+    }
+
+    fn spec(window: Duration, max_attempts: u32) -> RateHitSpec {
+        RateHitSpec {
+            window,
+            max_attempts,
+            cooldown: None,
+        }
     }
 
     #[test]
@@ -883,58 +1054,36 @@ mod shared_state_tests {
         let window = Duration::from_secs(60);
         let cd = Some(Duration::from_secs(300));
         assert_eq!(
-            store
-                .record_rate_hit("k", at(1000), window, 2, cd, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 1000, window, 2, cd, 10).await,
             RateHitOutcome::Admitted {
                 newly_inserted: true
             }
         );
         assert_eq!(
-            store
-                .record_rate_hit("k", at(1001), window, 2, cd, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 1001, window, 2, cd, 10).await,
             RateHitOutcome::Admitted {
                 newly_inserted: false
             }
         );
         assert_eq!(
-            store
-                .record_rate_hit("k", at(1002), window, 2, cd, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 1002, window, 2, cd, 10).await,
             RateHitOutcome::Lockout {
                 retry_after_secs: 300,
                 newly_inserted: false
             }
         );
-        // Active lockout: still rejected, nothing recorded, full cooldown left.
         assert_eq!(
-            store
-                .record_rate_hit("k", at(1003), window, 2, cd, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 1003, window, 2, cd, 10).await,
             RateHitOutcome::Lockout {
                 retry_after_secs: 299,
                 newly_inserted: false
             }
         );
+        set_at(&store, 1004);
+        assert_eq!(store.remaining_cooldown("k").await.unwrap(), Some(298));
+        assert_eq!(store.remaining_cooldown("unknown").await.unwrap(), None);
         assert_eq!(
-            store.remaining_cooldown("k", at(1004)).await.unwrap(),
-            Some(298)
-        );
-        assert_eq!(
-            store.remaining_cooldown("unknown", at(1004)).await.unwrap(),
-            None
-        );
-        // After lockout expiry the budget is fresh.
-        assert_eq!(
-            store
-                .record_rate_hit("k", at(1302), window, 2, cd, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 1302, window, 2, cd, 10).await,
             RateHitOutcome::Admitted {
                 newly_inserted: false
             }
@@ -945,93 +1094,57 @@ mod shared_state_tests {
     async fn fake_pop_reset_and_prune() {
         let store = InMemorySharedStateStore::new();
         let window = Duration::from_secs(60);
-        store
-            .record_rate_hit("k", at(2000), window, 2, None, 10)
-            .await
-            .unwrap();
-        store
-            .record_rate_hit("k", at(2001), window, 2, None, 10)
-            .await
-            .unwrap();
+        hit_at(&store, "k", 2000, window, 2, None, 10).await;
+        hit_at(&store, "k", 2001, window, 2, None, 10).await;
         assert!(matches!(
-            store
-                .record_rate_hit("k", at(2002), window, 2, None, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 2002, window, 2, None, 10).await,
             RateHitOutcome::Exceeded { .. }
         ));
-        // Pop frees one slot.
-        store.pop_rate_attempt("k", at(2003), window).await.unwrap();
+        set_at(&store, 2003);
+        store.pop_rate_attempt("k", window).await.unwrap();
         assert_eq!(
-            store
-                .record_rate_hit("k", at(2004), window, 2, None, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 2004, window, 2, None, 10).await,
             RateHitOutcome::Admitted {
                 newly_inserted: false
             }
         );
-        // Reset deletes the row; next hit is a fresh insertion.
         store.reset_rate_key("k").await.unwrap();
         assert_eq!(
-            store
-                .record_rate_hit("k", at(2005), window, 2, None, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 2005, window, 2, None, 10).await,
             RateHitOutcome::Admitted {
                 newly_inserted: true
             }
         );
-        // Window passed: expires_at (2065) <= now (2066) -> pruned, count 1.
-        assert_eq!(store.prune_expired(at(2066)).await.unwrap(), 1);
-        assert_eq!(store.prune_expired(at(2066)).await.unwrap(), 0);
+        set_at(&store, 2066);
+        assert_eq!(store.prune_expired().await.unwrap(), 1);
+        assert_eq!(store.prune_expired().await.unwrap(), 0);
     }
 
     #[tokio::test]
     async fn fake_capacity_prunes_expired_before_counting() {
         let store = InMemorySharedStateStore::new();
         let window = Duration::from_secs(10);
-        store
-            .record_rate_hit("a", at(3000), window, 5, None, 1)
-            .await
-            .unwrap();
-        // "a" expired by 3011 (expires 3010); capacity 1 must admit "b".
+        hit_at(&store, "a", 3000, window, 5, None, 1).await;
         assert_eq!(
-            store
-                .record_rate_hit("b", at(3011), window, 5, None, 1)
-                .await
-                .unwrap(),
-            RateHitOutcome::Admitted {
-                newly_inserted: true
-            }
-        );
-        // Live unlocked "b" is evictable: "c" is admitted, evicting "b".
-        // "c" expiry is later, so re-hitting "b" evicts "c" and "b"
-        // restarts as newly inserted (its counter was lost).
-        assert_eq!(
-            store
-                .record_rate_hit("c", at(3012), window, 5, None, 1)
-                .await
-                .unwrap(),
+            hit_at(&store, "b", 3011, window, 5, None, 1).await,
             RateHitOutcome::Admitted {
                 newly_inserted: true
             }
         );
         assert_eq!(
-            store
-                .record_rate_hit("b", at(3013), window, 1, None, 1)
-                .await
-                .unwrap(),
+            hit_at(&store, "c", 3012, window, 5, None, 1).await,
             RateHitOutcome::Admitted {
                 newly_inserted: true
             }
         );
-        // Existing key still evaluated at full capacity.
+        assert_eq!(
+            hit_at(&store, "b", 3013, window, 1, None, 1).await,
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
         assert!(matches!(
-            store
-                .record_rate_hit("b", at(3014), window, 1, None, 1)
-                .await
-                .unwrap(),
+            hit_at(&store, "b", 3014, window, 1, None, 1).await,
             RateHitOutcome::Exceeded { .. }
         ));
     }
@@ -1040,52 +1153,32 @@ mod shared_state_tests {
     async fn fake_capacity_evicts_soonest_expiring_unlocked_only() {
         let store = InMemorySharedStateStore::new();
         let window = Duration::from_secs(60);
-        // "early" expires soonest, "late" later, "locked" never evictable.
-        store
-            .record_rate_hit("early", at(4000), Duration::from_secs(10), 5, None, 3)
-            .await
-            .unwrap();
-        store
-            .record_rate_hit("late", at(4000), window, 5, None, 3)
-            .await
-            .unwrap();
-        // Seed lockout on "locked": max 0 with cooldown locks on first hit.
-        store
-            .record_rate_hit(
-                "locked",
-                at(4000),
-                window,
-                0,
-                Some(Duration::from_secs(300)),
-                3,
-            )
-            .await
-            .unwrap();
+        hit_at(&store, "early", 4000, Duration::from_secs(10), 5, None, 3).await;
+        hit_at(&store, "late", 4000, window, 5, None, 3).await;
+        hit_at(
+            &store,
+            "locked",
+            4000,
+            window,
+            0,
+            Some(Duration::from_secs(300)),
+            3,
+        )
+        .await;
         assert_eq!(
-            store
-                .record_rate_hit("new", at(4001), window, 5, None, 3)
-                .await
-                .unwrap(),
+            hit_at(&store, "new", 4001, window, 5, None, 3).await,
             RateHitOutcome::Admitted {
                 newly_inserted: true
             }
         );
-        // "early" was evicted: re-hit is newly inserted (evicting "late",
-        // next soonest unlocked), while "locked" survives the flood.
         assert_eq!(
-            store
-                .record_rate_hit("early", at(4002), window, 5, None, 3)
-                .await
-                .unwrap(),
+            hit_at(&store, "early", 4002, window, 5, None, 3).await,
             RateHitOutcome::Admitted {
                 newly_inserted: true
             }
         );
         assert!(matches!(
-            store
-                .record_rate_hit("locked", at(4003), window, 5, None, 3)
-                .await
-                .unwrap(),
+            hit_at(&store, "locked", 4003, window, 5, None, 3).await,
             RateHitOutcome::Lockout { .. }
         ));
     }
@@ -1094,37 +1187,26 @@ mod shared_state_tests {
     async fn fake_capacity_all_locked_and_zero_cap_exhaust() {
         let store = InMemorySharedStateStore::new();
         let window = Duration::from_secs(60);
-        store
-            .record_rate_hit(
-                "locked",
-                at(5000),
-                window,
-                0,
-                Some(Duration::from_secs(300)),
-                1,
-            )
-            .await
-            .unwrap();
+        hit_at(
+            &store,
+            "locked",
+            5000,
+            window,
+            0,
+            Some(Duration::from_secs(300)),
+            1,
+        )
+        .await;
         assert_eq!(
-            store
-                .record_rate_hit("new", at(5001), window, 5, None, 1)
-                .await
-                .unwrap(),
+            hit_at(&store, "new", 5001, window, 5, None, 1).await,
             RateHitOutcome::CapacityExhausted
         );
         assert_eq!(
-            store
-                .record_rate_hit("zero", at(5001), window, 5, None, 0)
-                .await
-                .unwrap(),
+            hit_at(&store, "zero", 5001, window, 5, None, 0).await,
             RateHitOutcome::CapacityExhausted
         );
-        // Locked row survived both attempts.
         assert!(matches!(
-            store
-                .record_rate_hit("locked", at(5002), window, 5, None, 1)
-                .await
-                .unwrap(),
+            hit_at(&store, "locked", 5002, window, 5, None, 1).await,
             RateHitOutcome::Lockout { .. }
         ));
     }
@@ -1133,17 +1215,13 @@ mod shared_state_tests {
     async fn fake_max_zero_new_key_is_exceeded_and_inserted() {
         let store = InMemorySharedStateStore::new();
         assert_eq!(
-            store
-                .record_rate_hit("z", at(4000), Duration::from_secs(60), 0, None, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "z", 4000, Duration::from_secs(60), 0, None, 10).await,
             RateHitOutcome::Exceeded {
                 retry_after_secs: 60,
                 newly_inserted: true
             }
         );
     }
-
     #[tokio::test]
     async fn fake_claim_succeeds_once_and_reclaims_expired_hash() {
         let store = InMemorySharedStateStore::new();
@@ -1163,25 +1241,20 @@ mod shared_state_tests {
         let soon = Utc::now() + Duration::from_millis(10);
         assert!(store.claim_oauth_state([11u8; 32], soon).await.unwrap());
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(store.prune_expired(Utc::now()).await.unwrap(), 1);
+        assert_eq!(store.prune_expired().await.unwrap(), 1);
     }
 
     #[tokio::test]
     async fn fake_shared_clone_and_error_injection() {
         let store = InMemorySharedStateStore::new();
         let shared = store.clone();
-        store
-            .record_rate_hit("k", at(5000), Duration::from_secs(60), 5, None, 10)
-            .await
-            .unwrap();
-        // Same underlying state through the clone.
-        assert_eq!(
-            shared.remaining_cooldown("k", at(5000)).await.unwrap(),
-            None
-        );
+        hit_at(&store, "k", 5000, Duration::from_secs(60), 5, None, 10).await;
+        set_at(&shared, 5000);
+        assert_eq!(shared.remaining_cooldown("k").await.unwrap(), None);
         shared.set_inject_error(true);
+        set_at(&store, 5001);
         let err = store
-            .record_rate_hit("k", at(5001), Duration::from_secs(60), 5, None, 10)
+            .record_rate_hit("k", Duration::from_secs(60), 5, None, 10)
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::DatabaseUnavailable(_)));
@@ -1192,11 +1265,149 @@ mod shared_state_tests {
         );
         shared.set_inject_error(false);
         assert!(matches!(
-            store
-                .record_rate_hit("k", at(5002), Duration::from_secs(60), 5, None, 10)
-                .await
-                .unwrap(),
+            hit_at(&store, "k", 5002, Duration::from_secs(60), 5, None, 10).await,
             RateHitOutcome::Admitted { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn dual_cap1_both_new_rejects_neither_persists() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(60);
+        set_at(&store, 6000);
+        let outcome = store
+            .record_rate_hits_dual("a", spec(window, 5), "b", spec(window, 5), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+        );
+        // Neither key persisted: each next hit is a fresh insertion.
+        assert_eq!(
+            hit_at(&store, "a", 6001, window, 5, None, 10).await,
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(
+            hit_at(&store, "b", 6001, window, 5, None, 10).await,
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_cap2_both_new_both_survive() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(60);
+        set_at(&store, 6100);
+        assert_eq!(
+            store
+                .record_rate_hits_dual("a", spec(window, 1), "b", spec(window, 1), 2)
+                .await
+                .unwrap(),
+            DualRateHitOutcome::Admitted
+        );
+        // Both survived: each already holds its single-attempt budget.
+        assert!(matches!(
+            hit_at(&store, "a", 6101, window, 1, None, 2).await,
+            RateHitOutcome::Exceeded { .. }
+        ));
+        assert!(matches!(
+            hit_at(&store, "b", 6101, window, 1, None, 2).await,
+            RateHitOutcome::Exceeded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dual_failure_leaves_prior_charges_intact() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(60);
+        hit_at(&store, "a", 6200, window, 5, None, 10).await;
+        set_at(&store, 6201);
+        assert_eq!(
+            store
+                .record_rate_hits_dual("a", spec(window, 5), "b", spec(window, 5), 1)
+                .await
+                .unwrap(),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+        );
+        // Prior charge on "a" intact (not erased, not incremented):
+        // exactly one more admits at max 2, the next trips.
+        assert_eq!(
+            hit_at(&store, "a", 6202, window, 2, None, 10).await,
+            RateHitOutcome::Admitted {
+                newly_inserted: false
+            }
+        );
+        assert!(matches!(
+            hit_at(&store, "a", 6203, window, 2, None, 10).await,
+            RateHitOutcome::Exceeded { .. }
+        ));
+        assert_eq!(
+            hit_at(&store, "b", 6203, window, 5, None, 10).await,
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_equal_keys_charge_twice() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(60);
+        set_at(&store, 6300);
+        assert_eq!(
+            store
+                .record_rate_hits_dual("k", spec(window, 2), "k", spec(window, 2), 10)
+                .await
+                .unwrap(),
+            DualRateHitOutcome::Admitted
+        );
+        assert!(matches!(
+            hit_at(&store, "k", 6301, window, 2, None, 10).await,
+            RateHitOutcome::Exceeded { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn fake_clock_advance_during_wait_cannot_shrink_lockout() {
+        let store = InMemorySharedStateStore::new();
+        set_at(&store, 1900);
+        // Hold the store lock so the spawned hit waits; advancing the
+        // clock while it waits must move the lockout start, not shrink it.
+        let mut guard = store.state.lock().unwrap();
+        let waiting = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .record_rate_hit(
+                        "k",
+                        Duration::from_secs(60),
+                        0,
+                        Some(Duration::from_secs(300)),
+                        10,
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        guard.shared_test_clock = Some(at(2000));
+        drop(guard);
+        // The hit sampled 2000 after the wait; lockout is a full 300s.
+        assert_eq!(
+            waiting.await.unwrap(),
+            RateHitOutcome::Lockout {
+                retry_after_secs: 300,
+                newly_inserted: true
+            }
+        );
+        assert_eq!(store.remaining_cooldown("k").await.unwrap(), Some(300));
+        set_at(&store, 2100);
+        assert_eq!(store.remaining_cooldown("k").await.unwrap(), Some(200));
     }
 }

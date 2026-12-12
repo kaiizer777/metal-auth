@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -7,11 +6,11 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::error::AppError;
+use crate::{db::SharedStateStore, error::AppError};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -306,7 +305,7 @@ pub struct OAuthStateManager {
     pub state_ttl: std::time::Duration,
     pub state_secret: String,
     pub cookie_secure: bool,
-    consumed_states: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
+    store: Arc<dyn SharedStateStore>,
 }
 
 impl std::fmt::Debug for OAuthStateManager {
@@ -323,14 +322,18 @@ impl std::fmt::Debug for OAuthStateManager {
 
 impl OAuthStateManager {
     #[must_use]
-    pub fn new(cfg: &crate::config::OAuthConfig, cookie_secure: bool) -> Self {
+    pub fn new(
+        cfg: &crate::config::OAuthConfig,
+        cookie_secure: bool,
+        store: Arc<dyn SharedStateStore>,
+    ) -> Self {
         Self {
             cookie_name: cfg.state_cookie_name.clone(),
             cookie_path: cfg.state_cookie_path.clone(),
             state_ttl: cfg.state_ttl,
             state_secret: cfg.state_secret.clone(),
             cookie_secure,
-            consumed_states: Arc::new(Mutex::new(HashMap::new())),
+            store,
         }
     }
 
@@ -381,7 +384,7 @@ impl OAuthStateManager {
         Ok((token, set_cookie_str))
     }
 
-    pub fn validate(
+    pub async fn validate(
         &self,
         cookie_header: &str,
         state_param: &str,
@@ -398,41 +401,26 @@ impl OAuthStateManager {
             self.state_secret.as_bytes(),
         )?;
 
-        let mut consumed = self
-            .consumed_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Utc::now();
-        consumed.retain(|_, exp| *exp > now);
-        if consumed.contains_key(&payload.token) {
+        let token_hash: [u8; 32] = Sha256::digest(payload.token.as_bytes()).into();
+        let claimed = match self
+            .store
+            .claim_oauth_state(token_hash, payload.expires_at)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(_) => {
+                tracing::warn!(
+                    event = "oauth_state_store_unavailable",
+                    provider = payload.provider_id.as_str(),
+                );
+                return Err(AppError::OAuthStateInvalid);
+            }
+        };
+        if !claimed {
             return Err(AppError::OAuthStateInvalid);
         }
-        consumed.insert(payload.token.clone(), payload.expires_at);
 
         Ok(payload)
-    }
-
-    /// Checks if a state token has already been marked as consumed.
-    #[must_use]
-    pub fn is_consumed(&self, token: &str) -> bool {
-        let mut consumed = self
-            .consumed_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Utc::now();
-        consumed.retain(|_, exp| *exp > now);
-        consumed.contains_key(token)
-    }
-
-    /// Manually marks a state token as consumed with an explicit expiration.
-    pub fn mark_consumed(&self, token: &str, expires_at: DateTime<Utc>) {
-        let mut consumed = self
-            .consumed_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Utc::now();
-        consumed.retain(|_, exp| *exp > now);
-        consumed.insert(token.to_string(), expires_at);
     }
 
     #[must_use]
@@ -470,7 +458,12 @@ impl OAuthStateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::InMemorySharedStateStore;
     use chrono::Duration as ChronoDuration;
+
+    fn test_manager(cfg: &crate::config::OAuthConfig, secure: bool) -> OAuthStateManager {
+        OAuthStateManager::new(cfg, secure, Arc::new(InMemorySharedStateStore::new()))
+    }
 
     const TEST_SECRET: &[u8] = b"01234567890123456789012345678901";
 
@@ -653,7 +646,7 @@ mod tests {
             state_secret: "01234567890123456789012345678901".to_string(),
             ..Default::default()
         };
-        let mgr = OAuthStateManager::new(&cfg, true);
+        let mgr = test_manager(&cfg, true);
 
         let plain = format!("/{}", "a".repeat(MAX_REDIRECT_URL_LEN - 1));
         let (_, cookie) = mgr
@@ -688,13 +681,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_oauth_state_manager_lifecycle() {
+    #[tokio::test]
+    async fn test_oauth_state_manager_lifecycle() {
         let cfg = crate::config::OAuthConfig {
             state_secret: "01234567890123456789012345678901".to_string(),
             ..Default::default()
         };
-        let mgr = OAuthStateManager::new(&cfg, false);
+        let mgr = test_manager(&cfg, false);
 
         let (state_token, set_cookie) = mgr
             .create_state("google", "pkce_verifier_val", Some("/profile".to_string()))
@@ -704,14 +697,14 @@ mod tests {
         // Validate using full Cookie header string
         let payload = mgr
             .validate(&set_cookie, &state_token, "google")
+            .await
             .expect("validate state");
         assert_eq!(payload.provider_id, "google");
         assert_eq!(payload.code_verifier, "pkce_verifier_val");
         assert_eq!(payload.redirect_url, Some("/profile".to_string()));
 
         // Second validation must fail due to replay protection
-        assert!(mgr.is_consumed(&state_token));
-        let replay_err = mgr.validate(&set_cookie, &state_token, "google");
+        let replay_err = mgr.validate(&set_cookie, &state_token, "google").await;
         assert!(matches!(replay_err, Err(AppError::OAuthStateInvalid)));
 
         let clear_cookie = mgr.build_clear_cookie();
@@ -731,7 +724,7 @@ mod tests {
         };
 
         // 1. Apple with HTTPS (secure = true): SameSite=None; Secure
-        let mgr_secure = OAuthStateManager::new(&cfg, true);
+        let mgr_secure = test_manager(&cfg, true);
         let (_, apple_cookie_secure) = mgr_secure
             .create_state("apple", "verifier_apple", None)
             .expect("create apple state");
@@ -743,7 +736,7 @@ mod tests {
         assert!(apple_clear_secure.contains("Secure"));
 
         // 2. Apple with HTTP (secure = false): SameSite=Lax (browsers reject SameSite=None without Secure)
-        let mgr_insecure = OAuthStateManager::new(&cfg, false);
+        let mgr_insecure = test_manager(&cfg, false);
         let (_, apple_cookie_insecure) = mgr_insecure
             .create_state("apple", "verifier_apple", None)
             .expect("create apple state");
@@ -758,13 +751,13 @@ mod tests {
         assert!(google_cookie_secure.contains("Secure"));
     }
 
-    #[test]
-    fn rejects_header_without_state_cookie() {
+    #[tokio::test]
+    async fn rejects_header_without_state_cookie() {
         let cfg = crate::config::OAuthConfig {
             state_secret: "01234567890123456789012345678901".to_string(),
             ..Default::default()
         };
-        let mgr = OAuthStateManager::new(&cfg, false);
+        let mgr = test_manager(&cfg, false);
         let (token, set_cookie) = mgr
             .create_state("google", "verifier", None)
             .expect("create");
@@ -778,7 +771,7 @@ mod tests {
 
         // bare cookie value with no `=` is not a Cookie header → reject
         assert!(matches!(
-            mgr.validate(cookie_val, &token, "google"),
+            mgr.validate(cookie_val, &token, "google").await,
             Err(AppError::OAuthStateInvalid)
         ));
 
@@ -787,18 +780,19 @@ mod tests {
             .create_state("google", "verifier", None)
             .expect("create");
         assert!(matches!(
-            mgr.validate("unrelated=1; other=2", &token2, "google"),
+            mgr.validate("unrelated=1; other=2", &token2, "google")
+                .await,
             Err(AppError::OAuthStateInvalid)
         ));
     }
 
-    #[test]
-    fn rejects_own_cookie_under_a_different_name() {
+    #[tokio::test]
+    async fn rejects_own_cookie_under_a_different_name() {
         let cfg = crate::config::OAuthConfig {
             state_secret: "01234567890123456789012345678901".to_string(),
             ..Default::default()
         };
-        let mgr = OAuthStateManager::new(&cfg, false);
+        let mgr = test_manager(&cfg, false);
         let (token, set_cookie) = mgr
             .create_state("google", "verifier", None)
             .expect("create");
@@ -813,18 +807,18 @@ mod tests {
         // A validly signed value planted under another cookie name is still not our state cookie.
         let jar = format!("x_oauth_state={cookie_val}; session=abc");
         assert!(matches!(
-            mgr.validate(&jar, &token, "google"),
+            mgr.validate(&jar, &token, "google").await,
             Err(AppError::OAuthStateInvalid)
         ));
     }
 
-    #[test]
-    fn test_state_with_user_link_intent() {
+    #[tokio::test]
+    async fn test_state_with_user_link_intent() {
         let cfg = crate::config::OAuthConfig {
             state_secret: "01234567890123456789012345678901".to_string(),
             ..Default::default()
         };
-        let mgr = OAuthStateManager::new(&cfg, false);
+        let mgr = test_manager(&cfg, false);
         let link_user_id = Uuid::new_v4();
 
         let (token, cookie_str) = mgr
@@ -839,10 +833,103 @@ mod tests {
 
         let payload = mgr
             .validate(&cookie_str, &token, "google")
+            .await
             .expect("validate state with user");
 
         assert_eq!(payload.user_id, Some(link_user_id));
         assert_eq!(payload.session_hash.as_deref(), Some("session-hash-abc"));
         assert_eq!(payload.redirect_url.as_deref(), Some("/settings"));
+    }
+
+    #[tokio::test]
+    async fn validate_replay_across_managers_sharing_one_store() {
+        let cfg = crate::config::OAuthConfig {
+            state_secret: "01234567890123456789012345678901".to_string(),
+            ..Default::default()
+        };
+        let store = InMemorySharedStateStore::new();
+        let mgr = OAuthStateManager::new(&cfg, false, Arc::new(store.clone()));
+        let other = OAuthStateManager::new(&cfg, false, Arc::new(store.clone()));
+
+        let (token, set_cookie) = mgr
+            .create_state("google", "verifier", None)
+            .expect("create");
+        mgr.validate(&set_cookie, &token, "google")
+            .await
+            .expect("first validate claims the state");
+
+        // Only the SHA-256 digest reached the store: claiming that
+        // digest directly now reports it already taken.
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        assert!(
+            !store
+                .claim_oauth_state(digest, Utc::now() + ChronoDuration::minutes(10),)
+                .await
+                .expect("claim check")
+        );
+
+        assert!(matches!(
+            other.validate(&set_cookie, &token, "google").await,
+            Err(AppError::OAuthStateInvalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn store_error_yields_oauth_state_invalid() {
+        let cfg = crate::config::OAuthConfig {
+            state_secret: "01234567890123456789012345678901".to_string(),
+            ..Default::default()
+        };
+        let store = InMemorySharedStateStore::new();
+        let mgr = OAuthStateManager::new(&cfg, false, Arc::new(store.clone()));
+        let (token, set_cookie) = mgr
+            .create_state("google", "verifier", None)
+            .expect("create");
+
+        store.set_inject_error(true);
+        assert!(matches!(
+            mgr.validate(&set_cookie, &token, "google").await,
+            Err(AppError::OAuthStateInvalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_state_is_rejected_before_any_claim() {
+        let cfg = crate::config::OAuthConfig {
+            state_secret: "01234567890123456789012345678901".to_string(),
+            ..Default::default()
+        };
+        let mgr = test_manager(&cfg, false);
+        let token = generate_state_token();
+
+        let expired = OAuthStatePayload {
+            token: token.clone(),
+            provider_id: "google".to_string(),
+            code_verifier: "verifier".to_string(),
+            redirect_url: None,
+            expires_at: Utc::now() - ChronoDuration::seconds(5),
+            user_id: None,
+            session_hash: None,
+        };
+        let expired_cookie = create_state_cookie_value(&expired, cfg.state_secret.as_bytes())
+            .expect("sign expired payload");
+        let expired_header = format!("{}={expired_cookie}", mgr.cookie_name);
+        assert!(matches!(
+            mgr.validate(&expired_header, &token, "google").await,
+            Err(AppError::OAuthStateInvalid)
+        ));
+
+        // The expired attempt must not have burned the claim: the same
+        // token, correctly signed and unexpired, still validates once.
+        let fresh = OAuthStatePayload {
+            expires_at: Utc::now() + ChronoDuration::minutes(10),
+            ..expired
+        };
+        let fresh_cookie = create_state_cookie_value(&fresh, cfg.state_secret.as_bytes())
+            .expect("sign fresh payload");
+        let fresh_header = format!("{}={fresh_cookie}", mgr.cookie_name);
+        mgr.validate(&fresh_header, &token, "google")
+            .await
+            .expect("fresh payload claims the unburned token");
     }
 }

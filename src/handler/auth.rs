@@ -316,9 +316,12 @@ pub async fn login(
 
     let normalized_email = req.email.trim().to_lowercase();
 
-    // Pre-credential rate limit check prevents account existence timing oracles
+    // IP-only pre-charge: the CPU shield. A locked-out source IP never
+    // reaches Argon2. The account key is deliberately not charged here:
+    // charging it pre-auth would let anyone lock out a named victim from
+    // rotating IPs. It is charged after a failed credential check below.
     if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_dual(&client_ip, &normalized_email).await {
+        match limiter.check_ip(&client_ip).await {
             Ok(()) => {}
             Err(rejection) => {
                 tracing::warn!(
@@ -338,6 +341,21 @@ pub async fn login(
     {
         Ok(proof) => proof,
         Err(e) => {
+            // Best-effort failure charge: its outcome never changes the
+            // response, which stays the original error for existent and
+            // nonexistent accounts alike (no oracle).
+            if matches!(e, AppError::InvalidCredentials)
+                && let Some(limiter) = &state.rate_limiter
+                && let Err(rejection) = limiter
+                    .record_failed_account_attempt(&normalized_email)
+                    .await
+            {
+                tracing::warn!(
+                    event = "login_failed_account_charge_rejected",
+                    key_prefix = "account",
+                    rejection = %rejection,
+                );
+            }
             tracing::warn!(
                 event = "login_failure",
                 reason = "invalid_credentials",
@@ -1058,6 +1076,10 @@ mod tests {
 
     #[tokio::test]
     async fn login_handler_rate_limits_and_normalizes_email() {
+        // This harness's lazy-pool service returns infrastructure errors
+        // rather than InvalidCredentials, so the post-failure account
+        // charge is proven at limiter level and in session integration
+        // tests, not here. Both legs below prove the IP gate only.
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
             crate::config::RateLimitConfig {
@@ -1070,42 +1092,29 @@ mod tests {
         ));
         state.rate_limiter = Some(limiter);
 
-        // First attempt with " User@Example.COM "
-        let payload1 = LoginRequest {
-            email: " User@Example.COM ".to_string(),
-            password: "wrong-password".to_string(),
+        let attempt = |email: &str| {
+            Ok(Json(LoginRequest {
+                email: email.to_string(),
+                password: "wrong-password".to_string(),
+            }))
         };
-        let _ = login(
-            State(state.clone()),
-            HeaderMap::new(),
-            PeerAddr(None),
-            Ok(Json(payload1)),
-        )
-        .await;
 
-        // Second attempt with "user@example.com"
-        let payload2 = LoginRequest {
-            email: "user@example.com".to_string(),
-            password: "wrong-password".to_string(),
-        };
-        let _ = login(
-            State(state.clone()),
-            HeaderMap::new(),
-            PeerAddr(None),
-            Ok(Json(payload2)),
-        )
-        .await;
-
-        // Third attempt exceeds max_attempts (2) and activates cooldown
-        let payload3 = LoginRequest {
-            email: "USER@EXAMPLE.COM".to_string(),
-            password: "wrong-password".to_string(),
-        };
+        // Leg (i): same peer still 429s at the IP budget, with Retry-After.
+        // Email normalization is exercised by the mixed-case variants.
+        for email in [" User@Example.COM ", "user@example.com"] {
+            let _ = login(
+                State(state.clone()),
+                HeaderMap::new(),
+                PeerAddr(None),
+                attempt(email),
+            )
+            .await;
+        }
         let resp = login(
-            State(state),
+            State(state.clone()),
             HeaderMap::new(),
             PeerAddr(None),
-            Ok(Json(payload3)),
+            attempt("USER@EXAMPLE.COM"),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1114,6 +1123,24 @@ mod tests {
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
         let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err.code, ErrorCode::RateLimitExceeded);
+
+        // Leg (ii): distinct peers against one email never produce 429
+        // for a later distinct-peer attempt, even past max_attempts.
+        for n in 1..=4 {
+            let peer = PeerAddr(Some(format!("198.51.100.{n}:4000").parse().unwrap()));
+            let resp = login(
+                State(state.clone()),
+                HeaderMap::new(),
+                peer,
+                attempt("victim@example.com"),
+            )
+            .await;
+            assert_ne!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "distinct-peer attempt {n} must not be account-rate-limited"
+            );
+        }
     }
 
     #[test]

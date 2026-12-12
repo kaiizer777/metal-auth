@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use sqlx::{PgPool, postgres::PgConnectOptions};
 
@@ -29,6 +29,12 @@ pub fn create_email_dispatcher(
 /// Constructs a default [`EmailDispatcher`] with no sender from application config.
 pub fn default_email_dispatcher(config: &Config) -> Arc<EmailDispatcher> {
     create_email_dispatcher(config, None)
+}
+
+/// Disabled config may carry window_secs=0; cleanup still runs for OAuth
+/// claims/TOTP windows, so keep the interval at least one minute.
+fn cleanup_interval(window: Duration) -> Duration {
+    window.max(Duration::from_secs(60))
 }
 
 /// Lazy pool standing in for backends whose services are still pool-typed.
@@ -240,7 +246,8 @@ impl AppState {
         ));
         match tokio::runtime::Handle::try_current() {
             Ok(_) => {
-                Arc::clone(&rate_limiter).start_cleanup_task(config.rate_limit.window());
+                Arc::clone(&rate_limiter)
+                    .start_cleanup_task(cleanup_interval(config.rate_limit.window()));
             }
             Err(_) => {
                 tracing::warn!(
@@ -323,6 +330,19 @@ mod tests {
         let config = valid_config();
         let dispatcher = create_email_dispatcher(&config, None);
         assert_eq!(dispatcher.base_url(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn cleanup_interval_is_positive_for_zero_window() {
+        assert_eq!(cleanup_interval(Duration::ZERO), Duration::from_secs(60));
+        assert_eq!(
+            cleanup_interval(Duration::from_secs(30)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            cleanup_interval(Duration::from_secs(900)),
+            Duration::from_secs(900)
+        );
     }
 
     #[test]

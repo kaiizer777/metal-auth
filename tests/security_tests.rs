@@ -2007,7 +2007,7 @@ async fn test_require_email_verification_block() {
     .unwrap();
     let user_id: Uuid = row.get("id");
 
-    // Login with unverified email must return 403 Forbidden with EMAIL_NOT_VERIFIED
+    // Login with unverified email must return the generic 401 credential failure
     let req = json_request(
         Method::POST,
         "/auth/login",
@@ -2015,9 +2015,9 @@ async fn test_require_email_verification_block() {
     );
     let resp = ctx.router.clone().oneshot(req).await.unwrap();
     let (status, _, body_str) = response_json(resp).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let err: ErrorResponse = serde_json::from_str(&body_str).unwrap();
-    assert_eq!(err.code, ErrorCode::EmailNotVerified);
+    assert_eq!(err.code, ErrorCode::InvalidCredentials);
 
     // Once email is verified, login must succeed
     sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")

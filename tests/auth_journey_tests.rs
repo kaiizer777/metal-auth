@@ -167,7 +167,7 @@ async fn test_journey_login_unverified_account_forbidden() {
             .expect("fetch verification status")
     );
 
-    // 2. Attempt login immediately before verifying email -> 403 Forbidden
+    // 2. Attempt login immediately before verifying email -> 401 generic failure
     let login_forbidden_res = app
         .post_json(
             ENDPOINT_LOGIN,
@@ -177,15 +177,15 @@ async fn test_journey_login_unverified_account_forbidden() {
             }),
         )
         .await;
-    assert_eq!(login_forbidden_res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(login_forbidden_res.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         login_forbidden_res.error_code(),
-        Some(ErrorCode::EmailNotVerified)
+        Some(ErrorCode::InvalidCredentials)
     );
-    assert_eq!(login_forbidden_res.json()["code"], "EMAIL_NOT_VERIFIED");
+    assert_eq!(login_forbidden_res.json()["code"], "INVALID_CREDENTIALS");
     assert_eq!(
         login_forbidden_res.json()["message"],
-        "Email address has not been verified"
+        "Invalid email or password"
     );
 
     // 3. Complete verification and confirm login succeeds
@@ -475,7 +475,7 @@ async fn test_journey_verify_email_expired_token() {
         "expired verification token row must be purged from database upon rejection"
     );
 
-    // 5. Attempt login -> 403 Forbidden (EMAIL_NOT_VERIFIED)
+    // 5. Attempt login -> 401 generic failure
     let login_res = app
         .post_json(
             ENDPOINT_LOGIN,
@@ -485,8 +485,8 @@ async fn test_journey_verify_email_expired_token() {
             }),
         )
         .await;
-    assert_eq!(login_res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(login_res.error_code(), Some(ErrorCode::EmailNotVerified));
+    assert_eq!(login_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(login_res.error_code(), Some(ErrorCode::InvalidCredentials));
 }
 
 #[tokio::test]

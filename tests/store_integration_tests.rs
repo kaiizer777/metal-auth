@@ -2153,4 +2153,140 @@ mod mongo_contract_tests {
         assert_shared_state_cross_instance(&fixture.store, &store_b).await;
         fixture.teardown().await;
     }
+
+    async fn capacity_counter_count(store: &metal_auth::MongoStore) -> Option<i64> {
+        let doc = store
+            .db()
+            .collection::<mongodb::bson::Document>(
+                metal_auth::db::mongo::indexes::RATE_LIMIT_CAPACITY_COLLECTION,
+            )
+            .find_one(mongodb::bson::doc! { "_id": "capacity" })
+            .await
+            .expect("read capacity counter");
+        doc.and_then(|doc| doc.get_i64("count").ok())
+    }
+
+    async fn physical_window_count(store: &metal_auth::MongoStore) -> u64 {
+        store
+            .db()
+            .collection::<mongodb::bson::Document>(
+                metal_auth::db::mongo::indexes::RATE_LIMIT_WINDOWS_COLLECTION,
+            )
+            .count_documents(mongodb::bson::doc! {})
+            .await
+            .expect("count window rows")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_counter_reconciles_after_prune_and_reset() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!(
+                "skipping mongo_counter_reconciles_after_prune_and_reset: MONGODB_URI not set"
+            );
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("counter_{suffix}_{name}");
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+
+        // Cap 0 before bootstrap: no counter doc, no movement, no row.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("zero"), window, 5, None, 0)
+                .await
+                .expect("cap zero hit"),
+            RateHitOutcome::CapacityExhausted
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, None);
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+
+        for name in ["k1", "k2"] {
+            shared.set_test_now(Some(at(0)));
+            assert_eq!(
+                shared
+                    .record_rate_hit(&key(name), window, 5, None, 10)
+                    .await
+                    .expect("seed row"),
+                RateHitOutcome::Admitted {
+                    newly_inserted: true
+                }
+            );
+        }
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("exp"), Duration::from_secs(10), 5, None, 10)
+                .await
+                .expect("seed expiring row"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(3));
+        assert_eq!(physical_window_count(&fixture.store).await, 3);
+
+        // Reset decrements exactly once per actual deletion.
+        shared.reset_rate_key(&key("k1")).await.expect("reset k1");
+        shared
+            .reset_rate_key(&key("k1"))
+            .await
+            .expect("reset k1 again");
+        shared
+            .reset_rate_key(&key("missing"))
+            .await
+            .expect("reset missing");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(2));
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+
+        // Simulate the TTL reaper deleting a row behind the counter's back.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("exp2"), Duration::from_secs(10), 5, None, 10)
+                .await
+                .expect("seed ttl-drift row"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        fixture
+            .store
+            .db()
+            .collection::<mongodb::bson::Document>(
+                metal_auth::db::mongo::indexes::RATE_LIMIT_WINDOWS_COLLECTION,
+            )
+            .delete_one(mongodb::bson::doc! { "_id": key("exp2") })
+            .await
+            .expect("simulate ttl delete");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(3));
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+
+        // Prune deletes the expired row and resyncs the counter downward
+        // to the physical count, correcting the TTL drift.
+        shared.set_test_now(Some(at(11)));
+        let pruned = shared.prune_expired().await.expect("prune");
+        assert!(pruned >= 1, "expected the expired row pruned, got {pruned}");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+
+        // Eviction decrements: a new key at cap 1 evicts the unlocked row.
+        shared.set_test_now(Some(at(11)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("k3"), window, 5, None, 1)
+                .await
+                .expect("record over capacity"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+
+        fixture.teardown().await;
+    }
 }

@@ -23,6 +23,7 @@ pub const TOTP_SECRETS_COLLECTION: &str = "totp_secrets";
 pub const TOTP_USED_CODES_COLLECTION: &str = "totp_used_codes";
 pub const TWO_FACTOR_TOKENS_COLLECTION: &str = "two_factor_tokens";
 pub const RATE_LIMIT_WINDOWS_COLLECTION: &str = "rate_limit_windows";
+pub const RATE_LIMIT_CAPACITY_COLLECTION: &str = "rate_limit_capacity";
 pub const CONSUMED_OAUTH_STATES_COLLECTION: &str = "consumed_oauth_states";
 
 /// Ensures all necessary indexes across all 11 collections exist idempotently.

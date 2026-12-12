@@ -4,19 +4,25 @@ use std::time::Duration;
 
 use bson::{Binary, DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
-use mongodb::{Database, options::FindOneOptions};
+use mongodb::{
+    Database,
+    options::{FindOneAndUpdateOptions, FindOneOptions, ReturnDocument},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     db::{
         mongo::{
-            indexes::{CONSUMED_OAUTH_STATES_COLLECTION, RATE_LIMIT_WINDOWS_COLLECTION},
+            indexes::{
+                CONSUMED_OAUTH_STATES_COLLECTION, RATE_LIMIT_CAPACITY_COLLECTION,
+                RATE_LIMIT_WINDOWS_COLLECTION,
+            },
             is_duplicate_key_error,
         },
         store::{
             DualRateHitOutcome, RateHitKind, RateHitOutcome, RateHitRejection, RateHitSpec,
-            SharedTestClock, evaluate_rate_window, rate_row_expires_at, remaining_cooldown_secs,
-            test_clock_now,
+            RateWindowEvaluation, SharedTestClock, evaluate_rate_window, rate_row_expires_at,
+            remaining_cooldown_secs, test_clock_now,
         },
     },
     error::{AppError, DbError},
@@ -45,6 +51,16 @@ impl std::fmt::Debug for RateLimitWindowDoc {
     }
 }
 
+/// Atomic slot counter for `rate_limit_windows` admission; rows plus
+/// in-flight claims cannot exceed the cap a claim was granted against.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityCounterDoc {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub count: i64,
+    pub version: i64,
+}
+
 /// Single-use OAuth state claim document.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumedOAuthStateDoc {
@@ -65,6 +81,7 @@ impl std::fmt::Debug for ConsumedOAuthStateDoc {
 }
 
 const MAX_WRITE_ATTEMPTS: u32 = 5;
+const CAPACITY_COUNTER_ID: &str = "capacity";
 
 fn stored_state_error() -> AppError {
     AppError::Database(DbError::new("invalid stored shared state"))
@@ -151,6 +168,200 @@ fn sample_now(clock: &SharedTestClock) -> DateTime<Utc> {
     test_clock_now(clock).unwrap_or_else(Utc::now)
 }
 
+// Bootstrap only: a duplicate insert means a concurrent caller already
+// seeded the counter from the physical row count, so this caller proceeds.
+async fn ensure_capacity_counter(db: &Database) -> Result<(), AppError> {
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    let existing = coll
+        .find_one(doc! { "_id": CAPACITY_COUNTER_ID })
+        .await
+        .map_err(AppError::from)?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    let windows = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    let seed = windows
+        .count_documents(doc! {})
+        .await
+        .map_err(AppError::from)?;
+    let counter = CapacityCounterDoc {
+        id: CAPACITY_COUNTER_ID.to_owned(),
+        count: i64::try_from(seed).unwrap_or(i64::MAX),
+        version: 0,
+    };
+    match coll.insert_one(&counter).await {
+        Ok(_) => Ok(()),
+        Err(err) if is_duplicate_key_error(&err) => Ok(()),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+async fn claim_capacity_slot(db: &Database, max_entries: usize) -> Result<bool, AppError> {
+    if max_entries == 0 {
+        return Ok(false);
+    }
+    ensure_capacity_counter(db).await?;
+    let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    let options = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
+    let claimed = coll
+        .find_one_and_update(
+            doc! { "_id": CAPACITY_COUNTER_ID, "count": { "$lt": cap } },
+            doc! { "$inc": { "count": 1, "version": 1 } },
+        )
+        .with_options(options)
+        .await
+        .map_err(AppError::from)?;
+    Ok(claimed.is_some())
+}
+
+async fn release_capacity_slot(db: &Database) -> Result<(), AppError> {
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    coll.update_one(
+        doc! { "_id": CAPACITY_COUNTER_ID, "count": { "$gt": 0 } },
+        doc! { "$inc": { "count": -1, "version": 1 } },
+    )
+    .await
+    .map_err(AppError::from)?;
+    Ok(())
+}
+
+async fn decrement_capacity(db: &Database, deleted: u64) -> Result<(), AppError> {
+    if deleted == 0 {
+        return Ok(());
+    }
+    let amount = i64::try_from(deleted).unwrap_or(i64::MAX);
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    coll.update_one(
+        doc! { "_id": CAPACITY_COUNTER_ID, "count": { "$gte": amount } },
+        doc! { "$inc": { "count": -amount, "version": 1 } },
+    )
+    .await
+    .map_err(AppError::from)?;
+    Ok(())
+}
+
+// TTL reaper deletions bypass the counter, so drift is overcount-only until
+// this bounded downward resync to the physical count corrects it. A claim
+// granted between the count read and the CAS can be erased by the resync;
+// that in-flight window is the accepted residual (see prune caller).
+async fn resync_capacity_counter(db: &Database) -> Result<(), AppError> {
+    ensure_capacity_counter(db).await?;
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    let windows = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        let Some(counter) = coll
+            .find_one(doc! { "_id": CAPACITY_COUNTER_ID })
+            .await
+            .map_err(AppError::from)?
+        else {
+            ensure_capacity_counter(db).await?;
+            return Ok(());
+        };
+        let physical = windows
+            .count_documents(doc! {})
+            .await
+            .map_err(AppError::from)?;
+        let physical_count = i64::try_from(physical).unwrap_or(i64::MAX);
+        if counter.count <= physical_count {
+            return Ok(());
+        }
+        let res = coll
+            .update_one(
+                doc! {
+                    "_id": CAPACITY_COUNTER_ID,
+                    "version": counter.version,
+                    "count": counter.count,
+                },
+                doc! {
+                    "$set": { "count": physical_count },
+                    "$inc": { "version": 1 },
+                },
+            )
+            .await
+            .map_err(AppError::from)?;
+        if res.matched_count == 1 {
+            return Ok(());
+        }
+    }
+    Err(contention_error())
+}
+
+async fn claim_slot_with_eviction(
+    db: &Database,
+    max_entries: usize,
+    excluded_keys: &[&str],
+) -> Result<bool, AppError> {
+    if max_entries == 0 {
+        return Ok(false);
+    }
+    let windows = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    let mut fence_misses: u32 = 0;
+    loop {
+        if claim_capacity_slot(db, max_entries).await? {
+            return Ok(true);
+        }
+        let options = FindOneOptions::builder()
+            .sort(doc! { "expires_at": 1, "_id": 1 })
+            .build();
+        let candidate = windows
+            .find_one(doc! {
+                "locked_until": { "$eq": bson::Bson::Null },
+                "_id": { "$nin": excluded_keys },
+            })
+            .with_options(options)
+            .await
+            .map_err(AppError::from)?;
+        let Some(candidate) = candidate else {
+            return Ok(false);
+        };
+        let res = windows
+            .delete_one(doc! {
+                "_id": candidate.key.as_str(),
+                "version": candidate.version,
+                "locked_until": { "$eq": bson::Bson::Null },
+            })
+            .await
+            .map_err(AppError::from)?;
+        if res.deleted_count == 1 {
+            decrement_capacity(db, 1).await?;
+            continue;
+        }
+        fence_misses += 1;
+        if fence_misses >= MAX_WRITE_ATTEMPTS {
+            return Err(contention_error());
+        }
+    }
+}
+
+enum NewWindowInsert {
+    Inserted,
+    Duplicate,
+}
+
+async fn insert_new_window(
+    db: &Database,
+    key: &str,
+    eval: &RateWindowEvaluation,
+) -> Result<NewWindowInsert, AppError> {
+    let generation = new_generation();
+    let new_doc = RateLimitWindowDoc {
+        key: key.to_owned(),
+        attempts: encode_attempts(&eval.attempts)?,
+        locked_until: encode_locked_until(eval.locked_until)?,
+        expires_at: micros_to_bson(eval.expires_at)?,
+        version: generation,
+    };
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    match coll.insert_one(&new_doc).await {
+        Ok(_) => Ok(NewWindowInsert::Inserted),
+        Err(err) if is_duplicate_key_error(&err) => Ok(NewWindowInsert::Duplicate),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
 async fn delete_expired_windows(
     db: &Database,
     now: DateTime<Utc>,
@@ -166,6 +377,7 @@ async fn delete_expired_windows(
         }
     };
     let res = coll.delete_many(filter).await.map_err(AppError::from)?;
+    decrement_capacity(db, res.deleted_count).await?;
     Ok(res.deleted_count)
 }
 
@@ -430,75 +642,30 @@ pub async fn record_rate_hit(
             None => {
                 let now = sample_now(clock);
                 let now_us = now_micros(now);
-                // New key: prune expired rows, then evict soonest-expiring
-                // unlocked rows while at capacity (never this key, never
-                // locked); refuse only when no evictable row remains.
+                // New key: prune expired rows, claim a slot atomically
+                // (evicting soonest-expiring unlocked rows on a full
+                // counter), then insert; every post-claim exit that does
+                // not insert releases the claim first.
                 delete_expired_windows(db, now, &[]).await?;
                 if max_entries == 0 {
                     return Ok(RateHitOutcome::CapacityExhausted);
                 }
-                let mut fence_misses: u32 = 0;
-                loop {
-                    let count = coll
-                        .count_documents(doc! {})
-                        .await
-                        .map_err(AppError::from)?;
-                    if i128::from(count) < i128::try_from(max_entries).unwrap_or(i128::MAX) {
-                        break;
-                    }
-                    let options = FindOneOptions::builder()
-                        .sort(doc! { "expires_at": 1, "_id": 1 })
-                        .build();
-                    let filter = doc! {
-                        "locked_until": { "$eq": bson::Bson::Null },
-                        "_id": { "$ne": key },
-                    };
-                    let candidate = coll
-                        .find_one(filter)
-                        .with_options(options)
-                        .await
-                        .map_err(AppError::from)?;
-                    let Some(candidate) = candidate else {
-                        return Ok(RateHitOutcome::CapacityExhausted);
-                    };
-                    // Version+lock fenced: a candidate locked or updated
-                    // since the find must never be evicted.
-                    let delete_filter = doc! {
-                        "_id": candidate.key.as_str(),
-                        "version": candidate.version,
-                        "locked_until": { "$eq": bson::Bson::Null },
-                    };
-                    let res = coll
-                        .delete_one(delete_filter)
-                        .await
-                        .map_err(AppError::from)?;
-                    if res.deleted_count == 0 {
-                        // Fence miss: row changed, locked, or a concurrent
-                        // deleter won; recount and re-pick rather than
-                        // refusing admission, bounded like other retries.
-                        fence_misses += 1;
-                        if fence_misses >= MAX_WRITE_ATTEMPTS {
-                            return Err(contention_error());
-                        }
-                        continue;
-                    }
+                if !claim_slot_with_eviction(db, max_entries, &[key]).await? {
+                    return Ok(RateHitOutcome::CapacityExhausted);
                 }
 
                 let eval = evaluate_rate_window(&[], None, now_us, window, max_attempts, cooldown);
                 let eval_outcome = outcome(eval.kind, true);
-                let new_doc = RateLimitWindowDoc {
-                    key: key.to_owned(),
-                    attempts: encode_attempts(&eval.attempts)?,
-                    locked_until: encode_locked_until(eval.locked_until)?,
-                    expires_at: micros_to_bson(eval.expires_at)?,
-                    version: new_generation(),
-                };
-                match coll.insert_one(&new_doc).await {
-                    Ok(_) => return Ok(eval_outcome),
-                    Err(err) if is_duplicate_key_error(&err) => {
+                match insert_new_window(db, key, &eval).await {
+                    Ok(NewWindowInsert::Inserted) => return Ok(eval_outcome),
+                    Ok(NewWindowInsert::Duplicate) => {
+                        release_capacity_slot(db).await?;
                         // Concurrent insert won; re-read and retry.
                     }
-                    Err(err) => return Err(AppError::from(err)),
+                    Err(err) => {
+                        release_capacity_slot(db).await?;
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -551,9 +718,13 @@ pub async fn pop_rate_attempt(
 
 pub async fn reset_rate_key(db: &Database, key: &str) -> Result<(), AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
-    coll.delete_one(doc! { "_id": key })
+    let res = coll
+        .delete_one(doc! { "_id": key })
         .await
         .map_err(AppError::from)?;
+    if res.deleted_count == 1 {
+        decrement_capacity(db, 1).await?;
+    }
     Ok(())
 }
 
@@ -580,6 +751,8 @@ pub async fn prune_expired(db: &Database, clock: &SharedTestClock) -> Result<u64
         .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })
         .await
         .map_err(AppError::from)?;
+    // Correct TTL-reaper drift the deletes above cannot see.
+    resync_capacity_counter(db).await?;
     Ok(windows + res.deleted_count)
 }
 

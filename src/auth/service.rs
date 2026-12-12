@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
@@ -61,9 +60,6 @@ impl std::fmt::Debug for AuthenticatedLogin {
 }
 
 pub struct AuthServiceImpl {
-    // Retained only for `pool()`: `handler::auth::routes` still builds the
-    // pool-typed `TotpService` from it until the TOTP retype lands.
-    pool: PgPool,
     store: Arc<dyn DatabaseStore>,
     pub config: Arc<AppConfig>,
     /// Pre-computed dummy PHC string used on login when no user row is found.
@@ -86,7 +82,6 @@ impl AuthServiceImpl {
     ///
     /// Fails fast if config params are invalid or Argon2 construction fails.
     pub fn new(
-        pool: PgPool,
         store: Arc<dyn DatabaseStore>,
         config: Arc<AppConfig>,
         dispatcher: Arc<EmailDispatcher>,
@@ -95,7 +90,6 @@ impl AuthServiceImpl {
         let dummy_hash = generate_dummy_hash(&config)?;
         dispatcher.ensure_worker_started();
         Ok(Self {
-            pool,
             store,
             config,
             dummy_hash,
@@ -103,9 +97,8 @@ impl AuthServiceImpl {
         })
     }
 
-    /// Borrow the shared pool so sibling services reuse the same connections.
-    pub(crate) fn pool(&self) -> &PgPool {
-        &self.pool
+    pub(crate) fn store(&self) -> &Arc<dyn DatabaseStore> {
+        &self.store
     }
 
     // ─── Signup ──────────────────────────────────────────────────────────────
@@ -559,7 +552,7 @@ impl AuthService for AuthServiceImpl {
 mod tests {
     use super::*;
     use crate::email::EmailSender;
-    use sqlx::Row;
+    use sqlx::{PgPool, Row};
     use std::sync::Mutex;
 
     fn create_test_service() -> AuthServiceImpl {
@@ -578,7 +571,7 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        AuthServiceImpl::new(pool, store, config, dispatcher).expect("test service")
+        AuthServiceImpl::new(store, config, dispatcher).expect("test service")
     }
 
     #[tokio::test]
@@ -594,7 +587,7 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        let res = AuthServiceImpl::new(pool, store, invalid_config, dispatcher);
+        let res = AuthServiceImpl::new(store, invalid_config, dispatcher);
         assert!(matches!(res, Err(AppError::Config(_))));
     }
 
@@ -748,8 +741,7 @@ mod tests {
             )
             .with_store(Arc::clone(&store)),
         );
-        let service =
-            AuthServiceImpl::new(pool.clone(), Arc::clone(&store), config, dispatcher).ok()?;
+        let service = AuthServiceImpl::new(Arc::clone(&store), config, dispatcher).ok()?;
         Some(DbTestContext {
             service,
             pool,
@@ -1528,13 +1520,7 @@ mod tests {
             )
             .with_store(Arc::clone(&store)),
         );
-        AuthServiceImpl::new(
-            ctx.pool.clone(),
-            store,
-            Arc::clone(&ctx.service.config),
-            dispatcher,
-        )
-        .unwrap()
+        AuthServiceImpl::new(store, Arc::clone(&ctx.service.config), dispatcher).unwrap()
     }
 
     /// Waits for the detached delivery task to reach the mailer.

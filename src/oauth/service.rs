@@ -621,21 +621,17 @@ impl OAuthService {
         // instead of slipping between the decision and the insert. This is the same shape
         // as `handler::auth::issue_session_after_gate`. Fail closed — a gate read error
         // aborts the login.
-        let mut transaction = self.db.begin().await.map_err(AppError::from)?;
-        let enabled = match self
-            .totp_service
-            .is_totp_enabled_locked(&mut transaction, user.id)
-            .await
-        {
+        let mut transaction = self.session_service.store().begin().await?;
+        let enabled = match transaction.totp().is_totp_enabled_locked(user.id).await {
             Ok(enabled) => enabled,
             Err(error) => {
-                rollback_quietly(transaction).await;
+                let _ = transaction.rollback().await;
                 return Err(error);
             }
         };
 
         if enabled {
-            rollback_quietly(transaction).await;
+            let _ = transaction.rollback().await;
             // Minting can only fail on infrastructure (its INSERT), never on user input.
             // Report it as unavailable — the class `handler::auth` uses for the same
             // failure — instead of letting a `Database` error surface as a 500.
@@ -676,16 +672,16 @@ impl OAuthService {
 
         let (session, raw_token) = match self
             .session_service
-            .create_session_in_pg(&mut transaction, user.id, None, ctx.session_type)
+            .create_session_in(&mut *transaction, user.id, None, ctx.session_type)
             .await
         {
             Ok(created) => created,
             Err(error) => {
-                rollback_quietly(transaction).await;
+                let _ = transaction.rollback().await;
                 return Err(error);
             }
         };
-        transaction.commit().await.map_err(AppError::from)?;
+        transaction.commit().await?;
 
         // `create_session_in` leaves logging to its caller; keep the standalone path's
         // `session_created` event on this one.
@@ -1378,9 +1374,12 @@ mod tests {
             .expect("lazy pool");
         let store: Arc<dyn crate::db::DatabaseStore> =
             Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
-        let session_service = Arc::new(SessionService::new(store, Arc::clone(&cfg_arc)));
+        let session_service = Arc::new(SessionService::new(
+            Arc::clone(&store),
+            Arc::clone(&cfg_arc),
+        ));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
-            pool.clone(),
+            store,
             Arc::clone(&cfg_arc),
             Arc::new(crate::config::AppConfig::default()),
         ));
@@ -2020,9 +2019,10 @@ mod tests {
     ) -> OAuthService {
         let store: Arc<dyn crate::db::DatabaseStore> =
             Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
-        let session_service = Arc::new(SessionService::new(store, Arc::clone(&config)));
+        let session_service =
+            Arc::new(SessionService::new(Arc::clone(&store), Arc::clone(&config)));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
-            pool.clone(),
+            store,
             Arc::clone(&config),
             Arc::new(crate::config::AppConfig::default()),
         ));

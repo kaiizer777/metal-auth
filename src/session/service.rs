@@ -2,7 +2,6 @@
 
 use chrono::Utc;
 use rand_core::{OsRng, RngCore};
-use sqlx::PgConnection;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -250,130 +249,6 @@ impl SessionService {
                 tracing::error!(error = %e, "Failed to insert session");
                 e
             })?;
-
-        Ok((session, raw_id))
-    }
-
-    /// Postgres-transaction variant of [`Self::create_session_in`] for the
-    /// still pool-typed TOTP redemption and OAuth paths, which own a raw
-    /// `PgConnection` transaction until their own retype lands.
-    pub(crate) async fn create_session_in_pg(
-        &self,
-        tx: &mut PgConnection,
-        user_id: Uuid,
-        expected_credential_hash: Option<&str>,
-        session_type: &str,
-    ) -> Result<(Session, String), AppError> {
-        let raw_id = Self::generate_raw_id();
-        let token_hash = Self::hash_raw_id(&raw_id);
-
-        let now = Utc::now();
-        let absolute_expires_at = now + self.config.session.absolute_lifetime();
-
-        let csrf_token = if session_type == "cookie" {
-            let mut csrf_bytes = [0u8; 32];
-            OsRng.fill_bytes(&mut csrf_bytes);
-            Some(hex::encode(csrf_bytes))
-        } else {
-            None
-        };
-
-        // Row lock on the user row to serialize concurrent session creations for the user.
-        // `FOR NO KEY UPDATE` keeps that serialization (and the conflict with `UPDATE users`)
-        // without blocking the `FOR KEY SHARE` child inserts the FKs take on this row.
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to lock user row for session capacity check");
-                AppError::from(e)
-            })?;
-
-        // Credential freshness: reject a login whose password was superseded
-        // after verification. Same row, same lock — serializes with reset's
-        // `UPDATE users ... WHERE id` commit. Missing row also rejects: no
-        // user-enumerating error variant leaves this path. Constant-time compare
-        // avoids leaking the stored PHC string via timing.
-        if let Some(expected) = expected_credential_hash {
-            let current: Option<String> =
-                sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
-                    .bind(user_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(AppError::from)?;
-            let fresh = match current {
-                Some(ref stored) if stored.len() == expected.len() => {
-                    stored.as_bytes().ct_eq(expected.as_bytes()).into()
-                }
-                _ => false,
-            };
-            if !fresh {
-                return Err(AppError::SessionInvalid);
-            }
-        }
-
-        // Enforce maximum concurrent active sessions limit per user.
-        if self.config.session.max_active_sessions_per_user > 0 {
-            let active_sessions: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
-                r#"
-                SELECT id FROM sessions
-                WHERE user_id = $1 AND absolute_expires_at > $2
-                ORDER BY last_active_at ASC
-                "#,
-            )
-            .bind(user_id)
-            .bind(now)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to check active sessions for capacity limit");
-                AppError::from(e)
-            })?;
-
-            if active_sessions.len() >= self.config.session.max_active_sessions_per_user {
-                let to_evict_count =
-                    active_sessions.len() - self.config.session.max_active_sessions_per_user + 1;
-                let ids_to_evict = &active_sessions[..to_evict_count];
-                sqlx::query("DELETE FROM sessions WHERE id = ANY($1)")
-                    .bind(ids_to_evict)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "Failed to evict oldest active sessions");
-                        AppError::from(e)
-                    })?;
-            }
-        }
-
-        let session = sqlx::query_as::<_, Session>(
-            r#"
-            INSERT INTO sessions (
-                id, user_id, token_hash, session_type, csrf_token,
-                created_at, last_active_at, absolute_expires_at
-            )
-            VALUES (
-                gen_random_uuid(), $1, $2, $3, $4,
-                $5, $5, $6
-            )
-            RETURNING
-                id, user_id, token_hash, created_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
-            "#,
-        )
-        .bind(user_id)
-        .bind(&token_hash)
-        .bind(session_type)
-        .bind(csrf_token)
-        .bind(now)
-        .bind(absolute_expires_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to insert session");
-            AppError::from(e)
-        })?;
 
         Ok((session, raw_id))
     }

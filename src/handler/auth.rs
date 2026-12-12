@@ -80,7 +80,7 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         .encryption_key_bytes()
         .map_err(AppError::Config)?;
     let totp_service = Arc::new(TotpService::new(
-        service.pool().clone(),
+        Arc::clone(service.store()),
         Arc::clone(&config),
         Arc::clone(&service.config),
     ));
@@ -794,10 +794,13 @@ mod tests {
         let store: Arc<dyn crate::db::DatabaseStore> =
             Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let service = Arc::new(
-            AuthServiceImpl::new(pool.clone(), store, Arc::clone(&config), dispatcher)
-                .expect("test service"),
+            AuthServiceImpl::new(store, Arc::clone(&config), dispatcher).expect("test service"),
         );
-        let totp_service = Arc::new(TotpService::new(pool, Arc::new(Config::default()), config));
+        let totp_service = Arc::new(TotpService::new(
+            Arc::clone(service.store()),
+            Arc::new(Config::default()),
+            config,
+        ));
         AuthHandlerState {
             service,
             session_service: None,

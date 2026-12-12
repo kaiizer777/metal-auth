@@ -14,11 +14,11 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
+    db::StoreTx,
     error::AppError,
     handler::{
         PeerAddr,
@@ -483,11 +483,11 @@ async fn redeem_challenge(
         .is_some_and(|value| value.eq_ignore_ascii_case("bearer"));
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
-    let mut transaction = match state.pool.begin().await {
+    let mut transaction = match state.store().begin().await {
         Ok(transaction) => transaction,
         Err(error) => {
             tracing::error!(error = %error, "failed to begin challenge redemption");
-            return service_error_response(AppError::from(error));
+            return service_error_response(error);
         }
     };
 
@@ -495,13 +495,13 @@ async fn redeem_challenge(
         PresentedFactor::TotpCode(code) => {
             state
                 .totp_service
-                .verify_and_record_totp(&mut transaction, user_id, code)
+                .verify_and_record_totp(&mut *transaction, user_id, code)
                 .await
         }
         PresentedFactor::BackupCode(matched_hash) => {
             state
                 .totp_service
-                .consume_backup_code(&mut transaction, user_id, &matched_hash)
+                .consume_backup_code(&mut *transaction, user_id, &matched_hash)
                 .await
         }
     };
@@ -512,7 +512,7 @@ async fn redeem_challenge(
 
     let credential_snapshot = match state
         .totp_service
-        .consume_two_factor_token_in(&mut transaction, challenge_token)
+        .consume_two_factor_token_in(&mut *transaction, challenge_token)
         .await
     {
         Ok(snapshot) => snapshot,
@@ -527,7 +527,7 @@ async fn redeem_challenge(
     // a fresh read could not: the challenge was authorized by a credential that no longer
     // exists. A reset committing *now* waits for the user row lock taken here.
     if let Err(error) =
-        ensure_credential_matches(&mut transaction, user_id, &credential_snapshot).await
+        ensure_credential_matches(&mut *transaction, user_id, &credential_snapshot).await
     {
         let _ = transaction.rollback().await;
         return service_error_response(error);
@@ -535,8 +535,8 @@ async fn redeem_challenge(
 
     let (session, raw_id) = match state
         .session_service
-        .create_session_in_pg(
-            &mut transaction,
+        .create_session_in(
+            &mut *transaction,
             user_id,
             Some(&credential_snapshot),
             session_type,
@@ -552,7 +552,7 @@ async fn redeem_challenge(
 
     if let Err(error) = transaction.commit().await {
         tracing::error!(error = %error, "failed to commit challenge redemption");
-        return service_error_response(AppError::from(error));
+        return service_error_response(error);
     }
 
     tracing::info!(
@@ -604,16 +604,14 @@ async fn redeem_challenge(
 /// different-length value is rejected without reaching `ct_eq`, exactly as
 /// `create_session_in` does it. The stored PHC string never leaves this function.
 async fn ensure_credential_matches(
-    transaction: &mut PgConnection,
+    transaction: &mut dyn StoreTx,
     user_id: Uuid,
     snapshot: &str,
 ) -> Result<(), AppError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(AppError::from)?;
+    let current = transaction
+        .users()
+        .get_password_hash_locked(user_id)
+        .await?;
     let matches = match current {
         Some(ref stored) if stored.len() == snapshot.len() => {
             stored.as_bytes().ct_eq(snapshot.as_bytes()).into()

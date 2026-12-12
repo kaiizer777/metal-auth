@@ -211,7 +211,6 @@ impl AppState {
         });
 
         let auth_service = Arc::new(AuthServiceImpl::new(
-            pool.clone(),
             Arc::clone(&store),
             Arc::clone(&auth_config),
             dispatcher,
@@ -219,7 +218,7 @@ impl AppState {
 
         let shared_config = Arc::new(config.clone());
         let totp_service = Arc::new(TotpService::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&shared_config),
             Arc::clone(&auth_config),
         ));

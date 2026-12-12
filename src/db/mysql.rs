@@ -521,22 +521,17 @@ impl MySqlTx {
         }
     }
 
-    async fn release_totp_locks(&self) -> Result<(), AppError> {
-        let names: Vec<String> = self.totp_locks.lock().await.clone();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let mut guard = self.tx.lock().await;
-        let tx = guard.as_mut().ok_or(AppError::Internal)?;
-        for name in &names {
+    async fn release_totp_locks_on(
+        tx: &mut Transaction<'static, MySql>,
+        names: &[String],
+    ) -> Result<(), AppError> {
+        for name in names {
             sqlx::query("SELECT RELEASE_LOCK(?)")
                 .bind(name)
                 .execute(&mut **tx)
                 .await
                 .map_err(AppError::from)?;
         }
-        self.totp_locks.lock().await.clear();
-        self.totp_locks_confirmed.lock().await.clear();
         Ok(())
     }
 }
@@ -1153,11 +1148,32 @@ impl StoreTx for MySqlTx {
     }
 
     async fn commit(self: Box<Self>) -> Result<(), AppError> {
-        self.release_totp_locks().await?;
+        let names = self.totp_locks.lock().await.clone();
+        {
+            let mut guard = self.tx.lock().await;
+            if let Some(tx) = guard.as_mut() {
+                // End the transaction on this connection first. A rival
+                // unblocked by RELEASE_LOCK must only ever read committed
+                // state, so no release may precede a successful COMMIT.
+                // Manual-end failure: no release here, `active` stays true
+                // and the names stay recorded so Drop-release owns cleanup.
+                sqlx::query("COMMIT")
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(AppError::from)?;
+                // Release failure after a successful COMMIT: propagate with
+                // names still recorded so Drop retries harmlessly
+                // (RELEASE_LOCK by a non-holder is a no-op).
+                Self::release_totp_locks_on(tx, &names).await?;
+                self.totp_locks.lock().await.clear();
+                self.totp_locks_confirmed.lock().await.clear();
+            }
+        }
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
-            // Locks released above: a failure or cancel from here must not
-            // make Drop re-release on a connection this tx no longer owns.
+            // Executor surrendered below: a failure or cancel from here must
+            // not make Drop re-release on a connection this tx no longer owns.
+            // The second COMMIT is a no-op in autocommit and keeps sqlx state valid.
             self.active.store(false, Ordering::SeqCst);
             tx.commit().await.map_err(AppError::from)?;
         }
@@ -1165,7 +1181,19 @@ impl StoreTx for MySqlTx {
     }
 
     async fn rollback(self: Box<Self>) -> Result<(), AppError> {
-        self.release_totp_locks().await?;
+        let names = self.totp_locks.lock().await.clone();
+        {
+            let mut guard = self.tx.lock().await;
+            if let Some(tx) = guard.as_mut() {
+                sqlx::query("ROLLBACK")
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(AppError::from)?;
+                Self::release_totp_locks_on(tx, &names).await?;
+                self.totp_locks.lock().await.clear();
+                self.totp_locks_confirmed.lock().await.clear();
+            }
+        }
         let mut guard = self.tx.lock().await;
         if let Some(tx) = guard.take() {
             self.active.store(false, Ordering::SeqCst);

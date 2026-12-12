@@ -231,8 +231,9 @@ pub trait StoreTx: Send + Sync {
     /// Serialize TOTP code consumption for one user until this transaction
     /// ends. Postgres: `pg_advisory_xact_lock` on the user id. MySQL:
     /// `GET_LOCK` on a per-user name, released by this transaction's
-    /// commit/rollback wrapper immediately before it ends (not held
-    /// through the final commit statement) and, when the transaction is
+    /// commit/rollback wrapper only after the manual COMMIT/ROLLBACK on
+    /// the same connection succeeds (never before, so a rival unblocked
+    /// by the release only reads committed state) and, when the transaction is
     /// dropped without either (cancel, panic), by a release pass on the
     /// transaction's own connection before it returns to the pool.
     /// Mongo: no-op — a replica-set

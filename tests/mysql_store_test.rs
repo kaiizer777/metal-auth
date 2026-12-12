@@ -931,18 +931,23 @@ async fn test_mysql_dropped_tx_releases_totp_lock() {
 
     let mut tx = store.begin().await.expect("begin tx");
     tx.lock_totp_user(user_id).await.expect("lock totp user");
+    // Begin tx2 before dropping tx: tx holds its pooled connection, so
+    // tx2 runs on a different session whose GET_LOCK blocks until tx's
+    // lock is released. (Beginning tx2 after the drop could reuse tx's
+    // leaked session, where GET_LOCK is re-entrant and passes instantly
+    // even with no release — a false pass.)
+    let mut tx2 = store.begin().await.expect("begin second tx");
     // Drop without commit/rollback (cancel/panic path): the session-scoped
     // GET_LOCK must still be released on that connection.
     drop(tx);
 
-    let mut tx = store.begin().await.expect("begin second tx");
-    let acquired = tokio::time::timeout(Duration::from_secs(10), tx.lock_totp_user(user_id)).await;
+    let acquired = tokio::time::timeout(Duration::from_secs(10), tx2.lock_totp_user(user_id)).await;
     assert!(
         matches!(&acquired, Ok(Ok(()))),
         "second tx must acquire the dropped tx's TOTP lock, got: {:?}",
         acquired.map(|r| r.map_err(|e| e.to_string()))
     );
-    tx.rollback().await.expect("rollback second tx");
+    tx2.rollback().await.expect("rollback second tx");
 }
 
 #[tokio::test]

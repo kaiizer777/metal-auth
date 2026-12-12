@@ -537,8 +537,10 @@ impl Drop for MySqlTx {
         // connection is reused, so the release task owns the tx Arc —
         // the connection cannot return to the pool ahead of it.
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            // Off-runtime drop: sqlx pool return needs a runtime too, so
-            // no release can run from here. Surface it, never swallow it.
+            // Off-runtime drop: sqlx 0.9.1 pool return is synchronous, so
+            // this connection goes idle still holding GET_LOCK (the queued
+            // rollback does not release it) and no spawned release can run
+            // here. Surface it, never swallow it.
             tracing::error!(
                 event = "totp_lock_release_skipped_no_runtime",
                 "MySqlTx dropped with held TOTP locks and no runtime handle; \
@@ -1033,27 +1035,38 @@ impl StoreTx for MySqlTx {
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
         // `metal-auth-totp-` + 36-char uuid fits MySQL's 64-char lock-name cap.
         let name = format!("metal-auth-totp-{user_id}");
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
         {
-            let held = self.totp_locks.lock().await;
+            let mut held = self.totp_locks.lock().await;
             if held.contains(&name) {
                 // Session-scoped GET_LOCK is reentrant; one hold mirrors the
                 // Postgres transaction lock taken for the same key.
                 return Ok(());
             }
+            // Record before awaiting GET_LOCK: cancelling that await drops
+            // this future before the cleanup below can run, and Drop must
+            // still see the name and release on this session. RELEASE_LOCK
+            // by a non-holder is a no-op, so a provably failed acquisition
+            // (error reply, or a result other than 1) removes the name
+            // again here instead of leaving a spurious pending release —
+            // or a false "already held" hit on a retry.
+            held.push(name.clone());
         }
-        let mut guard = self.tx.lock().await;
-        let tx = guard.as_mut().ok_or(AppError::Internal)?;
-        let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, -1)")
-            .bind(&name)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(AppError::from)?;
-        if acquired != Some(1) {
-            return Err(AppError::Database(crate::db::DbError::new(
-                "failed to acquire per-user TOTP lock",
-            )));
+        let acquired: Result<Option<i64>, sqlx::Error> =
+            sqlx::query_scalar("SELECT GET_LOCK(?, -1)")
+                .bind(&name)
+                .fetch_optional(&mut **tx)
+                .await;
+        if !matches!(acquired, Ok(Some(1))) {
+            self.totp_locks.lock().await.retain(|held| held != &name);
+            return match acquired {
+                Err(err) => Err(AppError::from(err)),
+                _ => Err(AppError::Database(crate::db::DbError::new(
+                    "failed to acquire per-user TOTP lock",
+                ))),
+            };
         }
-        self.totp_locks.lock().await.push(name);
         Ok(())
     }
 

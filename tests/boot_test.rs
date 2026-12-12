@@ -240,6 +240,7 @@ async fn test_auth_facade_and_router_boot() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_gracefully_on_invalid_db() {
     let cfg = Config {
         database_url: "postgres://invalid_user:invalid_pass@127.0.0.1:54329/nonexistent".into(),
@@ -637,6 +638,7 @@ async fn test_auth_boot_rejects_sync_email_dispatch() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_fast_on_invalid_cors_before_db() {
     let cfg = Config {
         database_url: "postgres://localhost/test".into(),
@@ -652,6 +654,7 @@ async fn test_auth_new_fails_fast_on_invalid_cors_before_db() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_with_database_error_on_malformed_url() {
     let cfg = Config {
         database_url: "postgres://localhost/test?sslmode=bogus".into(),

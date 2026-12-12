@@ -403,46 +403,92 @@ impl SessionService {
 
     /// Invalidate a session by its stored SHA-256 hash. Idempotent.
     ///
-    /// Transactional (begin + delete + commit) so the revocation is a
-    /// single atomic transaction write on every backend. On Mongo the
-    /// session-document fence alone does not make a concurrent link
-    /// transaction abort when this delete commits between its fence and
-    /// its commit (proven on replica set); closing that residual needs
-    /// a mechanism beyond the fence.
+    /// Transactional (begin + user fence + delete + commit) so the
+    /// revocation serializes with a concurrent OAuth link: link fences
+    /// the same user doc before its session check, so whichever
+    /// transaction fences second conflicts and retries whole-body
+    /// (link re-checks the session; revoke re-fences and deletes).
+    /// A session delete alone does not conflict with a link's session
+    /// fence on Mongo (proven on replica set); the shared user fence
+    /// is the mechanism. Residuals: `delete_user` cascade does not
+    /// fence the user, and standalone/pseudo-transaction topologies
+    /// have inert fences.
     pub async fn invalidate_by_hash(&self, token_hash: &str) -> Result<(), AppError> {
-        let mut tx = match self.store.begin().await {
-            Ok(tx) => tx,
-            Err(AppError::TransactionNotSupported) => {
-                // Standalone Mongo without opt-in: a single-doc delete
-                // needs no transaction. Restore the pre-transactional
-                // logout path on this topology only.
-                self.store
-                    .sessions()
-                    .delete_by_token_hash(token_hash)
+        // Resolve outside the transaction: an already-gone session is
+        // the idempotent Ok, with no transaction opened.
+        let resolved = match self
+            .store
+            .sessions()
+            .get_session_by_token_hash(token_hash)
+            .await
+        {
+            Ok(session) => session,
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to resolve session by hash");
+                return Err(e);
+            }
+        };
+        let Some(session) = resolved else {
+            return Ok(());
+        };
+        let user_id = session.user_id;
+
+        let store = self.store.clone();
+        let token_hash_owned = token_hash.to_string();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let token_hash = token_hash_owned.clone();
+            async move {
+                let mut tx = match store.begin().await {
+                    Ok(tx) => tx,
+                    Err(AppError::TransactionNotSupported) => {
+                        // Standalone Mongo without opt-in: a single-doc
+                        // delete needs no transaction. Restore the
+                        // pre-transactional logout path on this topology.
+                        store
+                            .sessions()
+                            .delete_by_token_hash(&token_hash)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| {
+                                tracing::error!(error = %e, "Failed to delete session by hash");
+                                e
+                            })?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "Failed to begin transaction for session invalidation");
+                        return Err(e);
+                    }
+                };
+
+                // Fence the user before the delete (user -> session lock
+                // order, as in link). Tolerate a missing user: deleted
+                // after resolution, its sessions are already gone.
+                let _ = tx
+                    .users()
+                    .get_password_hash_locked(user_id)
                     .await
-                    .map(|_| ())
+                    .map_err(|e| {
+                        tracing::error!(error = %e, user_id = %user_id, "Failed to lock user row for session invalidation");
+                        e
+                    })?;
+
+                tx.sessions()
+                    .delete_by_token_hash(&token_hash)
+                    .await
                     .map_err(|e| {
                         tracing::error!(error = %e, "Failed to delete session by hash");
                         e
                     })?;
-                return Ok(());
+                tx.commit().await.map_err(|e| {
+                    tracing::error!(error = %e, "Failed to commit session invalidation");
+                    e
+                })?;
+                Ok(())
             }
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to begin transaction for session invalidation");
-                return Err(e);
-            }
-        };
-        tx.sessions()
-            .delete_by_token_hash(token_hash)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to delete session by hash");
-                e
-            })?;
-        tx.commit().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to commit session invalidation");
-            e
-        })?;
+        })
+        .await?;
         Ok(())
     }
 

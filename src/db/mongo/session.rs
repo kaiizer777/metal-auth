@@ -57,18 +57,8 @@ pub async fn get_session_by_token_hash(
 ) -> Result<Option<Session>, AppError> {
     let filter = doc! { "token_hash": token_hash };
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
-    // Fence as in users: tx-scoped `$inc version`; plain read without a
-    // session; absent session returns None (no upsert).
-    let options = FindOneAndUpdateOptions::builder()
-        .return_document(ReturnDocument::After)
-        .build();
     let res = match session.as_deref_mut() {
-        Some(s) => {
-            coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
-                .with_options(options)
-                .session(s)
-                .await
-        }
+        Some(s) => coll.find_one(filter).session(s).await,
         None => coll.find_one(filter).await,
     };
 
@@ -254,8 +244,18 @@ pub async fn get_session_locked(
         "user_id": bson::Uuid::from(user_id),
     };
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
+    // Fence as in users: tx-scoped `$inc version`; plain read without a
+    // session; absent session returns None (no upsert).
+    let options = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
     let res = match session.as_deref_mut() {
-        Some(s) => coll.find_one(filter).session(s).await,
+        Some(s) => {
+            coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
+                .with_options(options)
+                .session(s)
+                .await
+        }
         None => coll.find_one(filter).await,
     };
 

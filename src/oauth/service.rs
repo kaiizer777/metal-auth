@@ -461,10 +461,12 @@ impl OAuthService {
         Ok(user_info)
     }
 
-    /// Applies a link intent: the session check and the identity insert share
-    /// one transaction holding the session row lock, so a revocation commits
-    /// either before the check (link rejected) or after the insert (link
-    /// stands). All reads stay pre-commit: no `Err` after write.
+    /// Applies a link intent: the user fence, session check, and identity
+    /// insert share one transaction, so a revocation commits either before
+    /// the check (link rejected) or after the insert (link stands). The
+    /// user fence (row lock on Postgres/MySQL, shared user-doc `$inc` on
+    /// Mongo) is taken first, matching the revoke path's lock order. All
+    /// reads stay pre-commit: no `Err` after write.
     async fn handle_link_intent(
         &self,
         ctx: &CallbackContext<'_>,
@@ -497,9 +499,24 @@ impl OAuthService {
                 let this = self;
                 let mut tx = store.begin().await?;
 
+                // Fence the user first (user -> session lock order): revoke
+                // fences the same user before deleting the session, so the
+                // two transactions serialize on the user row/doc. On retry
+                // after a committed revocation this succeeds on the new
+                // version and the session check below fails closed.
+                if tx
+                    .users()
+                    .get_password_hash_locked(link_user_id)
+                    .await?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::OAuthStateInvalid);
+                }
+
                 // The initiating session must still be live. A logout, revoke-all, or
-                // account deletion in flight blocks the link; the row lock serializes
-                // this check with revocation. Fail closed pre-commit.
+                // account deletion in flight blocks the link; the user fence above
+                // serializes this check with revocation. Fail closed pre-commit.
                 let session_live = this
                     .session_is_live(&mut *tx, link_user_id, session_hash.as_deref())
                     .await?;

@@ -42,6 +42,7 @@ pub trait SessionStore: Send + Sync {
         csrf_token: Option<&str>,
         absolute_expires_at: DateTime<Utc>,
     ) -> Result<Session, AppError>;
+    /// Plain read by token hash; takes no fence or lock on any backend.
     async fn get_session_by_token_hash(
         &self,
         token_hash: &str,

@@ -277,6 +277,51 @@ pub async fn run_outbox_worker(
     run_outbox_worker_until(store, sender, timeout, config, notify, shutdown).await;
 }
 
+/// Runs every log-only maintenance reap; one failure never blocks the rest
+/// or delivery. Failed rows reuse `sent_retention` (age from `created_at`).
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+async fn run_outbox_maintenance(
+    store: &dyn DatabaseStore,
+    config: &OutboxWorkerConfig,
+    startup: bool,
+) {
+    let phase = if startup { " on startup" } else { "" };
+    if startup {
+        if let Err(e) = store
+            .outbox()
+            .recover_stale_processing(config.lease_duration)
+            .await
+        {
+            error!(err = %e, "failed to recover stale outbox processing records{phase}");
+        }
+    }
+    if let Err(e) = store.sessions().delete_expired_sessions().await {
+        error!(err = %e, "failed to delete expired sessions{phase}");
+    }
+    if let Err(e) = store.tokens().delete_expired_verification_tokens().await {
+        error!(err = %e, "failed to delete expired verification tokens{phase}");
+    }
+    if let Err(e) = store
+        .outbox()
+        .cleanup_sent_outbox(config.sent_retention)
+        .await
+    {
+        error!(err = %e, "failed to cleanup sent outbox records{phase}");
+    }
+    if let Err(e) = store
+        .outbox()
+        .cleanup_failed_outbox(config.sent_retention)
+        .await
+    {
+        error!(err = %e, "failed to cleanup failed outbox records{phase}");
+    }
+    // Same `expires_at <= NOW()` predicate as the retired pool-typed
+    // `prune_expired_challenges`, routed through each backend's `TotpStore`.
+    if let Err(e) = store.totp().prune_expired_two_factor_tokens().await {
+        error!(err = %e, "failed to prune expired two-factor challenge tokens{phase}");
+    }
+}
+
 /// Same as [`run_outbox_worker`], but each loop iteration also watches
 /// `shutdown`: sending any value (or dropping the sender) breaks the loop
 /// after the in-flight drain completes, so no claimed message is abandoned.
@@ -289,25 +334,7 @@ pub async fn run_outbox_worker_until(
     notify: Arc<tokio::sync::Notify>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    if let Err(e) = store
-        .outbox()
-        .recover_stale_processing(config.lease_duration)
-        .await
-    {
-        error!(err = %e, "failed to recover stale outbox processing records on startup");
-    }
-    if let Err(e) = store
-        .outbox()
-        .cleanup_sent_outbox(config.sent_retention)
-        .await
-    {
-        error!(err = %e, "failed to cleanup sent outbox records on startup");
-    }
-    // Same `expires_at <= NOW()` predicate as the retired pool-typed
-    // `prune_expired_challenges`, routed through each backend's `TotpStore`.
-    if let Err(e) = store.totp().prune_expired_two_factor_tokens().await {
-        error!(err = %e, "failed to prune expired two-factor challenge tokens on startup");
-    }
+    run_outbox_maintenance(&*store, &config, true).await;
 
     // Drain existing pending records immediately on startup before sleeping
     drain_outbox_batches(store.outbox(), &sender, timeout, &config, &shutdown).await;
@@ -322,16 +349,7 @@ pub async fn run_outbox_worker_until(
         }
 
         drain_outbox_batches(store.outbox(), &sender, timeout, &config, &shutdown).await;
-        if let Err(e) = store
-            .outbox()
-            .cleanup_sent_outbox(config.sent_retention)
-            .await
-        {
-            error!(err = %e, "failed to cleanup sent outbox records");
-        }
-        if let Err(e) = store.totp().prune_expired_two_factor_tokens().await {
-            error!(err = %e, "failed to prune expired two-factor challenge tokens");
-        }
+        run_outbox_maintenance(&*store, &config, false).await;
     }
 }
 
@@ -482,6 +500,17 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             let before = rows.len();
             rows.retain(|r| r.status != crate::db::models::OUTBOX_STATUS_SENT);
+            Ok((before - rows.len()) as u64)
+        }
+
+        async fn cleanup_failed_outbox(&self, retention: Duration) -> Result<u64, AppError> {
+            let cutoff =
+                Utc::now() - ChronoDuration::from_std(retention).unwrap_or(ChronoDuration::days(7));
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|r| {
+                !(r.status == crate::db::models::OUTBOX_STATUS_FAILED && r.created_at < cutoff)
+            });
             Ok((before - rows.len()) as u64)
         }
 

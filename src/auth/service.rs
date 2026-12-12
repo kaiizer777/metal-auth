@@ -73,6 +73,8 @@ pub struct AuthServiceImpl {
     dispatcher: Arc<EmailDispatcher>,
     // Test-only proof of dummy reset-work invocation; never in Debug/logs/responses.
     dummy_reset_count: AtomicUsize,
+    // Test-only proof of dummy reset-work rollback completion; never in Debug/logs/responses.
+    dummy_reset_completed_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -101,6 +103,7 @@ impl AuthServiceImpl {
             dummy_hash,
             dispatcher,
             dummy_reset_count: AtomicUsize::new(0),
+            dummy_reset_completed_count: AtomicUsize::new(0),
         })
     }
 
@@ -256,6 +259,8 @@ impl AuthServiceImpl {
             .await?;
 
             tx.rollback().await?;
+            self.dummy_reset_completed_count
+                .fetch_add(1, Ordering::SeqCst);
             Ok::<(), sqlx::Error>(())
         }
         .await;
@@ -1383,6 +1388,10 @@ mod tests {
         // Unregistered: dummy work runs once, nothing persists or sends.
         let ghost_email = format!("ghost_{}@example.com", Uuid::new_v4());
         let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
         ctx.service
             .request_password_reset(&ghost_email)
             .await
@@ -1391,6 +1400,14 @@ mod tests {
             ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
             1,
             "unregistered reset must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "unregistered reset must complete the equalising work once"
         );
         assert_eq!(
             ctx.sender.reset_calls.lock().unwrap().len(),
@@ -1411,6 +1428,10 @@ mod tests {
 
         // Mixed-case unregistered request equalises identically.
         let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
         ctx.service
             .request_password_reset(&ghost_email.to_uppercase())
             .await
@@ -1419,6 +1440,14 @@ mod tests {
             ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
             1,
             "mixed-case unregistered reset must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "mixed-case unregistered reset must complete the equalising work once"
         );
 
         // Registered: no dummy work, exactly one token and one dispatch.
@@ -1436,6 +1465,10 @@ mod tests {
         let user_id: Uuid = row.get("id");
 
         let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
         ctx.service.request_password_reset(&email).await.unwrap();
         ctx.await_delivery(
             "registered reset email must be dispatched",
@@ -1446,6 +1479,14 @@ mod tests {
             ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
             0,
             "registered reset must not run dummy work"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            0,
+            "registered reset must not complete dummy work"
         );
         let token_row =
             sqlx::query("SELECT COUNT(*) AS cnt FROM password_reset_tokens WHERE user_id = $1")

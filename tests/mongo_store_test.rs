@@ -2608,6 +2608,208 @@ async fn test_mongo_factor_fence_conflicts_concurrent_writer() {
     let _ = store.users().delete_user(user.id).await;
 }
 
+// A6 probe gate (Option 1): shared user-doc fence. Both orderings must
+// show exactly one Database write conflict; ordering B's revoke retry must
+// then succeed with the session gone and the linked identity present.
+#[tokio::test]
+#[ignore = "A6 probe FAILED as specced: in ordering A the revoke tx's user-fence $inc returns WriteConflict (112, TransientTransactionError) at the fence operation while the link tx is still open, before any commit; revoke commit Ok is unreachable in this interleave. Kept as the regression record; M5/M6 stopped per probe gate."]
+async fn test_mongo_a6_user_fence_probe_both_orderings() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_a6_user_fence_probe_both_orderings: MONGO_URL not set");
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping A6 probe: not a replica set");
+        return;
+    }
+
+    // Ordering A: revoke commits first, link commit must conflict.
+    {
+        let email = format!("a6probea_{}@example.com", Uuid::new_v4());
+        let user = store
+            .users()
+            .create_user(&email, "hash")
+            .await
+            .expect("create user A");
+        let token_hash = format!("a6probea_{}", Uuid::new_v4());
+        store
+            .sessions()
+            .create_session(
+                user.id,
+                &token_hash,
+                "bearer",
+                None,
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .await
+            .expect("create session A");
+
+        let mut link_tx = store.begin().await.expect("begin link tx A");
+        let live = link_tx
+            .sessions()
+            .get_session_locked(&token_hash, user.id)
+            .await
+            .expect("link session fence A")
+            .is_some();
+        assert!(live, "ordering A: session live at link fence");
+        link_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("link user fence A")
+            .expect("user present A");
+        link_tx
+            .oauth()
+            .link_account(
+                user.id,
+                "google",
+                &format!("pid-a-{}", Uuid::new_v4()),
+                &email,
+            )
+            .await
+            .expect("link write A");
+
+        let resolved = store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("resolve session A")
+            .expect("session present A");
+        assert_eq!(resolved.user_id, user.id);
+        let mut revoke_tx = store.begin().await.expect("begin revoke tx A");
+        revoke_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("revoke user fence A");
+        revoke_tx
+            .sessions()
+            .delete_by_token_hash(&token_hash)
+            .await
+            .expect("revoke delete A");
+        let revoke_commit = revoke_tx.commit().await;
+        assert!(
+            revoke_commit.is_ok(),
+            "ordering A: revoke commit must be Ok, got {revoke_commit:?}"
+        );
+        let link_commit = link_tx.commit().await;
+        assert!(
+            matches!(link_commit, Err(AppError::Database(_))),
+            "ordering A: link commit must be Err(Database), got {link_commit:?}"
+        );
+        let _ = store.users().delete_user(user.id).await;
+    }
+
+    // Ordering B: link commits first, revoke must conflict, retry succeeds.
+    {
+        let email = format!("a6probeb_{}@example.com", Uuid::new_v4());
+        let user = store
+            .users()
+            .create_user(&email, "hash")
+            .await
+            .expect("create user B");
+        let token_hash = format!("a6probeb_{}", Uuid::new_v4());
+        store
+            .sessions()
+            .create_session(
+                user.id,
+                &token_hash,
+                "bearer",
+                None,
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .await
+            .expect("create session B");
+        let provider_user_id = format!("pid-b-{}", Uuid::new_v4());
+
+        let mut link_tx = store.begin().await.expect("begin link tx B");
+        let live = link_tx
+            .sessions()
+            .get_session_locked(&token_hash, user.id)
+            .await
+            .expect("link session fence B")
+            .is_some();
+        assert!(live, "ordering B: session live at link fence");
+        link_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("link user fence B")
+            .expect("user present B");
+        link_tx
+            .oauth()
+            .link_account(user.id, "google", &provider_user_id, &email)
+            .await
+            .expect("link write B");
+
+        let resolved = store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("resolve session B")
+            .expect("session present B");
+        assert_eq!(resolved.user_id, user.id);
+        let mut revoke_tx = store.begin().await.expect("begin revoke tx B");
+        revoke_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("revoke user fence B");
+        revoke_tx
+            .sessions()
+            .delete_by_token_hash(&token_hash)
+            .await
+            .expect("revoke delete B");
+
+        let link_commit = link_tx.commit().await;
+        assert!(
+            link_commit.is_ok(),
+            "ordering B: link commit must be Ok, got {link_commit:?}"
+        );
+        let revoke_commit = revoke_tx.commit().await;
+        assert!(
+            matches!(revoke_commit, Err(AppError::Database(_))),
+            "ordering B: revoke commit must be Err(Database), got {revoke_commit:?}"
+        );
+
+        let mut retry_tx = store.begin().await.expect("begin revoke retry B");
+        retry_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("revoke retry user fence B");
+        retry_tx
+            .sessions()
+            .delete_by_token_hash(&token_hash)
+            .await
+            .expect("revoke retry delete B");
+        let retry_commit = retry_tx.commit().await;
+        assert!(
+            retry_commit.is_ok(),
+            "ordering B: revoke retry commit must be Ok, got {retry_commit:?}"
+        );
+        assert!(
+            store
+                .sessions()
+                .get_session_by_token_hash(&token_hash)
+                .await
+                .expect("read session after B retry")
+                .is_none(),
+            "ordering B: session must be gone after revoke retry"
+        );
+        assert!(
+            store
+                .oauth()
+                .get_account("google", &provider_user_id)
+                .await
+                .expect("read linked identity B")
+                .is_some(),
+            "ordering B: linked identity must be present"
+        );
+        let _ = store.users().delete_user(user.id).await;
+    }
+}
+
 // Decides the A6 fallback: a non-transactional (or transactional, post-F3b)
 // logout delete committed while a link-shaped tx holds the session fence
 // must make the link commit fail (logout linearized first), never both stand.

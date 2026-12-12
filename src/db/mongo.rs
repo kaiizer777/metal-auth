@@ -23,8 +23,8 @@ use crate::{
             User, VerificationToken,
         },
         store::{
-            DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore,
-            UserStore,
+            DatabaseStore, OAuthStore, OutboxStore, RateHitOutcome, SessionStore, SharedStateStore,
+            StoreTx, TokenStore, TotpStore, UserStore,
         },
     },
     error::AppError,
@@ -40,6 +40,7 @@ pub mod oauth;
 pub mod outbox;
 #[allow(clippy::needless_option_as_deref)]
 pub mod session;
+pub mod shared;
 #[allow(clippy::needless_option_as_deref)]
 pub mod totp;
 
@@ -647,6 +648,68 @@ impl TotpStore for MongoStore {
 }
 
 #[async_trait]
+impl SharedStateStore for MongoStore {
+    async fn record_rate_hit(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Result<RateHitOutcome, AppError> {
+        let db = self.db.clone();
+        let key = key.to_owned();
+        bounded(async move {
+            shared::record_rate_hit(&db, &key, now, window, max_attempts, cooldown, max_entries)
+                .await
+        })
+        .await
+    }
+
+    async fn pop_rate_attempt(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+        window: Duration,
+    ) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let key = key.to_owned();
+        bounded(async move { shared::pop_rate_attempt(&db, &key, now, window).await }).await
+    }
+
+    async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let key = key.to_owned();
+        bounded(async move { shared::reset_rate_key(&db, &key).await }).await
+    }
+
+    async fn remaining_cooldown(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<u64>, AppError> {
+        let db = self.db.clone();
+        let key = key.to_owned();
+        bounded(async move { shared::remaining_cooldown(&db, &key, now).await }).await
+    }
+
+    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
+        let db = self.db.clone();
+        bounded(async move { shared::prune_expired(&db, now).await }).await
+    }
+
+    async fn claim_oauth_state(
+        &self,
+        token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        bounded(async move { shared::claim_oauth_state(&db, token_hash, expires_at).await }).await
+    }
+}
+
+#[async_trait]
 impl DatabaseStore for MongoStore {
     fn backend(&self) -> DatabaseBackend {
         DatabaseBackend::Mongodb
@@ -674,6 +737,10 @@ impl DatabaseStore for MongoStore {
 
     fn totp(&self) -> &dyn TotpStore {
         self
+    }
+
+    fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+        Arc::new(self.clone())
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {

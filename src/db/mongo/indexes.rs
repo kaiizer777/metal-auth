@@ -1,7 +1,7 @@
 //! Idempotent index initialization for MongoDB collections.
 //!
 //! Enforces uniqueness constraints (including case-insensitive collation for emails),
-//! TTL background reaper indexes, and fast lookup compound indexes across all 9 collections.
+//! TTL background reaper indexes, and fast lookup compound indexes across all 11 collections.
 
 use std::time::Duration;
 
@@ -22,8 +22,10 @@ pub const OAUTH_ACCOUNTS_COLLECTION: &str = "oauth_accounts";
 pub const TOTP_SECRETS_COLLECTION: &str = "totp_secrets";
 pub const TOTP_USED_CODES_COLLECTION: &str = "totp_used_codes";
 pub const TWO_FACTOR_TOKENS_COLLECTION: &str = "two_factor_tokens";
+pub const RATE_LIMIT_WINDOWS_COLLECTION: &str = "rate_limit_windows";
+pub const CONSUMED_OAUTH_STATES_COLLECTION: &str = "consumed_oauth_states";
 
-/// Ensures all necessary indexes across all 9 collections exist idempotently.
+/// Ensures all necessary indexes across all 11 collections exist idempotently.
 pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
     // 1. users: unique email with case-insensitive secondary collation
     let email_collation = Collation::builder()
@@ -261,6 +263,49 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
     ];
     db.collection::<bson::Document>(TWO_FACTOR_TOKENS_COLLECTION)
         .create_indexes(two_factor_indexes)
+        .await
+        .map_err(AppError::from)?;
+
+    // 10. rate_limit_windows: TTL index on expires_at (keyed by _id)
+    let window_indexes = vec![
+        IndexModel::builder()
+            .keys(doc! { "expires_at": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_rate_limit_windows_ttl".to_string())
+                    .expire_after(Duration::ZERO)
+                    .build(),
+            )
+            .build(),
+    ];
+    db.collection::<bson::Document>(RATE_LIMIT_WINDOWS_COLLECTION)
+        .create_indexes(window_indexes)
+        .await
+        .map_err(AppError::from)?;
+
+    // 11. consumed_oauth_states: unique token_hash and TTL index
+    let consumed_indexes = vec![
+        IndexModel::builder()
+            .keys(doc! { "token_hash": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_consumed_oauth_states_token_hash_unique".to_string())
+                    .unique(true)
+                    .build(),
+            )
+            .build(),
+        IndexModel::builder()
+            .keys(doc! { "expires_at": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_consumed_oauth_states_ttl".to_string())
+                    .expire_after(Duration::ZERO)
+                    .build(),
+            )
+            .build(),
+    ];
+    db.collection::<bson::Document>(CONSUMED_OAUTH_STATES_COLLECTION)
+        .create_indexes(consumed_indexes)
         .await
         .map_err(AppError::from)?;
 

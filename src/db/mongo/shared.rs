@@ -1,0 +1,396 @@
+//! MongoDB implementation of [`SharedStateStore`].
+
+use std::time::Duration;
+
+use bson::{Binary, DateTime as BsonDateTime, doc};
+use chrono::{DateTime, Utc};
+use mongodb::Database;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    db::{
+        mongo::{
+            indexes::{CONSUMED_OAUTH_STATES_COLLECTION, RATE_LIMIT_WINDOWS_COLLECTION},
+            is_duplicate_key_error,
+        },
+        store::{
+            RateHitKind, RateHitOutcome, evaluate_rate_window, rate_row_expires_at,
+            remaining_cooldown_secs,
+        },
+    },
+    error::{AppError, DbError},
+};
+
+/// Window document keyed by the rate-limit key string as its `_id`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitWindowDoc {
+    #[serde(rename = "_id")]
+    pub key: String,
+    pub attempts: Vec<BsonDateTime>,
+    pub locked_until: Option<BsonDateTime>,
+    pub expires_at: BsonDateTime,
+    pub version: i64,
+}
+
+impl std::fmt::Debug for RateLimitWindowDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateLimitWindowDoc")
+            .field("key", &"[redacted]")
+            .field("attempts", &self.attempts)
+            .field("locked_until", &self.locked_until)
+            .field("expires_at", &self.expires_at)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+
+/// Single-use OAuth state claim document.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedOAuthStateDoc {
+    #[serde(rename = "_id", default = "bson::Uuid::new")]
+    pub id: bson::Uuid,
+    pub token_hash: Binary,
+    pub expires_at: BsonDateTime,
+}
+
+impl std::fmt::Debug for ConsumedOAuthStateDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumedOAuthStateDoc")
+            .field("id", &self.id)
+            .field("token_hash", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+const MAX_WRITE_ATTEMPTS: u32 = 5;
+
+fn stored_state_error() -> AppError {
+    AppError::Database(DbError::new("invalid stored shared state"))
+}
+
+fn contention_error() -> AppError {
+    AppError::DatabaseUnavailable(DbError::new(
+        "shared state version conflict: retry budget exhausted",
+    ))
+}
+
+// BSON datetimes truncate to milliseconds; the contract never depends on
+// sub-millisecond precision, so attempts and instants convert through it.
+fn micros_to_bson(micros: i64) -> Result<BsonDateTime, AppError> {
+    let dt = DateTime::from_timestamp_micros(micros).ok_or_else(stored_state_error)?;
+    Ok(BsonDateTime::from_chrono(dt))
+}
+
+fn bson_to_micros(dt: BsonDateTime) -> i64 {
+    // BSON datetimes are millisecond-precision, so this is exact.
+    dt.to_chrono().timestamp_micros()
+}
+
+fn now_micros(now: DateTime<Utc>) -> i64 {
+    now.timestamp_micros()
+}
+
+fn encode_attempts(attempts: &[i64]) -> Result<Vec<BsonDateTime>, AppError> {
+    attempts
+        .iter()
+        .map(|&micros| micros_to_bson(micros))
+        .collect()
+}
+
+fn decode_attempts(attempts: &[BsonDateTime]) -> Vec<i64> {
+    attempts.iter().copied().map(bson_to_micros).collect()
+}
+
+fn encode_locked_until(locked_until: Option<i64>) -> Result<Option<BsonDateTime>, AppError> {
+    locked_until.map(micros_to_bson).transpose()
+}
+
+fn hash_binary(token_hash: &[u8; 32]) -> Binary {
+    Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: token_hash.to_vec(),
+    }
+}
+
+fn outcome(kind: RateHitKind, newly_inserted: bool) -> RateHitOutcome {
+    match kind {
+        RateHitKind::Admitted => RateHitOutcome::Admitted { newly_inserted },
+        RateHitKind::Exceeded(secs) => RateHitOutcome::Exceeded {
+            retry_after_secs: secs,
+            newly_inserted,
+        },
+        RateHitKind::Lockout(secs) => RateHitOutcome::Lockout {
+            retry_after_secs: secs,
+            newly_inserted,
+        },
+    }
+}
+
+fn next_version(version: i64) -> Result<i64, AppError> {
+    version.checked_add(1).ok_or_else(contention_error)
+}
+
+async fn find_window(db: &Database, key: &str) -> Result<Option<RateLimitWindowDoc>, AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    coll.find_one(doc! { "_id": key })
+        .await
+        .map_err(AppError::from)
+}
+
+async fn delete_expired_windows(db: &Database, now: DateTime<Utc>) -> Result<u64, AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    let res = coll
+        .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })
+        .await
+        .map_err(AppError::from)?;
+    Ok(res.deleted_count)
+}
+
+pub async fn record_rate_hit(
+    db: &Database,
+    key: &str,
+    now: DateTime<Utc>,
+    window: Duration,
+    max_attempts: u32,
+    cooldown: Option<Duration>,
+    max_entries: usize,
+) -> Result<RateHitOutcome, AppError> {
+    let now_us = now_micros(now);
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        match find_window(db, key).await? {
+            Some(existing) => {
+                let stored_attempts = decode_attempts(&existing.attempts);
+                let stored_locked = existing.locked_until.map(bson_to_micros);
+                let eval = evaluate_rate_window(
+                    &stored_attempts,
+                    stored_locked,
+                    now_us,
+                    window,
+                    max_attempts,
+                    cooldown,
+                );
+                let eval_outcome = outcome(eval.kind, false);
+                let update = doc! {
+                    "$set": {
+                        "attempts": encode_attempts(&eval.attempts)?,
+                        "locked_until": encode_locked_until(eval.locked_until)?,
+                        "expires_at": micros_to_bson(eval.expires_at)?,
+                        "version": next_version(existing.version)?,
+                    }
+                };
+                let filter = doc! { "_id": key, "version": existing.version };
+                let res = coll
+                    .update_one(filter, update)
+                    .await
+                    .map_err(AppError::from)?;
+                if res.matched_count == 1 {
+                    return Ok(eval_outcome);
+                }
+                // Version miss: another writer won; re-read and retry.
+            }
+            None => {
+                // New key: prune expired rows, then refuse at capacity
+                // with nothing written for this key.
+                delete_expired_windows(db, now).await?;
+                let count = coll
+                    .count_documents(doc! {})
+                    .await
+                    .map_err(AppError::from)?;
+                if i128::from(count) >= i128::try_from(max_entries).unwrap_or(i128::MAX) {
+                    return Ok(RateHitOutcome::CapacityExhausted);
+                }
+
+                let eval = evaluate_rate_window(&[], None, now_us, window, max_attempts, cooldown);
+                let eval_outcome = outcome(eval.kind, true);
+                let new_doc = RateLimitWindowDoc {
+                    key: key.to_owned(),
+                    attempts: encode_attempts(&eval.attempts)?,
+                    locked_until: encode_locked_until(eval.locked_until)?,
+                    expires_at: micros_to_bson(eval.expires_at)?,
+                    version: 0,
+                };
+                match coll.insert_one(&new_doc).await {
+                    Ok(_) => return Ok(eval_outcome),
+                    Err(err) if is_duplicate_key_error(&err) => {
+                        // Concurrent insert won; re-read and retry.
+                    }
+                    Err(err) => return Err(AppError::from(err)),
+                }
+            }
+        }
+    }
+
+    Err(contention_error())
+}
+
+pub async fn pop_rate_attempt(
+    db: &Database,
+    key: &str,
+    now: DateTime<Utc>,
+    window: Duration,
+) -> Result<(), AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        let Some(existing) = find_window(db, key).await? else {
+            return Ok(());
+        };
+        let mut attempts = decode_attempts(&existing.attempts);
+        attempts.pop();
+        let locked_until = existing.locked_until.map(bson_to_micros);
+        let expires_at = rate_row_expires_at(&attempts, locked_until, now_micros(now), window);
+        let update = doc! {
+            "$set": {
+                "attempts": encode_attempts(&attempts)?,
+                "expires_at": micros_to_bson(expires_at)?,
+                "version": next_version(existing.version)?,
+            }
+        };
+        let filter = doc! { "_id": key, "version": existing.version };
+        let res = coll
+            .update_one(filter, update)
+            .await
+            .map_err(AppError::from)?;
+        if res.matched_count == 1 {
+            return Ok(());
+        }
+        // Version miss: another writer won; re-read and retry.
+    }
+
+    Err(contention_error())
+}
+
+pub async fn reset_rate_key(db: &Database, key: &str) -> Result<(), AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    coll.delete_one(doc! { "_id": key })
+        .await
+        .map_err(AppError::from)?;
+    Ok(())
+}
+
+pub async fn remaining_cooldown(
+    db: &Database,
+    key: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<u64>, AppError> {
+    let Some(existing) = find_window(db, key).await? else {
+        return Ok(None);
+    };
+    let locked_until = existing.locked_until.map(bson_to_micros);
+    Ok(remaining_cooldown_secs(locked_until, now_micros(now)))
+}
+
+pub async fn prune_expired(db: &Database, now: DateTime<Utc>) -> Result<u64, AppError> {
+    let windows = delete_expired_windows(db, now).await?;
+    let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
+    let res = coll
+        .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })
+        .await
+        .map_err(AppError::from)?;
+    Ok(windows + res.deleted_count)
+}
+
+pub async fn claim_oauth_state(
+    db: &Database,
+    token_hash: [u8; 32],
+    expires_at: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
+    let new_doc = ConsumedOAuthStateDoc {
+        id: bson::Uuid::new(),
+        token_hash: hash_binary(&token_hash),
+        expires_at: BsonDateTime::from_chrono(expires_at),
+    };
+    match coll.insert_one(&new_doc).await {
+        Ok(_) => return Ok(true),
+        Err(err) if is_duplicate_key_error(&err) => {}
+        Err(err) => return Err(AppError::from(err)),
+    }
+
+    // Duplicate: refresh only an expired claim, atomically fenced on the
+    // stored expiry, so exactly one concurrent caller can win the refresh.
+    let filter = doc! {
+        "token_hash": hash_binary(&token_hash),
+        "expires_at": { "$lte": BsonDateTime::from_chrono(Utc::now()) },
+    };
+    let update = doc! {
+        "$set": { "expires_at": BsonDateTime::from_chrono(expires_at) }
+    };
+    let res = coll
+        .update_one(filter, update)
+        .await
+        .map_err(AppError::from)?;
+    if res.matched_count == 1 {
+        return Ok(true);
+    }
+
+    // The expired document may have been pruned between the failed insert
+    // and the refresh; retry the insert once in that case only.
+    let existing = coll
+        .find_one(doc! { "token_hash": hash_binary(&token_hash) })
+        .await
+        .map_err(AppError::from)?;
+    if existing.is_some() {
+        return Ok(false);
+    }
+    match coll.insert_one(&new_doc).await {
+        Ok(_) => Ok(true),
+        Err(err) if is_duplicate_key_error(&err) => Ok(false),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bson_datetimes_truncate_attempts_to_milliseconds() {
+        let micros = 1_700_000_000_123_456;
+        let stored = micros_to_bson(micros).unwrap();
+        assert_eq!(bson_to_micros(stored), 1_700_000_000_123_000);
+    }
+
+    #[test]
+    fn attempts_round_trip_at_millisecond_precision() {
+        let attempts = vec![1_700_000_000_123_000, 1_700_000_005_000_000];
+        let encoded = encode_attempts(&attempts).unwrap();
+        assert_eq!(decode_attempts(&encoded), attempts);
+    }
+
+    #[test]
+    fn window_doc_is_keyed_by_key_string_with_version_zero() {
+        let doc = RateLimitWindowDoc {
+            key: "login:alice@example.com".to_owned(),
+            attempts: encode_attempts(&[1_700_000_000_000_000]).unwrap(),
+            locked_until: None,
+            expires_at: micros_to_bson(1_700_000_060_000_000).unwrap(),
+            version: 0,
+        };
+        let bson_doc = bson::to_document(&doc).unwrap();
+        assert_eq!(bson_doc.get_str("_id").unwrap(), "login:alice@example.com");
+        assert!(!bson_doc.contains_key("key"));
+        assert_eq!(bson_doc.get_i64("version").unwrap(), 0);
+        let roundtrip: RateLimitWindowDoc = bson::from_document(bson_doc).unwrap();
+        assert_eq!(roundtrip, doc);
+    }
+
+    #[test]
+    fn claim_doc_binary_hash_round_trips_and_debug_redacts() {
+        let doc = ConsumedOAuthStateDoc {
+            id: bson::Uuid::new(),
+            token_hash: hash_binary(&[7u8; 32]),
+            expires_at: micros_to_bson(1_700_000_060_000_000).unwrap(),
+        };
+        assert_eq!(doc.token_hash.subtype, bson::spec::BinarySubtype::Generic);
+        assert_eq!(doc.token_hash.bytes, [7u8; 32].to_vec());
+        let debug = format!("{doc:?}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+        let bson_doc = bson::to_document(&doc).unwrap();
+        let roundtrip: ConsumedOAuthStateDoc = bson::from_document(bson_doc).unwrap();
+        assert_eq!(roundtrip, doc);
+    }
+}

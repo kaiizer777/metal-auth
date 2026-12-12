@@ -492,7 +492,13 @@ impl DatabaseStore for MySqlStore {
 /// Transaction boundary wrapper for MySQL.
 pub struct MySqlTx {
     tx: Arc<Mutex<Option<Transaction<'static, MySql>>>>,
+    /// Names recorded before `GET_LOCK` is awaited, so a cancelled
+    /// acquisition still shows up for the drop-release pass. Membership
+    /// alone does not prove ownership.
     totp_locks: Arc<Mutex<Vec<String>>>,
+    /// Names whose `GET_LOCK` returned 1 on this transaction. Only these
+    /// may short-circuit a repeat acquisition as already held.
+    totp_locks_confirmed: Arc<Mutex<Vec<String>>>,
     active: AtomicBool,
 }
 
@@ -501,6 +507,7 @@ impl MySqlTx {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
             totp_locks: Arc::new(Mutex::new(Vec::new())),
+            totp_locks_confirmed: Arc::new(Mutex::new(Vec::new())),
             active: AtomicBool::new(true),
         }
     }
@@ -520,7 +527,27 @@ impl MySqlTx {
                 .map_err(AppError::from)?;
         }
         self.totp_locks.lock().await.clear();
+        self.totp_locks_confirmed.lock().await.clear();
         Ok(())
+    }
+}
+
+/// Whether a lock name may short-circuit, must be acquired, or proves a
+/// cancelled acquisition whose outcome is unknown to this transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum LockAcquire {
+    Confirmed,
+    Fresh,
+    PendingCancelled,
+}
+
+fn lock_acquire_decision(confirmed: bool, pending: bool) -> LockAcquire {
+    if confirmed {
+        LockAcquire::Confirmed
+    } else if pending {
+        LockAcquire::PendingCancelled
+    } else {
+        LockAcquire::Fresh
     }
 }
 
@@ -1058,11 +1085,25 @@ impl StoreTx for MySqlTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         {
+            let confirmed = self.totp_locks_confirmed.lock().await.contains(&name);
             let mut held = self.totp_locks.lock().await;
-            if held.contains(&name) {
-                // Session-scoped GET_LOCK is reentrant; one hold mirrors the
-                // Postgres transaction lock taken for the same key.
-                return Ok(());
+            match lock_acquire_decision(confirmed, held.contains(&name)) {
+                LockAcquire::Confirmed => {
+                    // Session-scoped GET_LOCK is reentrant; one hold mirrors the
+                    // Postgres transaction lock taken for the same key.
+                    return Ok(());
+                }
+                LockAcquire::PendingCancelled => {
+                    // A previous acquisition on this transaction was cancelled
+                    // in flight: the name is recorded for cleanup but ownership
+                    // was never confirmed, and another session may still hold
+                    // the lock. Reject reuse instead of falsely succeeding;
+                    // the caller must roll this transaction back.
+                    return Err(AppError::Database(crate::db::DbError::new(
+                        "per-user TOTP lock acquisition was cancelled; transaction must be rolled back",
+                    )));
+                }
+                LockAcquire::Fresh => {}
             }
             // Record before awaiting GET_LOCK: cancelling that await drops
             // this future before the cleanup below can run, and Drop must
@@ -1087,6 +1128,7 @@ impl StoreTx for MySqlTx {
                 ))),
             };
         }
+        self.totp_locks_confirmed.lock().await.push(name);
         Ok(())
     }
 
@@ -1235,5 +1277,26 @@ mod tests {
     #[test]
     fn contended_lock_list_releases_conservatively() {
         assert!(drop_release_pending(true, None));
+    }
+
+    #[test]
+    fn confirmed_lock_short_circuits_reacquisition() {
+        assert_eq!(lock_acquire_decision(true, true), LockAcquire::Confirmed);
+        assert_eq!(lock_acquire_decision(true, false), LockAcquire::Confirmed);
+    }
+
+    #[test]
+    fn pending_unconfirmed_lock_rejects_reuse() {
+        // Recorded for cleanup but never confirmed: another transaction may
+        // still hold the lock, so a retry must not report success.
+        assert_eq!(
+            lock_acquire_decision(false, true),
+            LockAcquire::PendingCancelled
+        );
+    }
+
+    #[test]
+    fn unrecorded_lock_acquires_fresh() {
+        assert_eq!(lock_acquire_decision(false, false), LockAcquire::Fresh);
     }
 }

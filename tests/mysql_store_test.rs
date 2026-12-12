@@ -921,6 +921,61 @@ async fn test_mysql_concurrency_gap_lock_totp_enrollment() {
 }
 
 #[tokio::test]
+async fn test_mysql_enrollment_and_login_gate_do_not_deadlock() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!(
+            "skipping test_mysql_enrollment_and_login_gate_do_not_deadlock: MYSQL_URL not set"
+        );
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    let email = format!("lockorder_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    // Pending factor: the repeat-enrollment path this lock order guards.
+    store
+        .totp()
+        .upsert_secret(user.id, &[1, 2, 3], serde_json::json!(["bc1"]))
+        .await
+        .expect("seed pending secret");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let store_clone = store.clone();
+        let user_id = user.id;
+        handles.push(tokio::spawn(async move {
+            store_clone
+                .totp()
+                .upsert_secret(user_id, &[4, 5, 6], serde_json::json!(["bc2"]))
+                .await
+                .map(|_| ())
+        }));
+    }
+    for _ in 0..8 {
+        let store_clone = store.clone();
+        let user_id = user.id;
+        handles.push(tokio::spawn(async move {
+            let mut tx = store_clone.begin().await?;
+            // Login order: share-lock the factor, then lock the user row.
+            tx.totp().is_totp_enabled_locked(user_id).await?;
+            tx.users().get_password_hash_locked(user_id).await?;
+            tx.rollback().await
+        }));
+    }
+
+    for handle in handles {
+        match handle.await.expect("task panicked") {
+            Ok(()) => {}
+            Err(metal_auth::AppError::TotpAlreadyEnabled) => {}
+            Err(other) => panic!("enrollment/login pair must not deadlock or error: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_mysql_dropped_tx_releases_totp_lock() {
     let Some(pool) = get_test_mysql_pool().await else {
         eprintln!("skipping test_mysql_dropped_tx_releases_totp_lock: MYSQL_URL not set");

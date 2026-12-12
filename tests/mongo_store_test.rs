@@ -81,6 +81,18 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
     Some(store)
 }
 
+fn mongo_test_config(db_name: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.database_url = format!("mongodb://127.0.0.1:27017/{db_name}");
+    cfg.backend = DatabaseBackend::Mongodb;
+    cfg.mongo = Some(MongoConfig {
+        database_name: db_name.into(),
+        allow_non_transactional_standalone: false,
+    });
+    debug_assert!(cfg.validate().is_ok());
+    cfg
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tier 1: Unit Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -443,7 +455,7 @@ async fn test_mongo_standalone_no_opt_in_invalidate_by_hash_falls_back_to_delete
 
     let session_service = metal_auth::SessionService::new(
         std::sync::Arc::new(store.clone()) as std::sync::Arc<dyn metal_auth::DatabaseStore>,
-        std::sync::Arc::new(Config::default()),
+        std::sync::Arc::new(mongo_test_config(&db_name)),
     );
     session_service
         .invalidate_by_hash(&token_hash)
@@ -2897,14 +2909,15 @@ impl metal_auth::OAuthProvider for A6MockProvider {
 
 fn a6_session_service(store: &MongoStore) -> metal_auth::SessionService {
     let store_arc: Arc<dyn DatabaseStore> = Arc::new(store.clone());
-    metal_auth::SessionService::new(store_arc, Arc::new(Config::default()))
+    let cfg = mongo_test_config(store.db().name());
+    metal_auth::SessionService::new(store_arc, Arc::new(cfg))
 }
 
 fn a6_oauth_service(
     store: &MongoStore,
     user_info: metal_auth::UserInfo,
 ) -> metal_auth::OAuthService {
-    let mut cfg = Config::default();
+    let mut cfg = mongo_test_config(store.db().name());
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg);
     let store_arc: Arc<dyn DatabaseStore> = Arc::new(store.clone());

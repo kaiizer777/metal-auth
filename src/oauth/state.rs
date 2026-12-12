@@ -408,10 +408,11 @@ impl OAuthStateManager {
             .await
         {
             Ok(claimed) => claimed,
-            Err(_) => {
+            Err(e) => {
                 tracing::warn!(
                     event = "oauth_state_store_unavailable",
                     provider = payload.provider_id.as_str(),
+                    error = %e,
                 );
                 return Err(AppError::OAuthStateInvalid);
             }

@@ -189,10 +189,11 @@ impl RateLimiter {
         key.split(':').next().unwrap_or("")
     }
 
-    fn store_unavailable(key: &str) -> RateLimitRejection {
+    fn store_unavailable(key: &str, error: &AppError) -> RateLimitRejection {
         tracing::warn!(
             event = "rate_limiter_store_unavailable",
             key_prefix = Self::key_prefix(key),
+            error = %error,
         );
         RateLimitRejection::StoreUnavailable
     }
@@ -211,8 +212,11 @@ impl RateLimiter {
             .await
         {
             Ok(outcome) => outcome,
-            Err(_) => {
-                return (KeyAdmission::Existing, Err(Self::store_unavailable(key)));
+            Err(e) => {
+                return (
+                    KeyAdmission::Existing,
+                    Err(Self::store_unavailable(key, &e)),
+                );
             }
         };
 
@@ -489,10 +493,11 @@ impl RateLimiter {
                         .pop_rate_attempt(first_key, Utc::now(), self.config.window())
                         .await
                 };
-                if rollback.is_err() {
+                if let Err(e) = rollback {
                     tracing::warn!(
                         event = "rate_limiter_rollback_failed",
                         key_prefix = Self::key_prefix(first_key),
+                        error = %e,
                     );
                 }
             }
@@ -546,8 +551,11 @@ impl RateLimiter {
                     Ok(deleted) => {
                         tracing::debug!(event = "rate_limiter_cleanup", deleted,);
                     }
-                    Err(_) => {
-                        tracing::warn!(event = "rate_limiter_cleanup_failed",);
+                    Err(e) => {
+                        tracing::warn!(
+                            event = "rate_limiter_cleanup_failed",
+                            error = %e,
+                        );
                     }
                 }
                 tokio::task::yield_now().await;

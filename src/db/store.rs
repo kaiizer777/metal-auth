@@ -226,7 +226,8 @@ pub enum RateHitOutcome {
         /// Whether this call newly inserted the key row.
         newly_inserted: bool,
     },
-    /// New key rejected because the store is at capacity; nothing recorded.
+    /// New key rejected because no evictable row exists at capacity
+    /// (every row is locked, or `max_entries == 0`); nothing recorded.
     CapacityExhausted,
 }
 
@@ -238,6 +239,12 @@ pub enum RateHitOutcome {
 #[async_trait]
 pub trait SharedStateStore: Send + Sync {
     /// Record one attempt under `key` at `now` and evaluate the window.
+    ///
+    /// New-key path: prune expired rows first, then while over
+    /// `max_entries` evict the unlocked row with smallest `expires_at`
+    /// (tie-break smallest key), excluding the incoming key. Locked rows
+    /// are never evicted. `CapacityExhausted` only when no evictable row
+    /// exists or `max_entries == 0`. Existing keys are exempt from capacity.
     async fn record_rate_hit(
         &self,
         key: &str,
@@ -489,8 +496,22 @@ impl SharedStateStore for InMemorySharedStateStore {
         if newly_inserted {
             // Prune-before-count: expired rows must not consume capacity.
             state.windows.retain(|_, row| row.expires_at > now_us);
-            if state.windows.len() >= max_entries {
+            if max_entries == 0 {
                 return Ok(RateHitOutcome::CapacityExhausted);
+            }
+            while state.windows.len() >= max_entries {
+                let victim = state
+                    .windows
+                    .iter()
+                    .filter(|(k, row)| row.locked_until.is_none() && k.as_str() != key)
+                    .min_by(|(ka, a), (kb, b)| {
+                        a.expires_at.cmp(&b.expires_at).then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone());
+                let Some(victim) = victim else {
+                    return Ok(RateHitOutcome::CapacityExhausted);
+                };
+                state.windows.remove(&victim);
             }
         }
 
@@ -860,20 +881,127 @@ mod shared_state_tests {
                 newly_inserted: true
             }
         );
-        // Now full with live "b": new key rejected, existing key still evaluated.
+        // Live unlocked "b" is evictable: "c" is admitted, evicting "b".
+        // "c" expiry is later, so re-hitting "b" evicts "c" and "b"
+        // restarts as newly inserted (its counter was lost).
         assert_eq!(
             store
                 .record_rate_hit("c", at(3012), window, 5, None, 1)
                 .await
                 .unwrap(),
-            RateHitOutcome::CapacityExhausted
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(
+            store
+                .record_rate_hit("b", at(3013), window, 1, None, 1)
+                .await
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        // Existing key still evaluated at full capacity.
+        assert!(matches!(
+            store
+                .record_rate_hit("b", at(3014), window, 1, None, 1)
+                .await
+                .unwrap(),
+            RateHitOutcome::Exceeded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_capacity_evicts_soonest_expiring_unlocked_only() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(60);
+        // "early" expires soonest, "late" later, "locked" never evictable.
+        store
+            .record_rate_hit("early", at(4000), Duration::from_secs(10), 5, None, 3)
+            .await
+            .unwrap();
+        store
+            .record_rate_hit("late", at(4000), window, 5, None, 3)
+            .await
+            .unwrap();
+        // Seed lockout on "locked": max 0 with cooldown locks on first hit.
+        store
+            .record_rate_hit(
+                "locked",
+                at(4000),
+                window,
+                0,
+                Some(Duration::from_secs(300)),
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .record_rate_hit("new", at(4001), window, 5, None, 3)
+                .await
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        // "early" was evicted: re-hit is newly inserted (evicting "late",
+        // next soonest unlocked), while "locked" survives the flood.
+        assert_eq!(
+            store
+                .record_rate_hit("early", at(4002), window, 5, None, 3)
+                .await
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
         );
         assert!(matches!(
             store
-                .record_rate_hit("b", at(3012), window, 5, None, 1)
+                .record_rate_hit("locked", at(4003), window, 5, None, 3)
                 .await
                 .unwrap(),
-            RateHitOutcome::Admitted { .. }
+            RateHitOutcome::Lockout { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_capacity_all_locked_and_zero_cap_exhaust() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(60);
+        store
+            .record_rate_hit(
+                "locked",
+                at(5000),
+                window,
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .record_rate_hit("new", at(5001), window, 5, None, 1)
+                .await
+                .unwrap(),
+            RateHitOutcome::CapacityExhausted
+        );
+        assert_eq!(
+            store
+                .record_rate_hit("zero", at(5001), window, 5, None, 0)
+                .await
+                .unwrap(),
+            RateHitOutcome::CapacityExhausted
+        );
+        // Locked row survived both attempts.
+        assert!(matches!(
+            store
+                .record_rate_hit("locked", at(5002), window, 5, None, 1)
+                .await
+                .unwrap(),
+            RateHitOutcome::Lockout { .. }
         ));
     }
 

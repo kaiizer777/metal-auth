@@ -246,6 +246,7 @@ where
         id,
         user_id,
         token_hash: token_hash.to_vec(),
+        credential_hash: Some(credential_hash.to_string()),
         expires_at,
     })
 }
@@ -256,7 +257,7 @@ pub async fn consume_two_factor_token(
 ) -> Result<Option<TwoFactorToken>, AppError> {
     let row = sqlx::query_as::<MySql, TwoFactorToken>(
         r#"
-        SELECT id, user_id, token_hash, expires_at
+        SELECT id, user_id, token_hash, credential_hash, expires_at
         FROM two_factor_tokens
         WHERE token_hash = ?
         FOR UPDATE

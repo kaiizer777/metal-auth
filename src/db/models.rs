@@ -294,6 +294,9 @@ pub struct TwoFactorToken {
     pub id: Uuid,
     pub user_id: Uuid,
     pub token_hash: Vec<u8>,
+    /// Hash of the credential presented at issuance. `None` only for
+    /// legacy Mongo docs predating the field; PG/MySQL rows are always `Some`.
+    pub credential_hash: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -304,6 +307,10 @@ impl std::fmt::Debug for TwoFactorToken {
             .field("id", &self.id)
             .field("user_id", &self.user_id)
             .field("token_hash", &"[redacted]")
+            .field(
+                "credential_hash",
+                &self.credential_hash.as_ref().map(|_| "[redacted]"),
+            )
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -453,11 +460,21 @@ mod tests {
             id: Uuid::new_v4(),
             user_id: user.id,
             token_hash: vec![0x66, 0x77],
+            credential_hash: Some("credential-secret".to_string()),
             expires_at: now,
         };
         let rendered_two_factor = format!("{two_factor:?}");
         assert!(!rendered_two_factor.contains("[102, 119]"));
+        assert!(!rendered_two_factor.contains("credential-secret"));
         assert!(rendered_two_factor.contains("token_hash: \"[redacted]\""));
+        assert!(rendered_two_factor.contains("credential_hash: Some(\"[redacted]\")"));
+
+        let legacy_two_factor = TwoFactorToken {
+            credential_hash: None,
+            ..two_factor.clone()
+        };
+        assert_eq!(legacy_two_factor.credential_hash, None);
+        assert!(format!("{legacy_two_factor:?}").contains("credential_hash: None"));
     }
 
     #[test]

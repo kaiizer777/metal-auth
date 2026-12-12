@@ -510,6 +510,7 @@ impl From<TwoFactorTokenDoc> for TwoFactorToken {
             id: doc.id.into(),
             user_id: doc.user_id.into(),
             token_hash: doc.token_hash.bytes,
+            credential_hash: doc.credential_hash,
             expires_at: doc.expires_at.to_chrono(),
         }
     }
@@ -524,7 +525,7 @@ impl From<&TwoFactorToken> for TwoFactorTokenDoc {
                 subtype: bson::spec::BinarySubtype::Generic,
                 bytes: t.token_hash.clone(),
             },
-            credential_hash: None,
+            credential_hash: t.credential_hash.clone(),
             expires_at: bson::DateTime::from_chrono(t.expires_at),
         }
     }

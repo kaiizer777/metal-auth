@@ -82,6 +82,8 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
 }
 
 fn mongo_test_config(db_name: &str) -> Config {
+    // Full literal: Config::default() is postgres-backed and panics on its
+    // own debug_assert in mongodb-only builds, so it must not appear here.
     let cfg = Config {
         database_url: format!("mongodb://127.0.0.1:27017/{db_name}"),
         backend: DatabaseBackend::Mongodb,
@@ -89,7 +91,27 @@ fn mongo_test_config(db_name: &str) -> Config {
             database_name: db_name.into(),
             allow_non_transactional_standalone: false,
         }),
-        ..Default::default()
+        port: 3000,
+        allowed_origins: vec![],
+        allowed_methods: vec![],
+        allowed_headers: vec![],
+        max_connections: 30,
+        min_connections: 5,
+        base_url: "https://example.com".into(),
+        email_dispatch_timeout: Duration::from_secs(5),
+        async_email_dispatch: true,
+        outbox_poll_interval: Duration::from_millis(50),
+        outbox_batch_size: 50,
+        outbox_max_retries: 5,
+        outbox_initial_backoff: Duration::from_secs(1),
+        outbox_max_backoff: Duration::from_secs(300),
+        outbox_sent_retention: Duration::from_secs(86400),
+        session: metal_auth::SessionConfig::default(),
+        rate_limit: metal_auth::RateLimitConfig::default(),
+        oauth: metal_auth::OAuthConfig::default(),
+        totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     debug_assert!(cfg.validate().is_ok());
     cfg

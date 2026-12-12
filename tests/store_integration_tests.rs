@@ -4,13 +4,19 @@ use std::time::Duration;
 
 use chrono::Utc;
 use common::setup_test_app;
-use metal_auth::{DatabaseBackend, DatabaseStore, RateHitOutcome};
+use metal_auth::{
+    DatabaseBackend, DatabaseStore, OAuthConfig, OAuthStateManager, RateHitOutcome,
+    RateLimitConfig, RateLimiter, SharedStateStore,
+};
 use sha2::Digest;
 use uuid::Uuid;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Generic Store Contract Assertion Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Serializes the two helpers that prune the whole shared-state table.
+static SHARED_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
     let email = format!("store_user_{}@example.com", Uuid::new_v4());
@@ -636,6 +642,7 @@ async fn assert_totp_upsert_enabled_row_rejected(store: &dyn DatabaseStore) {
 }
 
 async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
+    let _guard = SHARED_STATE_LOCK.lock().await;
     let suffix = Uuid::new_v4();
     let key = |name: &str| format!("shared_{suffix}_{name}");
     let base = Utc::now();
@@ -887,6 +894,157 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
     }
 }
 
+async fn assert_shared_state_cross_instance(
+    store_a: &dyn DatabaseStore,
+    store_b: &dyn DatabaseStore,
+) {
+    let _guard = SHARED_STATE_LOCK.lock().await;
+    let suffix = Uuid::new_v4();
+    let shared_a: std::sync::Arc<dyn SharedStateStore> = store_a.shared_state_store();
+    let shared_b: std::sync::Arc<dyn SharedStateStore> = store_b.shared_state_store();
+    let window = Duration::from_secs(60);
+
+    // (1) Budget sharing: spend through store A's limiter, store B rejects.
+    let config = RateLimitConfig {
+        enabled: true,
+        max_attempts: 2,
+        window_secs: 60,
+        login_cooldown_secs: 60,
+    };
+    let limiter_a = RateLimiter::with_config(config.clone(), shared_a.clone());
+    let limiter_b = RateLimiter::with_config(config, shared_b.clone());
+    let budget_key = format!("xinst_{suffix}_budget");
+    assert!(limiter_a.allow(&budget_key, 2, window).await);
+    assert!(limiter_a.allow(&budget_key, 2, window).await);
+    assert!(
+        !limiter_b.allow(&budget_key, 2, window).await,
+        "store B must see store A's spend"
+    );
+    limiter_b
+        .reset(&budget_key)
+        .await
+        .expect("reset budget key via B");
+    assert!(limiter_b.allow(&budget_key, 2, window).await);
+    limiter_b
+        .reset(&budget_key)
+        .await
+        .expect("reset budget key cleanup");
+
+    // (2) OAuth single-use across instances.
+    let oauth_cfg = OAuthConfig {
+        state_secret: "01234567890123456789012345678901".to_string(),
+        ..Default::default()
+    };
+    let mgr_a = OAuthStateManager::new(&oauth_cfg, false, shared_a.clone());
+    let mgr_b = OAuthStateManager::new(&oauth_cfg, false, shared_b.clone());
+    let (token, set_cookie) = mgr_a
+        .create_state("google", "verifier", None)
+        .expect("create state");
+    mgr_a
+        .validate(&set_cookie, &token, "google")
+        .await
+        .expect("first validate claims the state");
+    let replay_err = mgr_b
+        .validate(&set_cookie, &token, "google")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        replay_err,
+        metal_auth::AppError::OAuthStateInvalid
+    ));
+    assert!(!format!("{replay_err}").contains(&token));
+    assert!(!format!("{replay_err:?}").contains(&token));
+
+    // (3) Concurrent claim: exactly one winner across both handles.
+    let claim_hash: [u8; 32] =
+        sha2::Sha256::digest(format!("xinst_claim_{suffix}").as_bytes()).into();
+    let claim_expiry = Utc::now() + Duration::from_secs(3600);
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let shared = if i % 2 == 0 {
+            shared_a.clone()
+        } else {
+            shared_b.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            shared
+                .claim_oauth_state(claim_hash, claim_expiry)
+                .await
+                .expect("concurrent claim")
+        }));
+    }
+    let mut wins = 0u32;
+    for handle in handles {
+        if handle.await.expect("claim task") {
+            wins += 1;
+        }
+    }
+    assert_eq!(wins, 1, "exactly one concurrent claim may win");
+
+    // (4) Capacity and prune sanity across instances (synthetic times).
+    shared_a
+        .prune_expired(Utc::now() + chrono::Duration::days(365))
+        .await
+        .expect("clear shared rows");
+    let base = Utc::now();
+    let at = |secs: i64| base + chrono::Duration::seconds(secs);
+    let expired_key = format!("xinst_{suffix}_expired");
+    let cap1_key = format!("xinst_{suffix}_cap1");
+    let cap2_key = format!("xinst_{suffix}_cap2");
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&expired_key, at(0), Duration::from_secs(10), 5, None, 100)
+            .await
+            .expect("record expired row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert!(
+        shared_b
+            .prune_expired(at(11))
+            .await
+            .expect("cross-instance prune")
+            >= 1
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&cap1_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record cap1 at cap=1 after prune"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&cap2_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record cap2 over capacity"),
+        RateHitOutcome::CapacityExhausted
+    );
+    assert!(
+        shared_a
+            .prune_expired(at(22))
+            .await
+            .expect("prune expired cap1")
+            >= 1
+    );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&cap2_key, at(22), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record cap2 after prune admits"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    for key in [&expired_key, &cap1_key, &cap2_key] {
+        let _ = shared_a.reset_rate_key(key).await;
+    }
+}
+
 async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
     let email = format!("store_ci_{}@example.com", Uuid::new_v4());
     let user = store
@@ -1113,6 +1271,21 @@ async fn test_store_shared_state_lifecycle() {
     assert_shared_state_lifecycle(app.state.store().as_ref()).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_store_shared_state_cross_instance() {
+    let app = setup_test_app().await.expect("test app initialization");
+    let store_a = app.state.store();
+    let url = app.state.config.database_url.clone();
+    let pool_b = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .min_connections(1)
+        .connect(&url)
+        .await
+        .expect("second postgres pool");
+    let store_b = metal_auth::PostgresStore::new(pool_b);
+    assert_shared_state_cross_instance(store_a.as_ref(), &store_b).await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // MySQL Store Contract Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1232,6 +1405,23 @@ mod mysql_contract_tests {
             return;
         };
         assert_get_user_by_email_case_insensitive(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mysql_shared_state_cross_instance() {
+        let Some(store_a) = get_mysql_store().await else {
+            eprintln!(
+                "skipping test_mysql_shared_state_cross_instance: MYSQL_DATABASE_URL not set"
+            );
+            return;
+        };
+        let Some(store_b) = get_mysql_store().await else {
+            eprintln!(
+                "skipping test_mysql_shared_state_cross_instance: MYSQL_DATABASE_URL not set"
+            );
+            return;
+        };
+        assert_shared_state_cross_instance(&store_a, &store_b).await;
     }
 }
 
@@ -1381,6 +1571,44 @@ mod mongo_contract_tests {
             return;
         };
         assert_get_user_by_email_case_insensitive(&fixture.store).await;
+        fixture.teardown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mongo_shared_state_cross_instance() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping test_mongo_shared_state_cross_instance: MONGODB_URI not set");
+            return;
+        };
+        let url = std::env::var("MONGODB_URI")
+            .or_else(|_| std::env::var("MONGODB_URL"))
+            .or_else(|_| std::env::var("MONGO_URL"))
+            .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
+        let db_name = fixture
+            .guard
+            .database_name()
+            .expect("mongo fixture database name");
+        let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let mut client_options = mongodb::options::ClientOptions::parse(&url)
+            .await
+            .expect("mongo cross-instance: connect failed");
+        client_options.connect_timeout = Some(Duration::from_secs(3));
+        client_options.server_selection_timeout = Some(Duration::from_secs(3));
+        let client_b = mongodb::Client::with_options(client_options)
+            .expect("mongo cross-instance: client build failed");
+        let db_b = client_b.database(&db_name);
+        metal_auth::db::mongo::indexes::ensure_indexes(&db_b)
+            .await
+            .expect("mongo cross-instance: ensure indexes");
+        let store_b = metal_auth::MongoStore::new(
+            client_b,
+            &db_name,
+            fixture.store.is_replica_set(),
+            allow_standalone,
+        );
+        assert_shared_state_cross_instance(&fixture.store, &store_b).await;
         fixture.teardown().await;
     }
 }

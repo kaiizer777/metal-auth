@@ -4,6 +4,8 @@
 //! Deterministic interleaving: complete the credential check, commit a reset,
 //! then attempt session creation. Pre-fix this leaves a live session behind.
 
+mod common;
+
 use std::sync::Arc;
 
 use axum::{
@@ -29,6 +31,7 @@ async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
             panic!("DATABASE_URL must be set: DB-backed tests require a live database")
         }
     };
+    let url = common::unique_test_database_url(&url).await;
     let pool = metal_auth::db::init_pool_with_options(
         &url,
         metal_auth::db::DbPoolOptions {

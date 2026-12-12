@@ -115,6 +115,7 @@ async fn setup_oauth_test_app(
         session_service.clone(),
         Arc::clone(&app.state.totp_service),
         providers,
+        app.state.store().shared_state_store(),
     ));
 
     app.state.config = cfg;

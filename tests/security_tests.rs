@@ -43,7 +43,13 @@ fn create_test_router() -> axum::Router {
         outbox_max_backoff: std::time::Duration::from_secs(300),
         outbox_sent_retention: std::time::Duration::from_secs(7 * 24 * 3600),
         session: metal_auth::SessionConfig::default(),
-        rate_limit: metal_auth::RateLimitConfig::default(),
+        // Lazy pool: no live store behind this router, and these cases
+        // assert validation/error semantics, not limiting. The
+        // DB-backed limiter would fail closed with 429 first.
+        rate_limit: metal_auth::RateLimitConfig {
+            enabled: false,
+            ..metal_auth::RateLimitConfig::default()
+        },
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
@@ -85,7 +91,12 @@ fn create_failing_db_router() -> axum::Router {
         outbox_max_backoff: std::time::Duration::from_secs(300),
         outbox_sent_retention: std::time::Duration::from_secs(7 * 24 * 3600),
         session: metal_auth::SessionConfig::default(),
-        rate_limit: metal_auth::RateLimitConfig::default(),
+        // Disabled so requests reach the failing DB and surface its
+        // error shape; the fail-closed limiter would mask it with 429.
+        rate_limit: metal_auth::RateLimitConfig {
+            enabled: false,
+            ..metal_auth::RateLimitConfig::default()
+        },
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
@@ -121,6 +132,7 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
         }
         Err(e) => panic!("invalid DATABASE_URL environment variable: {e}"),
     };
+    let url = common::unique_test_database_url(&url).await;
     // Runs the embedded migrations, so a bare Postgres (CI service container) is enough.
     let pool = metal_auth::db::init_pool_with_options(
         &url,
@@ -2705,8 +2717,12 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
     // Warmup both paths to stabilise Argon2 state and OS scheduler.
     for i in 0..WARMUP {
         let ip_wrong = format!("198.51.100.{}", i * 2 + 1);
-        ctx.state.rate_limiter.reset_account(&email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_wrong}"));
+        ctx.state.rate_limiter.reset_account(&email).await.unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_wrong}"))
+            .await
+            .unwrap();
         let req = json_request_with_ip(
             Method::POST,
             "/auth/login",
@@ -2716,8 +2732,16 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
         let _ = ctx.router.clone().oneshot(req).await.unwrap();
 
         let ip_unknown = format!("198.51.100.{}", i * 2 + 2);
-        ctx.state.rate_limiter.reset_account(&unknown_email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_unknown}"));
+        ctx.state
+            .rate_limiter
+            .reset_account(&unknown_email)
+            .await
+            .unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_unknown}"))
+            .await
+            .unwrap();
         let req = json_request_with_ip(
             Method::POST,
             "/auth/login",
@@ -2733,8 +2757,12 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
 
     for i in 0..MEASURED {
         let ip_wrong = format!("198.51.100.{}", (WARMUP + i) * 2 + 1);
-        ctx.state.rate_limiter.reset_account(&email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_wrong}"));
+        ctx.state.rate_limiter.reset_account(&email).await.unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_wrong}"))
+            .await
+            .unwrap();
         let t = std::time::Instant::now();
         let req = json_request_with_ip(
             Method::POST,
@@ -2747,8 +2775,16 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         let ip_unknown = format!("198.51.100.{}", (WARMUP + i) * 2 + 2);
-        ctx.state.rate_limiter.reset_account(&unknown_email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_unknown}"));
+        ctx.state
+            .rate_limiter
+            .reset_account(&unknown_email)
+            .await
+            .unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_unknown}"))
+            .await
+            .unwrap();
         let t = std::time::Instant::now();
         let req = json_request_with_ip(
             Method::POST,

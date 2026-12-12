@@ -94,6 +94,7 @@ fn create_test_oauth_service(
         session_service,
         Arc::clone(&app.state.totp_service),
         providers,
+        app.state.store().shared_state_store(),
     )
 }
 

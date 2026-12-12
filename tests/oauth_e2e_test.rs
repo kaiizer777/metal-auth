@@ -98,6 +98,7 @@ async fn setup_app_with_providers(providers: HashMap<String, Arc<dyn OAuthProvid
         Arc::clone(&session_service),
         Arc::clone(&app.state.totp_service),
         providers,
+        app.state.store().shared_state_store(),
     ));
     app.state.config = cfg;
     app.state.session_service = session_service;

@@ -183,7 +183,45 @@ async fn forwarded_header_is_ignored_until_a_proxy_hop_is_trusted() {
     };
     assert_eq!(cfg.trust_proxy_hops, 0);
 
-    let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+    // The shared bucket lives in the DB-backed store, so this case needs
+    // a real pool on its own database (fresh budget per run).
+    let admin_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set: DB-backed tests require a live database");
+    let db_name = format!(
+        "metal_auth_test_envcfg_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect admin pool");
+    // Safe: db_name is built from a fixed prefix and a UUID hex suffix.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE \"{db_name}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("create per-test database");
+    admin.close().await;
+    let test_url = {
+        let base = admin_url
+            .split(['?', '#'])
+            .next()
+            .expect("DATABASE_URL authority");
+        let authority_end = base.find("://").expect("DATABASE_URL scheme") + 3;
+        let slash = base[authority_end..]
+            .find('/')
+            .map(|i| authority_end + i)
+            .unwrap_or(base.len());
+        format!("{}/{db_name}", &base[..slash])
+    };
+    let pool = metal_auth::db::init_pool(&Config {
+        database_url: test_url,
+        ..Config::default()
+    })
+    .await
+    .expect("migrated per-test pool");
     let state = AppState::with_configs_and_dispatcher(pool, cfg, None).expect("valid state");
     let router = metal_auth::handler::create_router(state).expect("router");
 

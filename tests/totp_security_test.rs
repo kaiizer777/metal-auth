@@ -592,7 +592,9 @@ async fn user_budget_admits_exactly_three_attempts_then_returns_429() {
     // three, not whatever the enrollment flow left behind.
     app.state
         .rate_limiter
-        .reset(&RateLimiter::totp_user_key(user_id));
+        .reset(&RateLimiter::totp_user_key(user_id))
+        .await
+        .unwrap();
 
     for attempt in 0..3 {
         let resp = app
@@ -851,7 +853,9 @@ async fn out_of_window_response(
         // Retries are not the behaviour under test, so they must not spend the user budget.
         app.state
             .rate_limiter
-            .reset(&RateLimiter::totp_user_key(user_id));
+            .reset(&RateLimiter::totp_user_key(user_id))
+            .await
+            .unwrap();
     }
     panic!("the totp step rolled over during every out-of-window probe");
 }
@@ -1143,7 +1147,11 @@ async fn ip_budget_admits_exactly_ten_attempts_then_returns_429() {
 
     let ip = dynamic_ip();
     // No enrollment: the token fails validation, so only the IP dimension is charged.
-    app.state.rate_limiter.reset(&RateLimiter::totp_ip_key(&ip));
+    app.state
+        .rate_limiter
+        .reset(&RateLimiter::totp_ip_key(&ip))
+        .await
+        .unwrap();
 
     for attempt in 0..10 {
         // Distinct tokens per attempt: reusing one token could not tell an IP budget from a

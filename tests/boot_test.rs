@@ -35,7 +35,13 @@ fn test_config() -> Config {
         outbox_max_backoff: std::time::Duration::from_secs(300),
         outbox_sent_retention: std::time::Duration::from_secs(7 * 24 * 3600),
         session: metal_auth::SessionConfig::default(),
-        rate_limit: metal_auth::RateLimitConfig::default(),
+        // These fixtures never touch a live database (lazy pools); the
+        // DB-backed limiter would fail closed on the unreachable store.
+        // Boot/routing assertions do not exercise limiting.
+        rate_limit: metal_auth::RateLimitConfig {
+            enabled: false,
+            ..metal_auth::RateLimitConfig::default()
+        },
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),

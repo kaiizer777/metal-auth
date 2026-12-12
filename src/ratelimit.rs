@@ -1481,6 +1481,7 @@ mod tests {
         let err = limiter.check_rate_limit("k").await.unwrap_err();
         assert!(matches!(err, AppError::RateLimitExceeded));
         assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.error_code(), ErrorCode::RateLimitExceeded);
         assert!(!limiter.allow("k", 5, Duration::from_secs(60)).await);
 
         let rejections = vec![
@@ -1532,6 +1533,35 @@ mod tests {
             RateLimitRejection::StoreUnavailable.to_string(),
             "rate limiter store unavailable"
         );
+    }
+
+    // Logic-level only: two limiter objects over one fake instance share a
+    // budget. Database atomicity is proven by the cross-instance contract
+    // tests in tests/store_integration_tests.rs, never by this fake.
+    #[tokio::test]
+    async fn two_limiters_one_shared_fake_share_budget() {
+        let store = InMemorySharedStateStore::new();
+        let config = RateLimitConfig {
+            enabled: true,
+            max_attempts: 2,
+            window_secs: 60,
+            login_cooldown_secs: 60,
+        };
+        let limiter_a = RateLimiter::with_config(config.clone(), Arc::new(store.clone()));
+        let limiter_b = RateLimiter::with_config(config, Arc::new(store.clone()));
+        let key = "pair|shared";
+        let window = Duration::from_secs(60);
+
+        assert!(limiter_a.allow(key, 2, window).await);
+        assert!(limiter_a.allow(key, 2, window).await);
+        assert!(!limiter_b.allow(key, 2, window).await);
+        assert!(!limiter_a.allow(key, 2, window).await);
+
+        limiter_b
+            .reset(key)
+            .await
+            .expect("reset via second limiter");
+        assert!(limiter_b.allow(key, 2, window).await);
     }
 
     struct FailingRollbackStore {

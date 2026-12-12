@@ -894,6 +894,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_error_shape_matches_tampered_signature_and_leaks_no_token() {
+        let cfg = crate::config::OAuthConfig {
+            state_secret: "01234567890123456789012345678901".to_string(),
+            ..Default::default()
+        };
+        let store = InMemorySharedStateStore::new();
+        let mgr = OAuthStateManager::new(&cfg, false, Arc::new(store.clone()));
+        let (token, set_cookie) = mgr
+            .create_state("google", "verifier", None)
+            .expect("create");
+        let cookie_val = set_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .to_string();
+
+        store.set_inject_error(true);
+        let store_err = mgr
+            .validate(&set_cookie, &token, "google")
+            .await
+            .unwrap_err();
+
+        let mut tampered = cookie_val.clone().into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        let tampered_header = format!(
+            "{}={}",
+            mgr.cookie_name,
+            String::from_utf8(tampered).expect("ascii tamper")
+        );
+        let tamper_err = mgr
+            .validate(&tampered_header, &token, "google")
+            .await
+            .unwrap_err();
+
+        assert_eq!(format!("{store_err:?}"), format!("{tamper_err:?}"));
+        assert!(matches!(store_err, AppError::OAuthStateInvalid));
+        assert!(!format!("{store_err}").contains(&token));
+        assert!(!format!("{store_err:?}").contains(&token));
+        assert!(!format!("{store_err:?}").contains(&cookie_val));
+    }
+
+    #[tokio::test]
     async fn expired_state_is_rejected_before_any_claim() {
         let cfg = crate::config::OAuthConfig {
             state_secret: "01234567890123456789012345678901".to_string(),

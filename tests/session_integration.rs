@@ -1156,8 +1156,12 @@ async fn test_rate_limit_reset_on_success() {
     let client_ip = dynamic_ip();
 
     // Reset rate limiter counters consumed during signup/verification
-    app.state.rate_limiter.reset_account(&email);
-    app.state.rate_limiter.reset(&format!("ip:{client_ip}"));
+    app.state.rate_limiter.reset_account(&email).await.unwrap();
+    app.state
+        .rate_limiter
+        .reset(&format!("ip:{client_ip}"))
+        .await
+        .unwrap();
 
     // Fail max - 1 times, asserting each produces 401 Unauthorized
     for _ in 0..(max - 1) {
@@ -1192,7 +1196,11 @@ async fn test_rate_limit_reset_on_success() {
     assert_eq!(diff_account_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // Reset IP rate limiter to isolate account-level rate limit reset verification
-    app.state.rate_limiter.reset(&format!("ip:{client_ip}"));
+    app.state
+        .rate_limiter
+        .reset(&format!("ip:{client_ip}"))
+        .await
+        .unwrap();
 
     // Subsequent failure starts from 1, does NOT trigger 429
     let fail_resp = app
@@ -1214,7 +1222,11 @@ async fn test_account_rate_limiting_across_distinct_ips() {
 
     let (ctrl_email, ctrl_password) = create_and_verify_user(&app).await;
     let max = app.state.config.rate_limit.max_attempts;
-    app.state.rate_limiter.reset_account(&ctrl_email);
+    app.state
+        .rate_limiter
+        .reset_account(&ctrl_email)
+        .await
+        .unwrap();
 
     for _ in 0..max {
         let distinct_ip = dynamic_ip();

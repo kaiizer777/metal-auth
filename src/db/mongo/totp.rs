@@ -468,6 +468,21 @@ pub async fn record_used_code_guarded(
     window_end: chrono::DateTime<Utc>,
     prune_cutoff: chrono::DateTime<Utc>,
 ) -> Result<bool, AppError> {
+    // Gate on the server clock before any write: the prune below deletes
+    // rows, so a verifier stalled past its own window must be rejected before
+    // it removes anything. Microsecond residual vs the SQL backends'
+    // single-statement `WHERE clock < window_end`: Mongo has no conditional
+    // insert, so the check still races the insert that follows; both run in
+    // the caller's transaction and commit or roll back together.
+    let db_for_now = db.clone();
+    let now = bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
+        server_now(&db_for_now).await
+    })
+    .await?;
+    if now >= window_end {
+        return Ok(false);
+    }
+
     let prune_filter = doc! {
         "user_id": bson::Uuid::from(user_id),
         "used_at": { "$lt": BsonDateTime::from_chrono(prune_cutoff) },
@@ -478,15 +493,6 @@ pub async fn record_used_code_guarded(
         None => coll.delete_many(prune_filter).await,
     }
     .map_err(AppError::from)?;
-
-    let db_for_now = db.clone();
-    let now = bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
-        server_now(&db_for_now).await
-    })
-    .await?;
-    if now >= window_end {
-        return Ok(false);
-    }
 
     let doc = TotpUsedCodeDoc {
         id: bson::Uuid::new(),

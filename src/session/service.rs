@@ -607,6 +607,19 @@ impl SessionService {
                     return Err(AppError::SessionNotFound);
                 };
 
+                // Re-check the absolute deadline inside the transaction: the
+                // pre-tx `get_session` validation can go stale while this task
+                // waits for the row locks, and rotation must not mint from a
+                // deadline that has already passed.
+                let now = tx.now().await.map_err(|e| {
+                    tracing::error!(error = %e, "Failed to read clock for session rotation");
+                    e
+                })?;
+                if now > locked.absolute_expires_at {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::SessionExpired);
+                }
+
                 if let Err(e) = tx.sessions().delete_session(locked.id).await {
                     tracing::error!(error = %e, "Failed to delete old session during rotation");
                     let _ = tx.rollback().await;

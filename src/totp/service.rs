@@ -796,6 +796,13 @@ impl TotpService {
             .consume_two_factor_token(&token_hash)
             .await?
             .ok_or(AppError::TwoFactorTokenInvalid)?;
+        // Re-check expiry on the transaction clock: the challenge was peeked
+        // before this transaction began, so one expiring in between must not
+        // redeem.
+        let now = transaction.now().await?;
+        if record.expires_at < now {
+            return Err(AppError::TwoFactorTokenExpired);
+        }
         // A row without a credential snapshot (legacy Mongo doc) was minted against no
         // proven credential, so it cannot redeem.
         record
@@ -2324,6 +2331,35 @@ mod tests {
             ctx.service.validate_two_factor_token("not-a-token").await,
             Err(AppError::TwoFactorTokenInvalid)
         ));
+    }
+
+    #[tokio::test]
+    async fn expired_challenge_fails_closed_inside_transaction() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let user_id = create_user(&ctx, true, &fixture_password()).await;
+        let credential = credential_hash(&ctx, user_id).await;
+        let (raw, hash) = generate_token();
+        ctx.store
+            .totp()
+            .create_two_factor_token(
+                user_id,
+                &hash,
+                &credential,
+                Utc::now() - Duration::seconds(1),
+            )
+            .await
+            .expect("seed expired challenge");
+        assert!(matches!(
+            ctx.service.validate_two_factor_token(&raw).await,
+            Err(AppError::TwoFactorTokenExpired)
+        ));
+
+        let mut tx = ctx.store.begin().await.expect("begin");
+        let outcome = ctx.service.consume_two_factor_token_in(&mut *tx, &raw).await;
+        let _ = tx.rollback().await;
+        assert!(matches!(outcome, Err(AppError::TwoFactorTokenExpired)));
     }
 
     #[tokio::test]

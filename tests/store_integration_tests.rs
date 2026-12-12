@@ -679,21 +679,28 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
             newly_inserted: true
         }
     );
+    // At capacity, a new key evicts the soonest-expiring unlocked row
+    // instead of being rejected: cap_key is admitted over, then re-hit
+    // as newly inserted after other_key evicted it.
     assert_eq!(
         shared
             .record_rate_hit(&other_key, at(11), Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record over capacity"),
-        RateHitOutcome::CapacityExhausted
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
     );
-    // Capacity rejection inserted nothing; the existing key is still evaluated.
     assert_eq!(
         shared
-            .record_rate_hit(&other_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap_key, at(12), Duration::from_secs(10), 5, None, 1)
             .await
-            .expect("record over capacity again"),
-        RateHitOutcome::CapacityExhausted
+            .expect("re-hit evicted key"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
     );
+    // Existing keys are exempt from capacity and still evaluated.
     assert_eq!(
         shared
             .record_rate_hit(&cap_key, at(12), Duration::from_secs(10), 5, None, 1)
@@ -703,6 +710,92 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
             newly_inserted: false
         }
     );
+
+    // All-locked residue: with every row locked, a new key is genuinely
+    // exhausted and the locked row survives (never evicted).
+    shared
+        .prune_expired(at(31_536_000))
+        .await
+        .expect("clear rows for all-locked leg");
+    assert!(matches!(
+        shared
+            .record_rate_hit(&cap_key, at(100), window, 0, cooldown, 1)
+            .await
+            .expect("seed locked row"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    assert_eq!(
+        shared
+            .record_rate_hit(&other_key, at(101), window, 5, None, 1)
+            .await
+            .expect("record over all-locked capacity"),
+        RateHitOutcome::CapacityExhausted
+    );
+    assert!(matches!(
+        shared
+            .record_rate_hit(&cap_key, at(102), window, 5, None, 1)
+            .await
+            .expect("re-hit locked row"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    shared
+        .reset_rate_key(&cap_key)
+        .await
+        .expect("clear locked row");
+
+    // Survivor selection: the soonest-expiring unlocked row is evicted,
+    // the later-expiring row survives with its counter intact.
+    let early_key = key("early");
+    let late_key = key("late");
+    let fresh_key = key("fresh");
+    assert_eq!(
+        shared
+            .record_rate_hit(&early_key, at(200), Duration::from_secs(10), 5, None, 2)
+            .await
+            .expect("record early-expiring row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&late_key, at(201), window, 5, None, 2)
+            .await
+            .expect("record late-expiring row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&fresh_key, at(202), window, 5, None, 2)
+            .await
+            .expect("record fresh row over capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&late_key, at(203), window, 5, None, 2)
+            .await
+            .expect("re-hit surviving row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&early_key, at(204), window, 5, None, 2)
+            .await
+            .expect("re-hit evicted row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    for k in [&early_key, &late_key, &fresh_key] {
+        shared.reset_rate_key(k).await.expect("clear eviction rows");
+    }
 
     // Admit to lockout; an active lockout records nothing.
     let shared = store.shared_state_store();
@@ -1016,29 +1109,70 @@ async fn assert_shared_state_cross_instance(
             newly_inserted: true
         }
     );
+    // Over capacity through the other instance: admitted by evicting
+    // cap1, and instance B then observes cap1 as newly inserted again.
     assert_eq!(
         shared_a
             .record_rate_hit(&cap2_key, at(11), Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record cap2 over capacity"),
-        RateHitOutcome::CapacityExhausted
-    );
-    assert!(
-        shared_a
-            .prune_expired(at(22))
-            .await
-            .expect("prune expired cap1")
-            >= 1
-    );
-    assert_eq!(
-        shared_b
-            .record_rate_hit(&cap2_key, at(22), Duration::from_secs(10), 5, None, 1)
-            .await
-            .expect("record cap2 after prune admits"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&cap1_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("re-hit evicted cap1 via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&cap1_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("existing cap1 via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+
+    // All-locked residue across instances: no evictable row, so a new key
+    // exhausts and the locked row survives on the other instance too.
+    shared_a
+        .prune_expired(at(31_536_000))
+        .await
+        .expect("clear rows for all-locked leg");
+    assert!(matches!(
+        shared_b
+            .record_rate_hit(
+                &cap1_key,
+                at(100),
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .expect("seed locked row via second instance"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&cap2_key, at(101), Duration::from_secs(60), 5, None, 1)
+            .await
+            .expect("record over all-locked capacity"),
+        RateHitOutcome::CapacityExhausted
+    );
+    assert!(matches!(
+        shared_b
+            .record_rate_hit(&cap1_key, at(102), Duration::from_secs(60), 5, None, 1)
+            .await
+            .expect("re-hit locked row via second instance"),
+        RateHitOutcome::Lockout { .. }
+    ));
 
     for key in [&expired_key, &cap1_key, &cap2_key] {
         let _ = shared_a.reset_rate_key(key).await;

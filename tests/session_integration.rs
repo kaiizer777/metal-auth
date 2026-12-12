@@ -410,6 +410,7 @@ async fn test_login_rate_limited_after_max_attempts() {
         )
         .await;
 
+    // Same-IP burst: the 429 comes from the IP gate (pre-auth charge).
     assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         blocked_resp.error_code(),
@@ -1214,7 +1215,7 @@ async fn test_rate_limit_reset_on_success() {
 }
 
 #[tokio::test]
-async fn test_account_rate_limiting_across_distinct_ips() {
+async fn test_distinct_ip_failures_do_not_lock_out_victim() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
         return;
@@ -1228,27 +1229,33 @@ async fn test_account_rate_limiting_across_distinct_ips() {
         .await
         .unwrap();
 
-    for _ in 0..max {
-        let distinct_ip = dynamic_ip();
-        let resp = app
-            .post_json_with_ip(
-                "/auth/login",
-                json!({ "email": ctrl_email, "password": "WrongPassword123!" }),
-                &distinct_ip,
-            )
-            .await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // Unauthenticated failures from rotating IPs charge only the
+    // password-failure counter; they must never lock the victim out.
+    // Every failure is the same 401, for existent and nonexistent emails.
+    for email in [ctrl_email.clone(), "nobody@example.com".to_string()] {
+        for _ in 0..max {
+            let distinct_ip = dynamic_ip();
+            let resp = app
+                .post_json_with_ip(
+                    "/auth/login",
+                    json!({ "email": email, "password": "WrongPassword123!" }),
+                    &distinct_ip,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
     }
 
+    // The victim's correct login from a fresh IP succeeds (200, not 429).
     let fresh_ctrl_ip = dynamic_ip();
-    let blocked_ctrl = app
+    let ok_ctrl = app
         .post_json_with_ip(
             "/auth/login",
             json!({ "email": ctrl_email, "password": ctrl_password }),
             &fresh_ctrl_ip,
         )
         .await;
-    assert_eq!(blocked_ctrl.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(ok_ctrl.status(), StatusCode::OK);
 }
 
 #[derive(Clone, Default)]

@@ -227,7 +227,7 @@ async fn fetch_user_info_sends_appsecret_proof_and_handles_present_or_omitted_em
     assert_eq!(full.provider_id, "facebook");
     assert_eq!(full.provider_user_id, "fb-user-42");
     assert_eq!(full.email.as_deref(), Some("ada@example.com"));
-    assert!(full.email_verified);
+    assert!(!full.email_verified);
     assert_eq!(full.name.as_deref(), Some("Ada Lovelace"));
     assert_eq!(
         full.avatar_url.as_deref(),

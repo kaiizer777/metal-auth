@@ -5,9 +5,9 @@ use std::time::Duration;
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::FromRequestParts,
+    extract::{FromRequestParts, State},
     http::{Method, Request, StatusCode, header},
-    middleware::from_fn_with_state,
+    middleware::{Next, from_fn_with_state},
     routing::{get, post},
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -15,7 +15,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use metal_auth::{
-    AppState, AuthUser, Config, ErrorCode, ErrorResponse, RateLimitConfig, RateLimiter,
+    AppState, AuthUser, Config, ErrorCode, ErrorResponse, RateLimitConfig, RateLimiter, Session,
     SessionConfig, csrf_middleware, rate_limit_key, require_auth,
 };
 
@@ -91,14 +91,48 @@ fn test_csrf_app(state: AppState) -> Router {
         .with_state(state)
 }
 
+const BOUND_CSRF_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn bound_session() -> Session {
+    let now = chrono::Utc::now();
+    Session {
+        id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        token_hash: "d".repeat(64),
+        created_at: now,
+        last_active_at: now,
+        absolute_expires_at: now,
+        session_type: "cookie".to_string(),
+        csrf_token: Some(BOUND_CSRF_TOKEN.to_string()),
+    }
+}
+
+// Insert-extension layer stays outermost, mirroring `require_auth` ordering.
+fn bound_test_csrf_app(state: AppState) -> Router {
+    Router::new()
+        .route("/api/data", get(|| async { "safe_get" }))
+        .route("/api/mutate", post(|| async { "mutated" }))
+        .layer(from_fn_with_state(state.clone(), csrf_middleware))
+        .layer(from_fn_with_state(
+            bound_session(),
+            |State(session): State<Session>, mut req: Request<Body>, next: Next| async move {
+                req.extensions_mut().insert(session);
+                next.run(req).await
+            },
+        ))
+        .with_state(state)
+}
+
 #[tokio::test]
 async fn test_csrf_safe_methods_bypass_and_set_cookie() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let cookie_name = state.config.session.cookie_name.clone();
+    let app = bound_test_csrf_app(state);
 
     let req = Request::builder()
         .method(Method::GET)
         .uri("/api/data")
+        .header(header::COOKIE, format!("{cookie_name}=session_value"))
         .body(Body::empty())
         .unwrap();
 
@@ -107,7 +141,7 @@ async fn test_csrf_safe_methods_bypass_and_set_cookie() {
 
     let set_cookie = resp.headers().get(header::SET_COOKIE).expect("set-cookie");
     let cookie_str = set_cookie.to_str().unwrap();
-    assert!(cookie_str.contains("csrf_token="));
+    assert!(cookie_str.contains(&format!("csrf_token={BOUND_CSRF_TOKEN}")));
     assert!(cookie_str.contains("SameSite=Strict"));
     assert!(!cookie_str.contains("HttpOnly"));
 }
@@ -216,14 +250,17 @@ async fn test_csrf_length_mismatch_returns_403_without_panic() {
 #[tokio::test]
 async fn test_csrf_valid_match_passes_post() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let cookie_name = state.config.session.cookie_name.clone();
+    let app = bound_test_csrf_app(state);
 
-    let token = "deadbeefcafebabe0123456789abcdef";
     let req = Request::builder()
         .method(Method::POST)
         .uri("/api/mutate")
-        .header(header::COOKIE, format!("csrf_token={token}"))
-        .header("x-csrf-token", token)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+        )
+        .header("x-csrf-token", BOUND_CSRF_TOKEN)
         .body(Body::empty())
         .unwrap();
 

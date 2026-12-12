@@ -453,6 +453,11 @@ impl TokenStore for MongoStore {
         bounded(async move { auth::delete_verification_tokens_for_user(&db, None, user_id).await })
             .await
     }
+
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        let db = self.db.clone();
+        bounded(async move { auth::delete_expired_verification_tokens(&db, None).await }).await
+    }
 }
 
 #[async_trait]
@@ -516,6 +521,12 @@ impl OutboxStore for MongoStore {
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
         let db = self.db.clone();
         bounded(async move { outbox::cleanup_sent_outbox(&db, None, retention_duration).await })
+            .await
+    }
+
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        let db = self.db.clone();
+        bounded(async move { outbox::cleanup_failed_outbox(&db, None, retention_duration).await })
             .await
     }
 
@@ -1381,6 +1392,24 @@ impl TokenStore for MongoTx {
         })
         .await
     }
+
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    auth::delete_expired_verification_tokens(&db, Some(&mut *guard)).await
+                }
+                None => auth::delete_expired_verification_tokens(&db, None).await,
+            }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1522,6 +1551,24 @@ impl OutboxStore for MongoTx {
                     outbox::cleanup_sent_outbox(&db, Some(&mut *guard), retention_duration).await
                 }
                 None => outbox::cleanup_sent_outbox(&db, None, retention_duration).await,
+            }
+        })
+        .await
+    }
+
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    outbox::cleanup_failed_outbox(&db, Some(&mut *guard), retention_duration).await
+                }
+                None => outbox::cleanup_failed_outbox(&db, None, retention_duration).await,
             }
         })
         .await

@@ -12,7 +12,10 @@
 //! - reset_password deletes ALL reset tokens and pending 2FA challenges for the user
 //! - email dispatch is detached from the response path (mailer latency is never observable)
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -67,6 +70,10 @@ pub struct AuthServiceImpl {
     /// mismatch would still leak existence via timing delta.
     dummy_hash: String,
     dispatcher: Arc<EmailDispatcher>,
+    // Test-only proof of dummy reset-work invocation; never in Debug/logs/responses.
+    dummy_reset_count: AtomicUsize,
+    // Test-only proof of dummy reset-work rollback completion; never in Debug/logs/responses.
+    dummy_reset_completed_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -94,6 +101,8 @@ impl AuthServiceImpl {
             config,
             dummy_hash,
             dispatcher,
+            dummy_reset_count: AtomicUsize::new(0),
+            dummy_reset_completed_count: AtomicUsize::new(0),
         })
     }
 
@@ -208,6 +217,48 @@ impl AuthServiceImpl {
         }
     }
 
+    /// Best-effort dummy reset work for an unregistered email: mirrors the
+    /// registered transaction's lock-select, prior-token delete, and outbox
+    /// insert against a fresh random user id, then rolls back. The token
+    /// INSERT cannot mirror (FK to a nonexistent user) — the one accepted
+    /// residual delta. Failures are logged at debug and never change `Ok(())`.
+    async fn run_dummy_reset_work(
+        &self,
+        normalized_email: &str,
+        dummy_user_id: Uuid,
+        payload_json: serde_json::Value,
+    ) {
+        self.dummy_reset_count.fetch_add(1, Ordering::SeqCst);
+
+        let work = async {
+            let mut tx = self.store.begin().await?;
+
+            tx.users().get_password_hash_locked(dummy_user_id).await?;
+
+            tx.tokens()
+                .delete_user_password_reset_tokens(dummy_user_id)
+                .await?;
+
+            tx.outbox()
+                .insert_outbox(
+                    normalized_email,
+                    crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                    payload_json,
+                )
+                .await?;
+
+            tx.rollback().await?;
+            self.dummy_reset_completed_count
+                .fetch_add(1, Ordering::SeqCst);
+            Ok::<(), AppError>(())
+        }
+        .await;
+
+        if let Err(err) = work {
+            tracing::debug!(err = %err, "dummy reset work failed");
+        }
+    }
+
     /// Authenticate and return the user's `Uuid` on success.
     ///
     /// Anti-enumeration: always runs Argon2 verify even when email not found.
@@ -268,7 +319,7 @@ impl AuthServiceImpl {
                 }
 
                 if self.config.require_email_verification && !email_verified {
-                    return Err(AppError::EmailNotVerified);
+                    return Err(AppError::InvalidCredentials);
                 }
 
                 Ok(AuthenticatedLogin {
@@ -344,8 +395,9 @@ impl AuthServiceImpl {
 
     /// Initiate a password reset flow.
     ///
-    /// Anti-enumeration: always queries DB and always returns `Ok(())` regardless
-    /// of whether the email exists.
+    /// Anti-enumeration: always queries DB, always prepares the same token and
+    /// payload, and always returns `Ok(())` regardless of whether the email
+    /// exists. Unregistered requests run rolled-back dummy work instead.
     pub async fn request_password_reset(&self, email: &str) -> AppResult<()> {
         validate_email(email)?;
         let normalized_email = email.trim().to_lowercase();
@@ -357,27 +409,31 @@ impl AuthServiceImpl {
             .get_user_by_email(&normalized_email)
             .await?;
 
+        // Shared preparation for both populations; unregistered artefacts discarded.
+        let payload_user_id = maybe_user
+            .as_ref()
+            .map(|user| user.id)
+            .unwrap_or_else(Uuid::new_v4);
+        let (raw_token, token_hash) = generate_token();
+        let ttl = self.config.reset_token_ttl_secs as i64;
+        let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+
+        let url =
+            EmailDispatcher::build_reset_url(self.dispatcher.base_url().unwrap_or(""), &raw_token);
+        let payload = PasswordResetEmailPayload {
+            user_id: payload_user_id,
+            to: normalized_email.clone(),
+            token: raw_token,
+            url,
+            expires_at,
+        };
+        let payload_json = serde_json::to_value(&payload).map_err(|e| {
+            tracing::error!(err = %e, "failed to serialize password reset payload");
+            AppError::Internal
+        })?;
+
         if let Some(user) = maybe_user {
             let user_id = user.id;
-            let (raw_token, token_hash) = generate_token();
-            let ttl = self.config.reset_token_ttl_secs as i64;
-            let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
-
-            let url = EmailDispatcher::build_reset_url(
-                self.dispatcher.base_url().unwrap_or(""),
-                &raw_token,
-            );
-            let payload = PasswordResetEmailPayload {
-                user_id,
-                to: normalized_email.clone(),
-                token: raw_token,
-                url,
-                expires_at,
-            };
-            let payload_json = serde_json::to_value(&payload).map_err(|e| {
-                tracing::error!(err = %e, "failed to serialize password reset payload");
-                AppError::Internal
-            })?;
 
             let mut tx = self.store.begin().await?;
 
@@ -429,6 +485,9 @@ impl AuthServiceImpl {
             tx.commit().await?;
 
             self.dispatcher.on_outbox_committed().await;
+        } else {
+            self.run_dummy_reset_work(&normalized_email, payload_user_id, payload_json)
+                .await;
         }
 
         Ok(())
@@ -1193,11 +1252,11 @@ mod tests {
         .unwrap();
         let user_id: Uuid = row.get("id");
 
-        // Login must fail because email is unverified
+        // Correct password on unverified account: generic credential failure.
         let res = ctx.service.login(&email, password).await;
         assert!(
-            matches!(res, Err(AppError::EmailNotVerified)),
-            "login must be blocked when unverified: {:?}",
+            matches!(res, Err(AppError::InvalidCredentials)),
+            "login must fail generically when unverified: {:?}",
             res
         );
 
@@ -1211,6 +1270,78 @@ mod tests {
         // Now login succeeds
         let res = ctx.service.login(&email, password).await;
         assert_eq!(res.unwrap(), user_id);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_failures_are_indistinguishable() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        let email = format!("oracle_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let config = Arc::clone(&ctx.service.config);
+        let password_hash = hash_password(&password, &config).unwrap();
+
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, false) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let user_id: Uuid = row.get("id");
+
+        let unusable_email = format!("oauth_{}@example.com", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true)",
+        )
+        .bind(&unusable_email)
+        .bind(crate::db::models::OAUTH_UNUSABLE_PASSWORD_HASH)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+        // No proof is minted for the formerly-correct-password case.
+        let proof = ctx.service.login_with_proof(&email, &password).await;
+        assert!(matches!(proof, Err(AppError::InvalidCredentials)));
+
+        let shape = |res: &AppResult<Uuid>| match res {
+            Err(err) => (err.status_code(), err.error_code(), err.response_message()),
+            Ok(_) => panic!("login must fail: {res:?}"),
+        };
+
+        let wrong_password = fixture_password();
+        let correct_unverified = ctx.service.login(&email, &password).await;
+        let wrong = ctx.service.login(&email, &wrong_password).await;
+        let unknown = ctx
+            .service
+            .login(&format!("nobody_{}@example.com", Uuid::new_v4()), &password)
+            .await;
+        let unusable = ctx.service.login(&unusable_email, &password).await;
+
+        let expected = shape(&correct_unverified);
+        assert_eq!(shape(&wrong), expected, "wrong password must match");
+        assert_eq!(shape(&unknown), expected, "unknown email must match");
+        assert_eq!(shape(&unusable), expected, "unusable hash must match");
+        assert!(matches!(
+            &correct_unverified,
+            Err(AppError::InvalidCredentials)
+        ));
+
+        // Verified: the same correct password succeeds, padded/mixed-case too.
+        sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+            .bind(user_id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let padded = format!("  {}  ", email.to_uppercase());
+        assert_eq!(
+            ctx.service.login(&padded, &password).await.unwrap(),
+            user_id
+        );
     }
 
     #[tokio::test]
@@ -1240,6 +1371,126 @@ mod tests {
             res3.is_ok(),
             "unknown email reset request must return Ok(())"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn unregistered_reset_equalises_work_without_side_effects() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        // Unregistered: dummy work runs once, nothing persists or sends.
+        let ghost_email = format!("ghost_{}@example.com", Uuid::new_v4());
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service
+            .request_password_reset(&ghost_email)
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "unregistered reset must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "unregistered reset must complete the equalising work once"
+        );
+        assert_eq!(
+            ctx.sender.reset_calls.lock().unwrap().len(),
+            0,
+            "unregistered reset must send no mail"
+        );
+        let outbox_row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM email_outbox WHERE recipient = $1")
+                .bind(&ghost_email)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox_row.get::<i64, _>("cnt"),
+            0,
+            "dummy outbox row must be rolled back"
+        );
+
+        // Mixed-case unregistered request equalises identically.
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service
+            .request_password_reset(&ghost_email.to_uppercase())
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "mixed-case unregistered reset must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "mixed-case unregistered reset must complete the equalising work once"
+        );
+
+        // Registered: no dummy work, exactly one token and one dispatch.
+        let email = format!("real_reset_{}@example.com", Uuid::new_v4());
+        let config = Arc::clone(&ctx.service.config);
+        let password_hash = hash_password(&fixture_password(), &config).unwrap();
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let user_id: Uuid = row.get("id");
+
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service.request_password_reset(&email).await.unwrap();
+        ctx.await_delivery(
+            "registered reset email must be dispatched",
+            ctx.sender.sent.notified(),
+        )
+        .await;
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            0,
+            "registered reset must not run dummy work"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            0,
+            "registered reset must not complete dummy work"
+        );
+        let token_row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM password_reset_tokens WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(token_row.get::<i64, _>("cnt"), 1);
+        assert_eq!(ctx.sender.reset_calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

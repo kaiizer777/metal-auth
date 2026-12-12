@@ -469,6 +469,13 @@ impl TokenStore for FakeTokens {
         data.verification_tokens.retain(|t| t.user_id != user_id);
         Ok((before - data.verification_tokens.len()) as u64)
     }
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        let now = Utc::now();
+        let mut data = lock(&self.0)?;
+        let before = data.verification_tokens.len();
+        data.verification_tokens.retain(|t| t.expires_at > now);
+        Ok((before - data.verification_tokens.len()) as u64)
+    }
 }
 
 // ─── OutboxStore ─────────────────────────────────────────────────────────────
@@ -571,6 +578,15 @@ impl OutboxStore for FakeOutbox {
         let before = data.outbox.len();
         data.outbox
             .retain(|r| !(r.status == OUTBOX_STATUS_SENT && r.sent_at.is_some_and(|t| t < cutoff)));
+        Ok((before - data.outbox.len()) as u64)
+    }
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        let cutoff = Utc::now()
+            - chrono::Duration::from_std(retention_duration).unwrap_or(chrono::Duration::days(7));
+        let mut data = lock(&self.0)?;
+        let before = data.outbox.len();
+        data.outbox
+            .retain(|r| !(r.status == OUTBOX_STATUS_FAILED && r.created_at < cutoff));
         Ok((before - data.outbox.len()) as u64)
     }
     async fn recover_stale_processing(&self, _stale_duration: Duration) -> Result<u64, AppError> {

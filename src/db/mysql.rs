@@ -237,6 +237,10 @@ impl TokenStore for MySqlStore {
     async fn delete_verification_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError> {
         auth::delete_verification_tokens_for_user(&self.pool, user_id).await
     }
+
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        auth::delete_expired_verification_tokens(&self.pool).await
+    }
 }
 
 #[async_trait]
@@ -278,6 +282,10 @@ impl OutboxStore for MySqlStore {
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
         outbox::cleanup_sent_outbox(&self.pool, retention_duration).await
+    }
+
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        outbox::cleanup_failed_outbox(&self.pool, retention_duration).await
     }
 
     async fn recover_stale_processing(&self, _stale_duration: Duration) -> Result<u64, AppError> {
@@ -768,6 +776,12 @@ impl TokenStore for MySqlTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_verification_tokens_for_user(&mut **tx, user_id).await
     }
+
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::delete_expired_verification_tokens(&mut **tx).await
+    }
 }
 
 #[async_trait]
@@ -821,6 +835,12 @@ impl OutboxStore for MySqlTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         outbox::cleanup_sent_outbox(&mut **tx, retention_duration).await
+    }
+
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        outbox::cleanup_failed_outbox(&mut **tx, retention_duration).await
     }
 
     async fn recover_stale_processing(&self, _stale_duration: Duration) -> Result<u64, AppError> {

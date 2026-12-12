@@ -2357,7 +2357,10 @@ mod tests {
         ));
 
         let mut tx = ctx.store.begin().await.expect("begin");
-        let outcome = ctx.service.consume_two_factor_token_in(&mut *tx, &raw).await;
+        let outcome = ctx
+            .service
+            .consume_two_factor_token_in(&mut *tx, &raw)
+            .await;
         let _ = tx.rollback().await;
         assert!(matches!(outcome, Err(AppError::TwoFactorTokenExpired)));
     }

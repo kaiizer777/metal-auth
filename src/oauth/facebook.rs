@@ -296,8 +296,9 @@ impl OAuthProvider for FacebookProvider {
         }
 
         let email = profile.email.filter(|e| !e.trim().is_empty());
-        // Graph API /me has no email_verified field and only returns the primary verified email.
-        let email_verified = email.is_some();
+        // Graph /me publishes no email-verification assertion, so a present
+        // email is never treated as verified.
+        let email_verified = false;
         let name = profile.name.filter(|n| !n.trim().is_empty());
         let avatar_url = profile
             .picture
@@ -733,7 +734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_user_info_returns_verified_profile_and_avatar() {
+    async fn fetch_user_info_returns_unverified_profile_and_avatar() {
         use wiremock::matchers::{header, method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -776,12 +777,49 @@ mod tests {
         assert_eq!(info.provider_id, "facebook");
         assert_eq!(info.provider_user_id, "102243214567890");
         assert_eq!(info.email.as_deref(), Some("ada@example.com"));
-        assert!(info.email_verified);
+        assert!(!info.email_verified);
         assert_eq!(info.name.as_deref(), Some("Ada Lovelace"));
         assert_eq!(
             info.avatar_url.as_deref(),
             Some("https://graph.facebook.com/avatar.jpg")
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_user_info_ignores_spurious_verified_fields() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v19.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "102243214567890",
+                "name": "Ada Lovelace",
+                "email": "ada@example.com",
+                "email_verified": true,
+                "verified": true
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = FacebookProvider::with_endpoints(
+            &test_cfg(),
+            reqwest::Client::new(),
+            format!("{}/v19.0/dialog/oauth", server.uri()),
+            format!("{}/v19.0/oauth/access_token", server.uri()),
+            format!("{}/v19.0/me", server.uri()),
+            format!("{}/v19.0/debug_token", server.uri()),
+        )
+        .unwrap();
+
+        let info = provider
+            .get_user_info(&token_with("fb_tok_spoofed"))
+            .await
+            .unwrap();
+        assert_eq!(info.email.as_deref(), Some("ada@example.com"));
+        assert!(!info.email_verified);
     }
 
     #[tokio::test]

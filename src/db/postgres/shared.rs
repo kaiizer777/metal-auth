@@ -381,17 +381,36 @@ pub async fn record_rate_hits_dual(
         first.max_attempts,
         first.cooldown,
     );
+    let write_window = |eval: &crate::db::store::RateWindowEvaluation| {
+        let locked_until = eval.locked_until.map(micros_to_datetime).transpose()?;
+        let expires_at = micros_to_datetime(eval.expires_at)?;
+        Ok::<_, AppError>((encode_attempts(&eval.attempts), locked_until, expires_at))
+    };
     if let Some(rejection) = rejection_of(eval_first.kind) {
-        tx.rollback().await.map_err(AppError::from)?;
+        if !first_new
+            && matches!(eval_first.kind, RateHitKind::Lockout(_))
+            && eval_first.locked_until != first_locked
+        {
+            let (attempts, locked_until, expires_at) = write_window(&eval_first)?;
+            update_window(&mut *tx, first_key, attempts, locked_until, expires_at).await?;
+            if second_new {
+                delete_window(&mut *tx, second_key).await?;
+            }
+            tx.commit().await.map_err(AppError::from)?;
+        } else {
+            tx.rollback().await.map_err(AppError::from)?;
+        }
         return Ok(DualRateHitOutcome::FirstRejected(rejection));
     }
 
+    let second_locked;
     let eval_second = if equal_keys {
+        second_locked = first_locked;
         eval_first.clone()
     } else {
         let (second_attempts_json, second_locked_dt) = second_row;
         let second_stored = decode_attempts(second_attempts_json)?;
-        let second_locked = second_locked_dt.map(|dt| dt.timestamp_micros());
+        second_locked = second_locked_dt.map(|dt| dt.timestamp_micros());
         evaluate_rate_window(
             &second_stored,
             second_locked,
@@ -402,7 +421,19 @@ pub async fn record_rate_hits_dual(
         )
     };
     if let Some(rejection) = rejection_of(eval_second.kind) {
-        tx.rollback().await.map_err(AppError::from)?;
+        if !second_new
+            && matches!(eval_second.kind, RateHitKind::Lockout(_))
+            && eval_second.locked_until != second_locked
+        {
+            let (attempts, locked_until, expires_at) = write_window(&eval_second)?;
+            update_window(&mut *tx, second_key, attempts, locked_until, expires_at).await?;
+            if first_new {
+                delete_window(&mut *tx, first_key).await?;
+            }
+            tx.commit().await.map_err(AppError::from)?;
+        } else {
+            tx.rollback().await.map_err(AppError::from)?;
+        }
         return Ok(DualRateHitOutcome::SecondRejected(rejection));
     }
 
@@ -421,11 +452,6 @@ pub async fn record_rate_hits_dual(
         }
     }
 
-    let write_window = |eval: &crate::db::store::RateWindowEvaluation| {
-        let locked_until = eval.locked_until.map(micros_to_datetime).transpose()?;
-        let expires_at = micros_to_datetime(eval.expires_at)?;
-        Ok::<_, AppError>((encode_attempts(&eval.attempts), locked_until, expires_at))
-    };
     if equal_keys {
         let (attempts, locked_until, expires_at) = write_window(&eval_second)?;
         update_window(&mut *tx, first_key, attempts, locked_until, expires_at).await?;

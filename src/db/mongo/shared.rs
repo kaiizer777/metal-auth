@@ -471,6 +471,7 @@ async fn charge_one(
                     spec.cooldown,
                 );
                 if let Some(rejection) = rejection_of(eval.kind) {
+                    persist_rejection_lockout(db, key, Some(&existing), &eval).await?;
                     return Ok(DualCharge::Rejected(rejection));
                 }
                 let post_version = next_version(existing.version)?;
@@ -547,11 +548,11 @@ async fn charge_one(
     Err(contention_error())
 }
 
-fn preview_rejection(
+fn preview_evaluation(
     existing: Option<&RateLimitWindowDoc>,
     spec: RateHitSpec,
     now_us: i64,
-) -> Option<RateHitRejection> {
+) -> RateWindowEvaluation {
     let (attempts, locked) = match existing {
         Some(row) => (
             decode_attempts(&row.attempts),
@@ -559,15 +560,48 @@ fn preview_rejection(
         ),
         None => (Vec::new(), None),
     };
-    let eval = evaluate_rate_window(
+    evaluate_rate_window(
         &attempts,
         locked,
         now_us,
         spec.window,
         spec.max_attempts,
         spec.cooldown,
-    );
-    rejection_of(eval.kind)
+    )
+}
+
+/// A rejection appends no attempt, but a lockout it computed must survive
+/// so the advertised retry-after is readable via `remaining_cooldown`.
+/// Fenced on the read version: a concurrent writer keeps its own state.
+async fn persist_rejection_lockout(
+    db: &Database,
+    key: &str,
+    existing: Option<&RateLimitWindowDoc>,
+    eval: &RateWindowEvaluation,
+) -> Result<(), AppError> {
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if !matches!(eval.kind, RateHitKind::Lockout(_))
+        || eval.locked_until == existing.locked_until.map(bson_to_micros)
+    {
+        return Ok(());
+    }
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    coll.update_one(
+        doc! { "_id": key, "version": existing.version },
+        doc! {
+            "$set": {
+                "attempts": encode_attempts(&eval.attempts)?,
+                "locked_until": encode_locked_until(eval.locked_until)?,
+                "expires_at": micros_to_bson(eval.expires_at)?,
+                "version": next_version(existing.version)?,
+            }
+        },
+    )
+    .await
+    .map_err(AppError::from)?;
+    Ok(())
 }
 
 pub async fn record_rate_hits_dual(
@@ -592,13 +626,17 @@ pub async fn record_rate_hits_dual(
         find_window(db, second_key).await?
     };
     let preview_now_us = now_micros(sample_now(clock));
-    if let Some(rejection) = preview_rejection(first_row.as_ref(), first, preview_now_us) {
+    let eval_first = preview_evaluation(first_row.as_ref(), first, preview_now_us);
+    if let Some(rejection) = rejection_of(eval_first.kind) {
+        persist_rejection_lockout(db, first_key, first_row.as_ref(), &eval_first).await?;
         return Ok(DualRateHitOutcome::FirstRejected(rejection));
     }
-    if !equal_keys
-        && let Some(rejection) = preview_rejection(second_row.as_ref(), second, preview_now_us)
-    {
-        return Ok(DualRateHitOutcome::SecondRejected(rejection));
+    if !equal_keys {
+        let eval_second = preview_evaluation(second_row.as_ref(), second, preview_now_us);
+        if let Some(rejection) = rejection_of(eval_second.kind) {
+            persist_rejection_lockout(db, second_key, second_row.as_ref(), &eval_second).await?;
+            return Ok(DualRateHitOutcome::SecondRejected(rejection));
+        }
     }
 
     // Determine both keys' existence and claim every new key's slot before

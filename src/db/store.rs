@@ -414,7 +414,9 @@ pub trait SharedStateStore: Send + Sync {
 
     /// Record one attempt under each key as a single both-or-neither store
     /// operation: both admitted, or neither key recorded. A rejection
-    /// writes nothing (prior charges on either key stay intact) and never
+    /// appends no attempt and leaves prior charges on either key intact,
+    /// but persists the lockout it computed for the rejecting key so the
+    /// advertised retry-after is readable via `remaining_cooldown`; it never
     /// erases another replica's hit or lockout. Eviction excludes both
     /// keys. Equal keys charge the row once, using the first spec.
     async fn record_rate_hits_dual(
@@ -596,6 +598,31 @@ struct FakeSharedState {
     shared_test_clock: Option<DateTime<Utc>>,
 }
 
+/// A dual rejection appends no attempt, but a lockout it computed must
+/// survive so the advertised retry-after is readable via `remaining_cooldown`.
+#[cfg(any(test, feature = "test-utils"))]
+fn persist_rejection_lockout(
+    state: &mut FakeSharedState,
+    key: &str,
+    stored_locked: Option<i64>,
+    eval: &RateWindowEvaluation,
+) {
+    if !matches!(eval.kind, RateHitKind::Lockout(_))
+        || eval.locked_until == stored_locked
+        || !state.windows.contains_key(key)
+    {
+        return;
+    }
+    state.windows.insert(
+        key.to_string(),
+        FakeWindow {
+            attempts: eval.attempts.clone(),
+            locked_until: eval.locked_until,
+            expires_at: eval.expires_at,
+        },
+    );
+}
+
 /// In-memory [`SharedStateStore`] fake for tests.
 ///
 /// Proves limiter logic only, never database atomicity. Clone it (or wrap it
@@ -765,23 +792,28 @@ impl SharedStateStore for InMemorySharedStateStore {
             first.cooldown,
         );
         if let Some(rejection) = rejection_of_kind(eval_first.kind) {
+            persist_rejection_lockout(&mut state, first_key, first_locked, &eval_first);
             return Ok(DualRateHitOutcome::FirstRejected(rejection));
         }
         let equal_keys = first_key == second_key;
-        let eval_second = if equal_keys {
-            eval_first.clone()
+        let (second_locked, eval_second) = if equal_keys {
+            (first_locked, eval_first.clone())
         } else {
             let (second_attempts, second_locked) = stored(&state, second_key);
-            evaluate_rate_window(
-                &second_attempts,
+            (
                 second_locked,
-                now_us,
-                second.window,
-                second.max_attempts,
-                second.cooldown,
+                evaluate_rate_window(
+                    &second_attempts,
+                    second_locked,
+                    now_us,
+                    second.window,
+                    second.max_attempts,
+                    second.cooldown,
+                ),
             )
         };
         if let Some(rejection) = rejection_of_kind(eval_second.kind) {
+            persist_rejection_lockout(&mut state, second_key, second_locked, &eval_second);
             return Ok(DualRateHitOutcome::SecondRejected(rejection));
         }
 
@@ -1408,6 +1440,78 @@ mod shared_state_tests {
             hit_at(&store, "k", 6302, window, 2, None, 10).await,
             RateHitOutcome::Exceeded { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn dual_lockout_rejection_persists_lockout_without_charging() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(600);
+        let cooldown = Some(Duration::from_secs(300));
+        hit_at(&store, "a", 7000, window, 5, None, 10).await;
+        hit_at(&store, "a", 7001, window, 5, None, 10).await;
+        set_at(&store, 7002);
+        let outcome = store
+            .record_rate_hits_dual(
+                "a",
+                RateHitSpec {
+                    window,
+                    max_attempts: 2,
+                    cooldown,
+                },
+                "b",
+                spec(window, 5),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DualRateHitOutcome::FirstRejected(RateHitRejection::Lockout(300))
+        );
+        {
+            let state = store.state.lock().unwrap();
+            let row = state.windows.get("a").expect("rejecting key kept");
+            assert_eq!(row.attempts.len(), 2, "no attempt charged on rejection");
+            assert!(row.locked_until.is_some());
+            assert!(!state.windows.contains_key("b"), "other key not recorded");
+        }
+        set_at(&store, 7010);
+        assert_eq!(store.remaining_cooldown("a").await.unwrap(), Some(292));
+    }
+
+    #[tokio::test]
+    async fn dual_second_lockout_rejection_persists_lockout_without_charging() {
+        let store = InMemorySharedStateStore::new();
+        let window = Duration::from_secs(600);
+        let cooldown = Some(Duration::from_secs(120));
+        hit_at(&store, "b", 7100, window, 5, None, 10).await;
+        hit_at(&store, "b", 7101, window, 5, None, 10).await;
+        set_at(&store, 7102);
+        let outcome = store
+            .record_rate_hits_dual(
+                "a",
+                spec(window, 5),
+                "b",
+                RateHitSpec {
+                    window,
+                    max_attempts: 2,
+                    cooldown,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DualRateHitOutcome::SecondRejected(RateHitRejection::Lockout(120))
+        );
+        {
+            let state = store.state.lock().unwrap();
+            assert!(!state.windows.contains_key("a"), "first key not recorded");
+            assert_eq!(state.windows.get("b").unwrap().attempts.len(), 2);
+        }
+        set_at(&store, 7110);
+        assert_eq!(store.remaining_cooldown("b").await.unwrap(), Some(112));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

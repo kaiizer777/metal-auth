@@ -364,6 +364,23 @@ pub async fn delete_user_password_reset_tokens(
     Ok(res.deleted_count)
 }
 
+pub async fn delete_expired_verification_tokens(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+) -> Result<u64, AppError> {
+    let filter = doc! {
+        "expires_at": { "$lte": BsonDateTime::from_chrono(Utc::now()) }
+    };
+    let coll = db.collection::<bson::Document>(VERIFICATION_TOKENS_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.delete_many(filter).session(s).await,
+        None => coll.delete_many(filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(res.deleted_count)
+}
+
 pub async fn delete_verification_tokens_for_user(
     db: &Database,
     mut session: Option<&mut ClientSession>,

@@ -1750,6 +1750,7 @@ async fn test_store_get_user_by_email_case_insensitive() {
     assert_get_user_by_email_case_insensitive(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_pg_clock_advance_during_lock_wait_cannot_shrink_lockout() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -1818,12 +1819,14 @@ async fn test_pg_clock_advance_during_lock_wait_cannot_shrink_lockout() {
     shared.set_test_now(None);
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_shared_state_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_shared_state_lifecycle(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_store_shared_state_cross_instance() {
     let app = setup_test_app().await.expect("test app initialization");

@@ -121,6 +121,7 @@ struct LiveDbTestContext {
     state: AppState,
 }
 
+#[cfg(feature = "postgres")]
 async fn setup_live_db() -> Option<LiveDbTestContext> {
     dotenvy::dotenv().ok();
     // A missing DATABASE_URL fails here: returning None would let every caller

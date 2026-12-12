@@ -21,6 +21,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[cfg(feature = "postgres")]
 async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
     dotenvy::dotenv().ok();
     // A missing DATABASE_URL fails here: returning None would let every caller

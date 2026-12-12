@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 use std::sync::Arc;
 
 use axum::{

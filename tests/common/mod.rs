@@ -134,6 +134,7 @@ async fn ensure_binary_database(admin_url: &str, db_name: &str) {
 /// tests in one binary collapse to the same default IP, so a shared
 /// database spends one budget across every test. Binaries with their own
 /// setup helpers must route through here instead of the base URL.
+#[cfg(feature = "postgres")]
 pub async fn unique_test_database_url(base_url: &str) -> String {
     let mut name = binary_database_name(base_url);
     name.truncate(54);

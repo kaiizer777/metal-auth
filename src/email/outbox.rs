@@ -544,6 +544,119 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct GatedSender {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: std::sync::Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::email::hook::EmailSender for GatedSender {
+        async fn send_verification_email(
+            &self,
+            payload: VerificationEmailPayload,
+        ) -> Result<(), crate::email::hook::DynError> {
+            self.calls.lock().unwrap().push(payload.to.clone());
+            self.entered.notify_one();
+            self.release.notified().await;
+            if self.fail {
+                return Err("fake sender down".into());
+            }
+            Ok(())
+        }
+
+        async fn send_password_reset_email(
+            &self,
+            payload: PasswordResetEmailPayload,
+        ) -> Result<(), crate::email::hook::DynError> {
+            self.calls.lock().unwrap().push(payload.to.clone());
+            self.entered.notify_one();
+            self.release.notified().await;
+            if self.fail {
+                return Err("fake sender down".into());
+            }
+            Ok(())
+        }
+    }
+
+    // Worker A starts a gated send under a short lease; once its deadline
+    // has passed B reclaims the row, then A's send is released. A's stale
+    // settle must leave B's live claim untouched.
+    async fn stale_worker_mid_send(
+        fail: bool,
+        max_retries: u32,
+    ) -> (
+        Arc<FakeOutboxStore>,
+        uuid::Uuid,
+        EmailOutbox,
+        Arc<GatedSender>,
+    ) {
+        use crate::db::store::OutboxStore as _;
+
+        let store = Arc::new(FakeOutboxStore::with_rows(vec![fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        )]));
+        let a_claimed = store
+            .claim_pending_outbox(1, Duration::from_millis(250))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let id = a_claimed.id;
+        let a_deadline = a_claimed.next_retry_at;
+        let gated = Arc::new(GatedSender {
+            fail,
+            ..Default::default()
+        });
+        let sender: SharedEmailSender = gated.clone();
+        let config = OutboxWorkerConfig {
+            max_retries,
+            ..OutboxWorkerConfig::default()
+        };
+        let task_store = store.clone();
+        let task = tokio::spawn(async move {
+            deliver_single_message(
+                &*task_store,
+                &sender,
+                a_claimed,
+                Duration::from_secs(5),
+                &config,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), gated.entered.notified())
+            .await
+            .expect("stale worker send must start");
+        while Utc::now() < a_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let b_claimed = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(b_claimed.id, id);
+        gated.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stale worker must finish")
+            .expect("stale worker task panicked");
+
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_PROCESSING);
+        assert_eq!(row.next_retry_at, b_claimed.next_retry_at);
+        assert_eq!(row.retry_count, 0);
+        assert!(row.error_log.is_none());
+        assert!(row.sent_at.is_none());
+        (store, id, b_claimed, gated)
+    }
+
     #[tokio::test]
     async fn fake_claim_stamps_lease_and_reclaims_expired_only() {
         use crate::db::store::OutboxStore as _;
@@ -597,7 +710,8 @@ mod tests {
                 verification_payload_value(),
             ),
         ]);
-        let sender: SharedEmailSender = Arc::new(FakeSender::ok());
+        let fake_sender = Arc::new(FakeSender::ok());
+        let sender: SharedEmailSender = fake_sender.clone();
         let count = process_outbox_batch(
             &store,
             &Some(sender.clone()),
@@ -607,6 +721,7 @@ mod tests {
         .await
         .expect("batch processes");
         assert_eq!(count, 2);
+        assert_eq!(fake_sender.calls.lock().unwrap().len(), 2);
         for row in store.rows.lock().unwrap().iter() {
             assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_SENT);
         }
@@ -713,6 +828,266 @@ mod tests {
             store.row(id).status,
             crate::db::models::OUTBOX_STATUS_FAILED
         );
+    }
+
+    #[tokio::test]
+    async fn expired_lease_at_start_skips_send_and_stays_reclaimable() {
+        use crate::db::store::OutboxStore as _;
+
+        let mut msg = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        msg.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        msg.next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        let id = msg.id;
+        let snapshot_deadline = msg.next_retry_at;
+        let store = FakeOutboxStore::with_rows(vec![msg]);
+        let sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &store,
+            &(sender.clone() as SharedEmailSender),
+            store.row(id),
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert!(sender.calls.lock().unwrap().is_empty());
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_PROCESSING);
+        assert_eq!(row.next_retry_at, snapshot_deadline);
+        assert_eq!(row.retry_count, 0);
+        assert!(row.error_log.is_none());
+
+        // Deadline exactly at the delivery check counts as expired.
+        let mut boundary = store.row(id);
+        boundary.next_retry_at = Utc::now();
+        let boundary_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &store,
+            &(boundary_sender.clone() as SharedEmailSender),
+            boundary,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert!(boundary_sender.calls.lock().unwrap().is_empty());
+
+        let reclaimed = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id, id);
+        assert!(reclaimed[0].next_retry_at > Utc::now());
+    }
+
+    #[tokio::test]
+    async fn expired_lease_skips_corrupt_settle() {
+        let mut msg = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            serde_json::json!({"corrupt": true}),
+        );
+        msg.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        msg.next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        let id = msg.id;
+        let store = FakeOutboxStore::with_rows(vec![msg]);
+        let sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &store,
+            &(sender.clone() as SharedEmailSender),
+            store.row(id),
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert!(sender.calls.lock().unwrap().is_empty());
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_PROCESSING);
+        assert!(row.error_log.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_sent_settle_preserves_reclaimer_claim() {
+        let (store, id, b_claimed, gated) = stale_worker_mid_send(false, 3).await;
+        assert_eq!(gated.calls.lock().unwrap().len(), 1);
+
+        let b_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &*store,
+            &(b_sender.clone() as SharedEmailSender),
+            b_claimed,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert_eq!(b_sender.calls.lock().unwrap().len(), 1);
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_SENT);
+        assert!(row.sent_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_retry_settle_preserves_reclaimer_claim() {
+        let default_max = OutboxWorkerConfig::default().max_retries;
+        let (store, id, b_claimed, gated) = stale_worker_mid_send(true, default_max).await;
+        assert_eq!(gated.calls.lock().unwrap().len(), 1);
+
+        let b_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &*store,
+            &(b_sender.clone() as SharedEmailSender),
+            b_claimed,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_SENT);
+        assert_eq!(row.retry_count, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_exhausted_settle_preserves_reclaimer_claim() {
+        let (store, id, b_claimed, gated) = stale_worker_mid_send(true, 1).await;
+        assert_eq!(gated.calls.lock().unwrap().len(), 1);
+
+        let b_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &*store,
+            &(b_sender.clone() as SharedEmailSender),
+            b_claimed,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_SENT);
+        assert_eq!(row.retry_count, 0);
+        assert!(row.error_log.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_attempt_preserves_reclaimer_retry_state() {
+        use crate::db::store::OutboxStore as _;
+
+        let store = FakeOutboxStore::with_rows(vec![fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        )]);
+        let b_claimed = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let id = b_claimed.id;
+        let b_sender = Arc::new(FakeSender::failing());
+        deliver_single_message(
+            &store,
+            &(b_sender.clone() as SharedEmailSender),
+            b_claimed.clone(),
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        let b_row = store.row(id);
+        assert_eq!(b_row.status, crate::db::models::OUTBOX_STATUS_PENDING);
+        assert_eq!(b_row.retry_count, 1);
+
+        let mut stale = b_claimed;
+        stale.next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        let a_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &store,
+            &(a_sender.clone() as SharedEmailSender),
+            stale,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert!(a_sender.calls.lock().unwrap().is_empty());
+        let row = store.row(id);
+        assert_eq!(row.status, b_row.status);
+        assert_eq!(row.retry_count, b_row.retry_count);
+        assert_eq!(row.error_log, b_row.error_log);
+        assert_eq!(row.next_retry_at, b_row.next_retry_at);
+        assert!(row.sent_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_corrupt_attempt_preserves_reclaimer_sent_state() {
+        use crate::db::store::OutboxStore as _;
+
+        let store = FakeOutboxStore::with_rows(vec![fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        )]);
+        let a_claimed = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let id = a_claimed.id;
+        {
+            let mut rows = store.rows.lock().unwrap();
+            let row = rows.iter_mut().find(|r| r.id == id).unwrap();
+            row.next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        }
+        let b_claimed = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let b_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &store,
+            &(b_sender.clone() as SharedEmailSender),
+            b_claimed,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        let b_row = store.row(id);
+        assert_eq!(b_row.status, crate::db::models::OUTBOX_STATUS_SENT);
+
+        let mut stale = a_claimed;
+        stale.next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        stale.payload = serde_json::json!({"corrupt": true});
+        let a_sender = Arc::new(FakeSender::ok());
+        deliver_single_message(
+            &store,
+            &(a_sender.clone() as SharedEmailSender),
+            stale.clone(),
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert!(a_sender.calls.lock().unwrap().is_empty());
+
+        let mut stale_unknown = stale;
+        stale_unknown.email_type = "unknown_notification".into();
+        stale_unknown.payload = serde_json::json!({});
+        deliver_single_message(
+            &store,
+            &(a_sender.clone() as SharedEmailSender),
+            stale_unknown,
+            Duration::from_secs(1),
+            &OutboxWorkerConfig::default(),
+        )
+        .await;
+        assert!(a_sender.calls.lock().unwrap().is_empty());
+        let row = store.row(id);
+        assert_eq!(row.status, b_row.status);
+        assert_eq!(row.retry_count, b_row.retry_count);
+        assert_eq!(row.error_log, b_row.error_log);
+        assert_eq!(row.sent_at, b_row.sent_at);
+        assert_eq!(row.next_retry_at, b_row.next_retry_at);
     }
 
     #[test]

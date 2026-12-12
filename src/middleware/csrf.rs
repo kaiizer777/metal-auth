@@ -1,4 +1,5 @@
-//! CSRF protection via Double Submit Cookie pattern.
+//! CSRF protection via Double Submit Cookie pattern bound to the
+//! authenticated session's stored token.
 
 use axum::{
     body::Body,
@@ -18,7 +19,15 @@ use crate::{
     state::AppState,
 };
 
-/// Axum middleware enforcing Double Submit Cookie CSRF protection.
+/// Axum middleware enforcing session-bound Double Submit Cookie CSRF protection.
+///
+/// A mutating request passes only when the `csrf_token` cookie and the
+/// `X-CSRF-Token` header both equal the authenticated session's stored
+/// CSRF token. The bound token comes from the `Session` request
+/// extension inserted by `require_auth`, or — on routes without it —
+/// from a lookup by the raw session cookie. Safe-method responses
+/// overwrite a missing or wrong CSRF cookie with the bound token; with
+/// no resolvable session they issue nothing.
 ///
 /// # Split-Host Architecture & Subdomain Scope
 /// By default, cookies are host-only. In split-host or multi-subdomain architectures (e.g.
@@ -56,7 +65,8 @@ pub async fn csrf_middleware(
         return Ok(next.run(req).await);
     }
 
-    // 2. Safe methods bypass verification and ensure a CSRF cookie is present.
+    // 2. Safe methods bypass verification; issuance repairs the cookie to
+    // the session-bound token when a session resolves, else issues nothing.
     if matches!(
         req.method(),
         &Method::GET | &Method::HEAD | &Method::OPTIONS | &Method::TRACE
@@ -231,6 +241,8 @@ mod tests {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const PLANTED_CSRF_TOKEN: &str =
         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const ROTATED_CSRF_TOKEN: &str =
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     fn bound_session(csrf_token: Option<&str>) -> Session {
         let now = chrono::Utc::now();
@@ -263,6 +275,14 @@ mod tests {
                 },
             ))
             .with_state(state)
+    }
+
+    async fn assert_csrf_rejected(resp: Response<Body>, code: ErrorCode) {
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, code);
     }
 
     #[tokio::test]
@@ -340,6 +360,16 @@ mod tests {
             .method(Method::GET)
             .uri("/test")
             .header("cookie", format!("csrf_token={PLANTED_CSRF_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(resp.headers().get("set-cookie").is_none());
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/test")
             .body(Body::empty())
             .unwrap();
 
@@ -615,5 +645,175 @@ mod tests {
             let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(err.code, ErrorCode::CsrfTokenMissing, "uri={uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn tossed_cookie_matching_header_rejected() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={PLANTED_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", PLANTED_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn bound_header_with_wrong_cookie_rejected() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={PLANTED_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn bound_cookie_with_wrong_header_rejected() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", PLANTED_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn bound_session_missing_pair_returns_csrf_token_missing() {
+        for (csrf_cookie, header) in [
+            (Some(BOUND_CSRF_TOKEN), None),
+            (None, Some(BOUND_CSRF_TOKEN)),
+            (Some(""), Some("")),
+            (Some("   "), Some("   ")),
+        ] {
+            let state = test_app_state();
+            let cookie_name = state.config.session.cookie_name.clone();
+            let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+
+            let mut cookie = format!("{cookie_name}=session_value");
+            if let Some(value) = csrf_cookie {
+                cookie.push_str(&format!("; csrf_token={value}"));
+            }
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/test")
+                .header("cookie", cookie);
+            if let Some(value) = header {
+                builder = builder.header("x-csrf-token", value);
+            }
+            let req = builder.body(Body::empty()).unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            assert_csrf_rejected(resp, ErrorCode::CsrfTokenMissing).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_pair_without_session_rejected() {
+        let state = test_app_state();
+        let app = test_router(state);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header("cookie", format!("csrf_token={PLANTED_CSRF_TOKEN}"))
+            .header("x-csrf-token", PLANTED_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn rotated_session_rejects_previous_token() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(ROTATED_CSRF_TOKEN)));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn bound_token_none_rejects_matching_pair() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(None));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token={PLANTED_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", PLANTED_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
     }
 }

@@ -883,7 +883,20 @@ impl OAuthService {
                 is_created: false,
             }),
             Err(e) if is_unique_violation(&e) => {
-                let winner = self.relink_winner(provider_id, provider_user_id).await?;
+                let winner = match self.relink_winner(provider_id, provider_user_id).await {
+                    Ok(winner) => winner,
+                    Err(AppError::NotFound) => {
+                        tracing::warn!(
+                            event = "oauth_login_identity_conflict",
+                            provider = provider_id,
+                            provider_user_id = provider_user_id,
+                            resolved_user_id = %user.id,
+                            "login identity conflicts with an existing link for this provider"
+                        );
+                        return Err(AppError::InvalidCredentials);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if winner.user.id != user.id {
                     tracing::warn!(
                         event = "oauth_login_identity_adopted",

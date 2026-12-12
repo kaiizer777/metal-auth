@@ -32,29 +32,41 @@ pub async fn upsert_secret(
     encrypted_secret: &[u8],
     backup_codes: serde_json::Value,
 ) -> Result<TotpSecret, AppError> {
-    // 1. Lock the factor row first: password login takes a share lock on
-    // this row and then locks the user row, so enrollment must take them in
-    // the same factor-then-user order or the two can deadlock. An absent
-    // row takes no lock here; step 3 re-reads under the user lock.
-    let existing = sqlx::query_as::<MySql, TotpSecret>(
-        r#"
-        SELECT id, user_id, encrypted_secret, backup_codes, enabled, created_at, updated_at
-        FROM totp_secrets
-        WHERE user_id = ?
-        FOR UPDATE
-        "#,
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(AppError::from)?;
+    // 1. Non-locking probe: a locking read on an absent row gap-locks the
+    // unique index, and concurrent first enrollments then deadlock against
+    // the user lock. A present row must still be locked before the user row,
+    // because password login locks the factor and then the user; locking the
+    // user first here would invert that order and deadlock the other way.
+    let factor_present: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM totp_secrets WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(AppError::from)?;
 
-    if existing.as_ref().is_some_and(|secret| secret.enabled) {
+    let locked = if factor_present.is_some() {
+        sqlx::query_as::<MySql, TotpSecret>(
+            r#"
+            SELECT id, user_id, encrypted_secret, backup_codes, enabled, created_at, updated_at
+            FROM totp_secrets
+            WHERE user_id = ?
+            FOR UPDATE
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(AppError::from)?
+    } else {
+        None
+    };
+
+    if locked.as_ref().is_some_and(|secret| secret.enabled) {
         return Err(AppError::TotpAlreadyEnabled);
     }
 
-    // 2. Lock parent user row to serialize concurrent enrollments and eliminate
-    // InnoDB gap lock deadlocks on the totp_secrets unique index.
+    // 2. Lock parent user row: absent-row enrollments hold no totp_secrets
+    // locks yet, so they serialize here and step 3 inserts race-free.
     let user_exists: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM users WHERE id = ? FOR UPDATE")
             .bind(user_id)
@@ -66,20 +78,24 @@ pub async fn upsert_secret(
         return Err(AppError::NotFound);
     }
 
-    // 3. Re-read under the user lock: a concurrent enrollment may have
-    // inserted the row between steps 1 and 2 (when no row existed to lock).
-    let existing = sqlx::query_as::<MySql, TotpSecret>(
-        r#"
-        SELECT id, user_id, encrypted_secret, backup_codes, enabled, created_at, updated_at
-        FROM totp_secrets
-        WHERE user_id = ?
-        FOR UPDATE
-        "#,
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(AppError::from)?;
+    // 3. A row locked in step 1 is already final: its lock excludes every
+    // writer until commit. Only the absent-row path can miss a row inserted
+    // between steps 1 and 2, so only it re-reads under the user lock.
+    let existing = match locked {
+        Some(secret) => Some(secret),
+        None => sqlx::query_as::<MySql, TotpSecret>(
+            r#"
+            SELECT id, user_id, encrypted_secret, backup_codes, enabled, created_at, updated_at
+            FROM totp_secrets
+            WHERE user_id = ?
+            FOR UPDATE
+            "#,
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(AppError::from)?,
+    };
 
     let now = Utc::now();
     match existing {

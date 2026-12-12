@@ -892,7 +892,8 @@ async fn test_mysql_concurrency_gap_lock_totp_enrollment() {
         .expect("create user");
 
     // Spawn 10 concurrent tasks attempting TOTP enrollment for the same user concurrently.
-    // Parent user row lock prevents InnoDB gap-lock deadlocks.
+    // Absent-row enrollments take no totp_secrets lock before the user row
+    // lock, so they serialize there without gap-lock deadlock.
     let mut handles = Vec::new();
     for _ in 0..10 {
         let store_clone = store.clone();

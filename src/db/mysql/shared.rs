@@ -415,7 +415,6 @@ pub async fn claim_oauth_state(
     token_hash: [u8; 32],
     expires_at: DateTime<Utc>,
 ) -> Result<bool, AppError> {
-    let now = Utc::now();
     // Single autocommit statements only: the transactional
     // insert-then-locked-reread form deadlocks under concurrent claims of
     // one hash (gap locks on the missing row cycle with the re-read).
@@ -425,10 +424,11 @@ pub async fn claim_oauth_state(
         let inserted = sqlx::query(
             r#"
             INSERT IGNORE INTO consumed_oauth_states (token_hash, expires_at)
-            VALUES (?, ?)
+            SELECT ?, ? WHERE ? > UTC_TIMESTAMP(6)
             "#,
         )
         .bind(token_hash.as_slice())
+        .bind(expires_at)
         .bind(expires_at)
         .execute(pool)
         .await
@@ -440,12 +440,13 @@ pub async fn claim_oauth_state(
             r#"
             UPDATE consumed_oauth_states
             SET expires_at = ?
-            WHERE token_hash = ? AND expires_at <= ?
+            WHERE token_hash = ? AND expires_at <= UTC_TIMESTAMP(6)
+              AND ? > UTC_TIMESTAMP(6)
             "#,
         )
         .bind(expires_at)
         .bind(token_hash.as_slice())
-        .bind(now)
+        .bind(expires_at)
         .execute(pool)
         .await
         .map_err(AppError::from)?;

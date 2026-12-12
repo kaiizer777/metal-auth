@@ -327,10 +327,11 @@ pub async fn claim_oauth_state(
     let claimed: Option<Vec<u8>> = sqlx::query_scalar(
         r#"
         INSERT INTO consumed_oauth_states (token_hash, expires_at)
-        VALUES ($1, $2)
+        SELECT $1, $2 WHERE $2 > NOW()
         ON CONFLICT (token_hash) DO UPDATE
         SET expires_at = EXCLUDED.expires_at
         WHERE consumed_oauth_states.expires_at <= NOW()
+          AND EXCLUDED.expires_at > NOW()
         RETURNING token_hash
         "#,
     )

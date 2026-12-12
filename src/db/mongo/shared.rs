@@ -349,6 +349,9 @@ pub async fn claim_oauth_state(
     token_hash: [u8; 32],
     expires_at: DateTime<Utc>,
 ) -> Result<bool, AppError> {
+    if expires_at <= Utc::now() {
+        return Ok(false);
+    }
     let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
     let new_doc = ConsumedOAuthStateDoc {
         id: bson::Uuid::new(),
@@ -363,6 +366,9 @@ pub async fn claim_oauth_state(
 
     // Duplicate: refresh only an expired claim, atomically fenced on the
     // stored expiry, so exactly one concurrent caller can win the refresh.
+    if expires_at <= Utc::now() {
+        return Ok(false);
+    }
     let filter = doc! {
         "token_hash": hash_binary(&token_hash),
         "expires_at": { "$lte": BsonDateTime::from_chrono(Utc::now()) },
@@ -384,7 +390,7 @@ pub async fn claim_oauth_state(
         .find_one(doc! { "token_hash": hash_binary(&token_hash) })
         .await
         .map_err(AppError::from)?;
-    if existing.is_some() {
+    if existing.is_some() || expires_at <= Utc::now() {
         return Ok(false);
     }
     match coll.insert_one(&new_doc).await {

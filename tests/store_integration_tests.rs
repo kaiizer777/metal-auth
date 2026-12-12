@@ -927,11 +927,18 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
     let stale_hash: [u8; 32] = sha2::Sha256::digest(format!("stale_{suffix}").as_bytes()).into();
     let past = Utc::now() - Duration::from_secs(3600);
     assert!(
-        shared
+        !shared
             .claim_oauth_state(stale_hash, past)
+            .await
+            .expect("claim expired incoming")
+    );
+    assert!(
+        shared
+            .claim_oauth_state(stale_hash, Utc::now() + chrono::Duration::milliseconds(100))
             .await
             .expect("claim stale")
     );
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         shared
             .claim_oauth_state(stale_hash, future)
@@ -962,10 +969,14 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
         sha2::Sha256::digest(format!("prunable_{suffix}").as_bytes()).into();
     assert!(
         shared
-            .claim_oauth_state(prunable_hash, past)
+            .claim_oauth_state(
+                prunable_hash,
+                Utc::now() + chrono::Duration::milliseconds(100)
+            )
             .await
             .expect("claim prunable")
     );
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let pruned = shared.prune_expired(Utc::now()).await.expect("prune");
     assert!(pruned >= 2, "expected at least 2 pruned rows, got {pruned}");
     assert_eq!(

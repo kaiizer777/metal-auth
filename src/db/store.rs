@@ -606,6 +606,9 @@ impl SharedStateStore for InMemorySharedStateStore {
         self.check_error()?;
         let mut state = self.lock()?;
         let now = Utc::now();
+        if expires_at <= now {
+            return Ok(false);
+        }
         if let Some(existing) = state.claims.get(&token_hash)
             && *existing > now
         {
@@ -1029,14 +1032,18 @@ mod shared_state_tests {
         let future = Utc::now() + Duration::from_secs(3600);
         assert!(store.claim_oauth_state(hash, future).await.unwrap());
         assert!(!store.claim_oauth_state(hash, future).await.unwrap());
-        // Expired hash re-claims.
+        // Expired incoming claim is rejected; an expired stored row re-claims.
         let past = Utc::now() - Duration::from_secs(3600);
-        assert!(store.claim_oauth_state([9u8; 32], past).await.unwrap());
+        assert!(!store.claim_oauth_state([9u8; 32], past).await.unwrap());
+        let soon = Utc::now() + Duration::from_millis(10);
+        assert!(store.claim_oauth_state([9u8; 32], soon).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(store.claim_oauth_state([9u8; 32], future).await.unwrap());
         assert!(!store.claim_oauth_state([9u8; 32], future).await.unwrap());
-        // Prune removes the expired claim row only after the second claim replaces it live,
-        // so instead verify an untouched expired claim is pruned.
-        assert!(store.claim_oauth_state([11u8; 32], past).await.unwrap());
+        // Untouched expired claim is pruned.
+        let soon = Utc::now() + Duration::from_millis(10);
+        assert!(store.claim_oauth_state([11u8; 32], soon).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(store.prune_expired(Utc::now()).await.unwrap(), 1);
     }
 

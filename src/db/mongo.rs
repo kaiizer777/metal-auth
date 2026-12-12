@@ -357,7 +357,12 @@ impl SessionStore for MongoStore {
 
     async fn delete_session(&self, session_id: Uuid) -> Result<(), AppError> {
         let db = self.db.clone();
-        bounded(async move { session::delete_session(&db, None, session_id).await }).await
+        bounded(async move {
+            session::delete_session(&db, None, session_id)
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn delete_by_token_hash(&self, token_hash: &str) -> Result<bool, AppError> {
@@ -837,6 +842,16 @@ impl MongoTx {
         self.operation_budget = budget;
         self
     }
+
+    /// Reject a multi-step security workflow on the standalone
+    /// pseudo-transaction, where a rollback restores nothing and an early
+    /// write would persist even though a later check rejects the workflow.
+    fn require_transactional(&self) -> Result<(), AppError> {
+        if self.session.is_none() {
+            return Err(AppError::TransactionNotSupported);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for MongoTx {
@@ -1003,6 +1018,9 @@ impl SessionStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // The per-user cap check and this insert are only serialized by a
+        // real transaction; standalone would mint past the cap.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         let token_hash = token_hash.to_owned();
@@ -1132,16 +1150,24 @@ impl SessionStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // Checked consume: rotation and cap eviction must fail when the row
+        // is already gone, and standalone rejects before deleting anything
+        // because no rollback could restore a deleted session.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
-            match session.as_ref() {
+            let deleted = match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    session::delete_session(&db, Some(&mut *guard), session_id).await
+                    session::delete_session(&db, Some(&mut *guard), session_id).await?
                 }
-                None => session::delete_session(&db, None, session_id).await,
+                None => session::delete_session(&db, None, session_id).await?,
+            };
+            if deleted == 0 {
+                return Err(AppError::SessionNotFound);
             }
+            Ok(())
         })
         .await
     }
@@ -1998,6 +2024,9 @@ impl TotpStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // Spending a backup code must commit together with the session it
+        // mints; standalone would burn the code even when issuance fails.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         let matched_hash = matched_hash.to_owned();
@@ -2017,6 +2046,10 @@ impl TotpStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // Credential-protected disable deletes first and re-checks the
+        // credential after; without a real transaction a stale proof would
+        // still strip the factor. Reject before any mutation.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         bounded_with(self.operation_budget, async move {
@@ -2042,6 +2075,9 @@ impl TotpStore for MongoTx {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
+        // Recording the use must commit together with the redemption it
+        // authorizes; standalone would burn the code on a failed issuance.
+        self.require_transactional()?;
         let db = self.db.clone();
         let session = self.session.clone();
         let code_hash = code_hash.to_vec();
@@ -2405,6 +2441,55 @@ mod tests {
             1,
             "both the detached commit and the Drop abort must complete"
         );
+    }
+
+    #[tokio::test]
+    async fn standalone_tx_rejects_security_workflows_before_mutation() {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .unwrap();
+        let tx = MongoTx::standalone(client.database("test_db"));
+        let user_id = Uuid::new_v4();
+
+        // Session issuance needs the cap check serialized by a transaction.
+        assert!(matches!(
+            tx.create_session(
+                user_id,
+                "hash",
+                "cookie",
+                None,
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Rotation deletes before inserting; standalone must reject first.
+        assert!(matches!(
+            tx.delete_session(Uuid::new_v4()).await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Spending a backup code must commit with the session it mints.
+        assert!(matches!(
+            tx.consume_backup_code(user_id, "hash").await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Recording a code use must commit with its redemption.
+        assert!(matches!(
+            tx.record_used_code_guarded(
+                user_id,
+                &[1u8; 32],
+                Utc::now(),
+                Utc::now() + chrono::Duration::seconds(30),
+                Utc::now() - chrono::Duration::hours(1),
+            )
+            .await,
+            Err(AppError::TransactionNotSupported)
+        ));
+        // Credential-protected disable deletes before re-checking.
+        assert!(matches!(
+            tx.delete_secret_and_used_codes(user_id).await,
+            Err(AppError::TransactionNotSupported)
+        ));
     }
 
     #[tokio::test]

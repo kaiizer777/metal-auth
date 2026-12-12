@@ -118,16 +118,16 @@ pub async fn delete_session(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     session_id: Uuid,
-) -> Result<(), AppError> {
+) -> Result<u64, AppError> {
     let filter = doc! { "_id": bson::Uuid::from(session_id) };
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
-    match session.as_deref_mut() {
+    let res = match session.as_deref_mut() {
         Some(s) => coll.delete_one(filter).session(s).await,
         None => coll.delete_one(filter).await,
     }
     .map_err(AppError::from)?;
 
-    Ok(())
+    Ok(res.deleted_count)
 }
 
 pub async fn delete_by_token_hash(

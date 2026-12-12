@@ -92,7 +92,7 @@ fn create_test_oauth_service(
     ));
 
     OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         session_service,
         Arc::clone(&app.state.totp_service),
@@ -1738,7 +1738,9 @@ async fn wait_until_blocked_by(
     statement_prefix: &str,
     branch: &str,
 ) {
-    let pattern = format!("{statement_prefix}%");
+    // Store SQL is multi-line with leading whitespace, so match the statement
+    // anywhere in the backend's current query text, not only at its start.
+    let pattern = format!("%{statement_prefix}%");
     let deadline = Instant::now() + BLOCK_EVIDENCE_TIMEOUT;
     loop {
         let blocked: i64 = sqlx::query_scalar(

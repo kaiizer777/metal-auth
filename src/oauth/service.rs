@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Transaction};
+use chrono::Utc;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::models::{
     OAUTH_UNUSABLE_PASSWORD_HASH, OAuthAccount, Session, User, is_unusable_password_hash,
 };
+use crate::db::{DatabaseStore, StoreTx};
 use crate::error::AppError;
 use crate::oauth::pkce::generate_pkce;
 use crate::oauth::provider::{
@@ -17,22 +17,6 @@ use crate::oauth::provider::{
 use crate::oauth::state::{OAuthStateManager, OAuthStatePayload};
 use crate::session::SessionService;
 use crate::totp::service::TotpService;
-
-const SELECT_USER_BY_ID: &str = "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE id = $1";
-const SELECT_USER_BY_EMAIL_LOWER: &str = "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE LOWER(email) = LOWER($1)";
-const INSERT_USER: &str = "INSERT INTO users (id, email, password_hash, email_verified, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)";
-const SELECT_LINK_BY_PROVIDER_UID: &str = "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE provider_id = $1 AND provider_user_id = $2";
-const INSERT_OAUTH_ACCOUNT: &str = "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)";
-const SELECT_ACCOUNTS_BY_USER: &str = "SELECT id, user_id, provider_id, provider_user_id, email, created_at, updated_at FROM oauth_accounts WHERE user_id = $1 ORDER BY created_at ASC";
-const SELECT_PROVIDER_IDS_BY_USER: &str =
-    "SELECT provider_id FROM oauth_accounts WHERE user_id = $1";
-const SELECT_LINK_ID_BY_USER_PROVIDER: &str =
-    "SELECT id FROM oauth_accounts WHERE user_id = $1 AND provider_id = $2";
-const DELETE_USER_LINKS: &str =
-    "DELETE FROM oauth_accounts WHERE user_id = $1 AND provider_id = $2";
-const SELECT_USER_PASSWORD_HASH_FOR_NO_KEY_UPDATE: &str =
-    "SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE";
-const SELECT_SESSION_BY_HASH_FOR_UPDATE: &str = "SELECT id, user_id, token_hash, created_at, last_active_at, absolute_expires_at, session_type, csrf_token FROM sessions WHERE token_hash = $1 AND user_id = $2 FOR UPDATE";
 
 /// Result envelope returned by [`OAuthService::handle_callback_extended`].
 #[derive(Clone)]
@@ -141,28 +125,10 @@ struct LinkResult {
     is_created: bool,
 }
 
-fn oauth_account_row(
-    user_id: Uuid,
-    provider_id: &str,
-    provider_user_id: &str,
-    email: &str,
-    now: DateTime<Utc>,
-) -> OAuthAccount {
-    OAuthAccount {
-        id: Uuid::new_v4(),
-        user_id,
-        provider_id: provider_id.to_string(),
-        provider_user_id: provider_user_id.to_string(),
-        email: email.to_string(),
-        created_at: now,
-        updated_at: now,
-    }
-}
-
 /// Service managing OAuth identity delegation, account linking, and pre-hijacking defense.
 #[derive(Clone)]
 pub struct OAuthService {
-    db: PgPool,
+    store: Arc<dyn DatabaseStore>,
     providers: HashMap<String, Arc<dyn OAuthProvider>>,
     state_mgr: OAuthStateManager,
     session_service: Arc<SessionService>,
@@ -196,9 +162,9 @@ impl OAuthService {
     /// `totp_service` is required: the login path gates session issuance on an enabled
     /// second factor, so a service built without it could not enforce that gate.
     /// Callers upgrading from a three-argument form must pass one built from the same
-    /// pool and [`Config`].
+    /// store and [`Config`].
     pub fn new(
-        db: PgPool,
+        store: Arc<dyn DatabaseStore>,
         config: Arc<Config>,
         session_service: Arc<SessionService>,
         totp_service: Arc<TotpService>,
@@ -226,7 +192,7 @@ impl OAuthService {
         let state_mgr = OAuthStateManager::new(&config.oauth, config.session.cookie_secure);
 
         Ok(Self {
-            db,
+            store,
             providers,
             state_mgr,
             session_service,
@@ -239,7 +205,7 @@ impl OAuthService {
     ///
     /// Takes the same required `totp_service` as [`Self::new`].
     pub fn with_providers(
-        db: PgPool,
+        store: Arc<dyn DatabaseStore>,
         config: Arc<Config>,
         session_service: Arc<SessionService>,
         totp_service: Arc<TotpService>,
@@ -247,7 +213,7 @@ impl OAuthService {
     ) -> Self {
         let state_mgr = OAuthStateManager::new(&config.oauth, config.session.cookie_secure);
         Self {
-            db,
+            store,
             providers,
             state_mgr,
             session_service,
@@ -260,7 +226,7 @@ impl OAuthService {
     ///
     /// Takes the same required `totp_service` as [`Self::new`].
     pub fn new_with_manager(
-        db: PgPool,
+        store: Arc<dyn DatabaseStore>,
         providers: HashMap<String, Arc<dyn OAuthProvider>>,
         state_mgr: OAuthStateManager,
         session_service: Arc<SessionService>,
@@ -268,7 +234,7 @@ impl OAuthService {
         config: Arc<Config>,
     ) -> Self {
         Self {
-            db,
+            store,
             providers,
             state_mgr,
             session_service,
@@ -508,23 +474,25 @@ impl OAuthService {
         clear_cookie_header: String,
     ) -> Result<OAuthCallbackOutcome, AppError> {
         let provider_id = ctx.provider_id;
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
         // The initiating session must still be live. A logout, revoke-all, or
         // account deletion in flight blocks the link; the row lock serializes
         // this check with revocation. Fail closed pre-commit.
         let session_live = self
-            .session_is_live(&mut tx, link_user_id, payload.session_hash.as_deref())
+            .session_is_live(&mut *tx, link_user_id, payload.session_hash.as_deref())
             .await?;
         if !session_live {
-            rollback_quietly(tx).await;
+            let _ = tx.rollback().await;
             self.log_callback_failure(provider_id, "link_session_revoked");
             return Err(AppError::OAuthStateInvalid);
         }
 
         // The session gate above covers a deleted account (sessions cascade), so
         // this is the same contract error rather than a server fault.
-        let user = fetch_user_by_id(&mut *tx, link_user_id)
+        let user = tx
+            .users()
+            .get_user_by_id(link_user_id)
             .await?
             .ok_or(AppError::OAuthStateInvalid)?;
 
@@ -536,7 +504,7 @@ impl OAuthService {
             .ok_or(AppError::OAuthEmailRequired)?;
 
         let write = match Self::link_identity_in_tx(
-            &mut tx,
+            &mut *tx,
             link_user_id,
             provider_id,
             email,
@@ -546,7 +514,7 @@ impl OAuthService {
         {
             Ok(write) => write,
             Err(e) => {
-                rollback_quietly(tx).await;
+                let _ = tx.rollback().await;
                 return Err(e);
             }
         };
@@ -554,7 +522,7 @@ impl OAuthService {
         let account = match write {
             LinkWrite::Created { account, .. } | LinkWrite::Existing { account, .. } => account,
             LinkWrite::UniqueRace => {
-                rollback_quietly(tx).await;
+                let _ = tx.rollback().await;
                 return self
                     .resolve_link_race(link_user_id, provider_id, &user_info.provider_user_id)
                     .await
@@ -567,7 +535,7 @@ impl OAuthService {
             }
         };
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
 
         Ok(OAuthCallbackOutcome::Linked {
             user,
@@ -755,22 +723,27 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
-        let write =
-            match Self::link_identity_in_tx(&mut tx, user_id, provider_id, email, provider_user_id)
-                .await
-            {
-                Ok(write) => write,
-                Err(e) => {
-                    rollback_quietly(tx).await;
-                    return Err(e);
-                }
-            };
+        let write = match Self::link_identity_in_tx(
+            &mut *tx,
+            user_id,
+            provider_id,
+            email,
+            provider_user_id,
+        )
+        .await
+        {
+            Ok(write) => write,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
         match write {
             LinkWrite::Created { user, account } => {
-                tx.commit().await.map_err(AppError::from)?;
+                tx.commit().await?;
 
                 tracing::info!(
                     event = "oauth_account_linked",
@@ -787,7 +760,7 @@ impl OAuthService {
             }
             LinkWrite::Existing { user, account } => {
                 // Read-only fast path: nothing was written.
-                rollback_quietly(tx).await;
+                let _ = tx.rollback().await;
                 Ok(LinkResult {
                     user,
                     account,
@@ -796,11 +769,14 @@ impl OAuthService {
                 })
             }
             LinkWrite::UniqueRace => {
-                rollback_quietly(tx).await;
+                let _ = tx.rollback().await;
                 let account = self
                     .resolve_link_race(user_id, provider_id, provider_user_id)
                     .await?;
-                let user = fetch_user_by_id(&self.db, user_id)
+                let user = self
+                    .store
+                    .users()
+                    .get_user_by_id(user_id)
                     .await?
                     .ok_or(AppError::NotFound)?;
                 Ok(LinkResult {
@@ -823,10 +799,16 @@ impl OAuthService {
         let email = email.trim().to_lowercase();
 
         // Case A: identity already linked to a user.
-        if let Some(link) =
-            fetch_link_by_provider_uid(&self.db, provider_id, provider_user_id).await?
+        if let Some(link) = self
+            .store
+            .oauth()
+            .get_account(provider_id, provider_user_id)
+            .await?
         {
-            let user = fetch_user_by_id(&self.db, link.user_id)
+            let user = self
+                .store
+                .users()
+                .get_user_by_id(link.user_id)
                 .await?
                 .ok_or(AppError::NotFound)?;
             return Ok(LinkResult {
@@ -838,7 +820,7 @@ impl OAuthService {
         }
 
         // Case B: a local account with the normalized email already exists.
-        if let Some(user) = fetch_user_by_email(&self.db, &email).await? {
+        if let Some(user) = self.store.users().get_user_by_email(&email).await? {
             return self
                 .attach_link(user, provider_id, &email, provider_user_id)
                 .await;
@@ -869,16 +851,19 @@ impl OAuthService {
             return Err(AppError::OAuthAccountLinkConflict);
         }
 
-        let account = oauth_account_row(user.id, provider_id, provider_user_id, email, Utc::now());
-
-        match insert_oauth_account(&self.db, &account).await {
-            Ok(()) => Ok(LinkResult {
+        match self
+            .store
+            .oauth()
+            .link_account(user.id, provider_id, provider_user_id, email)
+            .await
+        {
+            Ok(account) => Ok(LinkResult {
                 user,
                 account,
                 is_linked: true,
                 is_created: false,
             }),
-            Err(e) if is_unique_violation(&e) => {
+            Err(AppError::OAuthAccountLinkConflict) => {
                 let winner = self.relink_winner(provider_id, provider_user_id).await?;
                 if winner.user.id != user.id {
                     tracing::warn!(
@@ -892,7 +877,7 @@ impl OAuthService {
                 }
                 Ok(winner)
             }
-            Err(e) => Err(AppError::from(e)),
+            Err(e) => Err(e),
         }
     }
 
@@ -903,10 +888,16 @@ impl OAuthService {
         provider_id: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let link = fetch_link_by_provider_uid(&self.db, provider_id, provider_user_id)
+        let link = self
+            .store
+            .oauth()
+            .get_account(provider_id, provider_user_id)
             .await?
             .ok_or(AppError::NotFound)?;
-        let user = fetch_user_by_id(&self.db, link.user_id)
+        let user = self
+            .store
+            .users()
+            .get_user_by_id(link.user_id)
             .await?
             .ok_or(AppError::NotFound)?;
 
@@ -925,38 +916,49 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
-        let now = Utc::now();
-        let user_id = Uuid::new_v4();
-        let user = User {
-            id: user_id,
-            email: email.to_string(),
-            password_hash: OAUTH_UNUSABLE_PASSWORD_HASH.to_string(),
-            email_verified: true,
-            created_at: now,
-            updated_at: now,
-        };
-        let account = oauth_account_row(user_id, provider_id, provider_user_id, email, now);
+        let mut tx = self.store.begin().await?;
 
-        if let Err(e) = insert_user(&mut *tx, &user).await {
-            rollback_quietly(tx).await;
-            if is_unique_violation(&e) {
+        let mut user = match tx
+            .users()
+            .create_user(email, OAUTH_UNUSABLE_PASSWORD_HASH)
+            .await
+        {
+            Ok(user) => user,
+            Err(AppError::EmailAlreadyExists) => {
+                let _ = tx.rollback().await;
                 return self
                     .attach_link_to_raced_user(provider_id, email, provider_user_id)
                     .await;
             }
-            return Err(AppError::from(e));
-        }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
-        if let Err(e) = insert_oauth_account(&mut *tx, &account).await {
-            rollback_quietly(tx).await;
-            if is_unique_violation(&e) {
+        if let Err(e) = tx.users().set_email_verified(user.id, true).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+        user.email_verified = true;
+
+        let account = match tx
+            .oauth()
+            .link_account(user.id, provider_id, provider_user_id, email)
+            .await
+        {
+            Ok(account) => account,
+            Err(AppError::OAuthAccountLinkConflict) => {
+                let _ = tx.rollback().await;
                 return self.relink_winner(provider_id, provider_user_id).await;
             }
-            return Err(AppError::from(e));
-        }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
 
         Ok(LinkResult {
             user,
@@ -973,7 +975,10 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let user = fetch_user_by_email(&self.db, email)
+        let user = self
+            .store
+            .users()
+            .get_user_by_email(email)
             .await?
             .ok_or(AppError::NotFound)?;
         self.attach_link(user, provider_id, email, provider_user_id)
@@ -1016,21 +1021,25 @@ impl OAuthService {
     /// On `UniqueRace` the caller's transaction is aborted: roll it back and
     /// resolve via [`Self::resolve_link_race`].
     async fn link_identity_in_tx(
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut dyn StoreTx,
         user_id: Uuid,
         provider_id: &str,
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkWrite, AppError> {
-        let user = fetch_user_by_id(&mut **tx, user_id)
+        let user = tx
+            .users()
+            .get_user_by_id(user_id)
             .await?
             .ok_or(AppError::NotFound)?;
         if !user.email_verified {
             return Err(AppError::OAuthAccountLinkConflict);
         }
 
-        if let Some(link) =
-            fetch_link_by_provider_uid(&mut **tx, provider_id, provider_user_id).await?
+        if let Some(link) = tx
+            .oauth()
+            .get_account(provider_id, provider_user_id)
+            .await?
         {
             if link.user_id != user_id {
                 return Err(AppError::OAuthAccountLinkConflict);
@@ -1041,12 +1050,14 @@ impl OAuthService {
             });
         }
 
-        let account = oauth_account_row(user_id, provider_id, provider_user_id, email, Utc::now());
-
-        match insert_oauth_account(&mut **tx, &account).await {
-            Ok(()) => Ok(LinkWrite::Created { user, account }),
-            Err(e) if is_unique_violation(&e) => Ok(LinkWrite::UniqueRace),
-            Err(e) => Err(AppError::from(e)),
+        match tx
+            .oauth()
+            .link_account(user_id, provider_id, provider_user_id, email)
+            .await
+        {
+            Ok(account) => Ok(LinkWrite::Created { user, account }),
+            Err(AppError::OAuthAccountLinkConflict) => Ok(LinkWrite::UniqueRace),
+            Err(e) => Err(e),
         }
     }
 
@@ -1058,7 +1069,11 @@ impl OAuthService {
         provider_id: &str,
         provider_user_id: &str,
     ) -> Result<OAuthAccount, AppError> {
-        let link = fetch_link_by_provider_uid(&self.db, provider_id, provider_user_id).await?;
+        let link = self
+            .store
+            .oauth()
+            .get_account(provider_id, provider_user_id)
+            .await?;
 
         if let Some(link) = link
             && link.user_id == user_id
@@ -1102,56 +1117,42 @@ impl OAuthService {
 
     /// Unlinks an external provider, preventing account lockout if no usable password remains.
     pub async fn unlink_account(&self, user_id: Uuid, provider_id: &str) -> Result<(), AppError> {
-        let mut tx = self.db.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
         // Purge pending challenges before the users lock: their snapshot is the live
         // `password_hash`, which unlink never changes, so a challenge minted through
         // this provider would otherwise stay redeemable. Challenges-first mirrors
         // `reset_password` and the redemption lock order, and a rejection below rolls
         // back, so the purge only commits with the link delete.
-        sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+        tx.totp().delete_two_factor_tokens_for_user(user_id).await?;
 
         // Acquire exclusive row lock on user record to serialize concurrent unlinking.
-        let user = sqlx::query_as::<_, (String,)>(SELECT_USER_PASSWORD_HASH_FOR_NO_KEY_UPDATE)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?
+        let password_hash = tx
+            .users()
+            .get_password_hash_locked(user_id)
+            .await?
             .ok_or(AppError::NotFound)?;
 
-        let target_link: Option<(Uuid,)> = sqlx::query_as(SELECT_LINK_ID_BY_USER_PROVIDER)
-            .bind(user_id)
-            .bind(provider_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+        let accounts = tx.oauth().list_accounts_for_user(user_id).await?;
 
-        if target_link.is_none() {
+        if !accounts
+            .iter()
+            .any(|account| account.provider_id == provider_id)
+        {
+            let _ = tx.rollback().await;
             return Err(AppError::NotFound);
         }
 
-        if self
-            .remaining_auth_methods(&mut tx, user_id, provider_id, &user.0)
-            .await?
-            == 0
-        {
+        if self.remaining_auth_methods(&accounts, provider_id, &password_hash) == 0 {
+            let _ = tx.rollback().await;
             return Err(AppError::ValidationError(
                 "Cannot unlink the only authentication method".to_string(),
             ));
         }
 
-        sqlx::query(DELETE_USER_LINKS)
-            .bind(user_id)
-            .bind(provider_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+        tx.oauth().unlink_account(user_id, provider_id).await?;
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
 
         tracing::info!(
             event = "oauth_account_unlinked",
@@ -1164,43 +1165,33 @@ impl OAuthService {
 
     /// Counts the auth methods left after removing `provider_id`: a usable
     /// password plus other linked providers that are still enabled.
-    async fn remaining_auth_methods(
+    fn remaining_auth_methods(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
-        user_id: Uuid,
+        accounts: &[OAuthAccount],
         provider_id: &str,
         password_hash: &str,
-    ) -> Result<usize, AppError> {
-        let linked_accounts: Vec<(String,)> = sqlx::query_as(SELECT_PROVIDER_IDS_BY_USER)
-            .bind(user_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(AppError::from)?;
-
+    ) -> usize {
         let has_usable_password = !is_unusable_password_hash(password_hash);
-        let remaining_enabled_oauth_accounts = linked_accounts
-            .into_iter()
-            .filter(|(p,)| p != provider_id && self.providers.contains_key(p))
+        let remaining_enabled_oauth_accounts = accounts
+            .iter()
+            .filter(|account| {
+                account.provider_id != provider_id
+                    && self.providers.contains_key(&account.provider_id)
+            })
             .count();
 
-        Ok(has_usable_password as usize + remaining_enabled_oauth_accounts)
+        has_usable_password as usize + remaining_enabled_oauth_accounts
     }
 
     /// Lists all external identities linked to the given user.
     pub async fn list_linked_accounts(&self, user_id: Uuid) -> Result<Vec<OAuthAccount>, AppError> {
-        let accounts = sqlx::query_as::<_, OAuthAccount>(SELECT_ACCOUNTS_BY_USER)
-            .bind(user_id)
-            .fetch_all(&self.db)
-            .await
-            .map_err(AppError::from)?;
-
-        Ok(accounts)
+        self.store.oauth().list_accounts_for_user(user_id).await
     }
 
     /// Whether the initiating session is still live, under a row lock.
     async fn session_is_live(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut dyn StoreTx,
         user_id: Uuid,
         session_hash: Option<&str>,
     ) -> Result<bool, AppError> {
@@ -1208,14 +1199,7 @@ impl OAuthService {
             return Ok(false);
         };
 
-        let row: Option<Session> = sqlx::query_as::<_, Session>(SELECT_SESSION_BY_HASH_FOR_UPDATE)
-            .bind(hash)
-            .bind(user_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(AppError::from)?;
-
-        let Some(session) = row else {
+        let Some(session) = tx.sessions().get_session_locked(hash, user_id).await? else {
             return Ok(false);
         };
 
@@ -1226,96 +1210,11 @@ impl OAuthService {
     }
 }
 
-async fn fetch_user_by_id<'c, E>(executor: E, user_id: Uuid) -> Result<Option<User>, AppError>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query_as::<_, User>(SELECT_USER_BY_ID)
-        .bind(user_id)
-        .fetch_optional(executor)
-        .await
-        .map_err(AppError::from)
-}
-
-async fn fetch_user_by_email<'c, E>(executor: E, email: &str) -> Result<Option<User>, AppError>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query_as::<_, User>(SELECT_USER_BY_EMAIL_LOWER)
-        .bind(email)
-        .fetch_optional(executor)
-        .await
-        .map_err(AppError::from)
-}
-
-async fn fetch_link_by_provider_uid<'c, E>(
-    executor: E,
-    provider_id: &str,
-    provider_user_id: &str,
-) -> Result<Option<OAuthAccount>, AppError>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query_as::<_, OAuthAccount>(SELECT_LINK_BY_PROVIDER_UID)
-        .bind(provider_id)
-        .bind(provider_user_id)
-        .fetch_optional(executor)
-        .await
-        .map_err(AppError::from)
-}
-
-async fn insert_user<'c, E>(executor: E, user: &User) -> Result<(), sqlx::Error>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query(INSERT_USER)
-        .bind(user.id)
-        .bind(&user.email)
-        .bind(&user.password_hash)
-        .bind(user.email_verified)
-        .bind(user.created_at)
-        .bind(user.updated_at)
-        .execute(executor)
-        .await?;
-    Ok(())
-}
-
-async fn insert_oauth_account<'c, E>(executor: E, row: &OAuthAccount) -> Result<(), sqlx::Error>
-where
-    E: sqlx::Executor<'c, Database = Postgres>,
-{
-    sqlx::query(INSERT_OAUTH_ACCOUNT)
-        .bind(row.id)
-        .bind(row.user_id)
-        .bind(&row.provider_id)
-        .bind(&row.provider_user_id)
-        .bind(&row.email)
-        .bind(row.created_at)
-        .bind(row.updated_at)
-        .execute(executor)
-        .await?;
-    Ok(())
-}
-
-/// Rolls back without masking the original error.
-async fn rollback_quietly(tx: Transaction<'_, Postgres>) {
-    if let Err(err) = tx.rollback().await {
-        tracing::debug!(err = %err, "oauth transaction rollback failed");
-    }
-}
-
-/// Detects PostgreSQL unique constraint violation (SQLSTATE 23505).
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Database(db_err) => db_err.code().as_deref() == Some("23505"),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Connection, PgConnection};
 
@@ -1379,7 +1278,7 @@ mod tests {
             Arc::clone(&cfg_arc),
         ));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
-            store,
+            Arc::clone(&store),
             Arc::clone(&cfg_arc),
             Arc::new(crate::config::AppConfig::default()),
         ));
@@ -1394,7 +1293,7 @@ mod tests {
             }),
         );
 
-        OAuthService::with_providers(pool, cfg_arc, session_service, totp_service, providers)
+        OAuthService::with_providers(store, cfg_arc, session_service, totp_service, providers)
     }
 
     fn alice_user_info() -> UserInfo {
@@ -2022,7 +1921,7 @@ mod tests {
         let session_service =
             Arc::new(SessionService::new(Arc::clone(&store), Arc::clone(&config)));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
-            store,
+            Arc::clone(&store),
             Arc::clone(&config),
             Arc::new(crate::config::AppConfig::default()),
         ));
@@ -2035,13 +1934,7 @@ mod tests {
                 exchange_fail: false,
             }),
         );
-        OAuthService::with_providers(
-            pool.clone(),
-            config,
-            session_service,
-            totp_service,
-            providers,
-        )
+        OAuthService::with_providers(store, config, session_service, totp_service, providers)
     }
 
     fn extract_state_token(auth_url: &str) -> String {

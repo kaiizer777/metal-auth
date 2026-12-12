@@ -227,7 +227,7 @@ impl AppState {
             Arc::clone(&shared_config),
         ));
         let oauth_service = Arc::new(OAuthService::new(
-            pool.clone(),
+            Arc::clone(&store),
             shared_config,
             Arc::clone(&session_service),
             Arc::clone(&totp_service),

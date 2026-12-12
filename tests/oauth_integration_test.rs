@@ -85,7 +85,7 @@ async fn setup_oauth_test_app(
         Arc::clone(&cfg_arc),
     ));
     let oauth_service = Arc::new(OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         session_service.clone(),
         Arc::clone(&app.state.totp_service),

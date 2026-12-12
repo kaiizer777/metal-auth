@@ -96,7 +96,7 @@ async fn setup_app_with_providers(providers: HashMap<String, Arc<dyn OAuthProvid
         Arc::clone(&cfg_arc),
     ));
     let oauth_service = Arc::new(OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         Arc::clone(&session_service),
         Arc::clone(&app.state.totp_service),

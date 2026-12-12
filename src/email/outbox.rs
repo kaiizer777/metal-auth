@@ -840,6 +840,16 @@ mod tests {
         ) -> Result<crate::db::store::RateHitOutcome, AppError> {
             Err(AppError::Internal)
         }
+        async fn record_rate_hits_dual(
+            &self,
+            _first_key: &str,
+            _first: crate::db::store::RateHitSpec,
+            _second_key: &str,
+            _second: crate::db::store::RateHitSpec,
+            _max_entries: usize,
+        ) -> Result<crate::db::store::DualRateHitOutcome, AppError> {
+            Err(AppError::Internal)
+        }
         async fn pop_rate_attempt(&self, _key: &str, _window: Duration) -> Result<(), AppError> {
             Err(AppError::Internal)
         }

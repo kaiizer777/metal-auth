@@ -265,21 +265,6 @@ pub enum DualRateHitOutcome {
     SecondRejected(RateHitRejection),
 }
 
-impl From<RateHitOutcome> for RateHitRejection {
-    fn from(outcome: RateHitOutcome) -> Self {
-        match outcome {
-            RateHitOutcome::Admitted { .. } => RateHitRejection::Exceeded(1),
-            RateHitOutcome::Exceeded {
-                retry_after_secs, ..
-            } => RateHitRejection::Exceeded(retry_after_secs),
-            RateHitOutcome::Lockout {
-                retry_after_secs, ..
-            } => RateHitRejection::Lockout(retry_after_secs),
-            RateHitOutcome::CapacityExhausted => RateHitRejection::CapacityExhausted,
-        }
-    }
-}
-
 /// Capacity rejection of a dual recording, attributed to the new key
 /// that does not fit: with room for one new key the second new key
 /// loses; existing keys are exempt.
@@ -354,49 +339,7 @@ pub trait SharedStateStore: Send + Sync {
         second_key: &str,
         second: RateHitSpec,
         max_entries: usize,
-    ) -> Result<DualRateHitOutcome, AppError> {
-        let first_outcome = self
-            .record_rate_hit(
-                first_key,
-                first.window,
-                first.max_attempts,
-                first.cooldown,
-                max_entries,
-            )
-            .await?;
-        if !matches!(first_outcome, RateHitOutcome::Admitted { .. }) {
-            return Ok(DualRateHitOutcome::FirstRejected(RateHitRejection::from(
-                first_outcome,
-            )));
-        }
-        let second_outcome = self
-            .record_rate_hit(
-                second_key,
-                second.window,
-                second.max_attempts,
-                second.cooldown,
-                max_entries,
-            )
-            .await?;
-        if matches!(second_outcome, RateHitOutcome::Admitted { .. }) {
-            return Ok(DualRateHitOutcome::Admitted);
-        }
-        let first_newly_inserted = matches!(
-            first_outcome,
-            RateHitOutcome::Admitted {
-                newly_inserted: true
-            }
-        );
-        let rollback = if first_newly_inserted {
-            self.reset_rate_key(first_key).await
-        } else {
-            self.pop_rate_attempt(first_key, first.window).await
-        };
-        let _ = rollback;
-        Ok(DualRateHitOutcome::SecondRejected(RateHitRejection::from(
-            second_outcome,
-        )))
-    }
+    ) -> Result<DualRateHitOutcome, AppError>;
 
     /// Remove the most recent recorded attempt under `key`, if any.
     async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError>;

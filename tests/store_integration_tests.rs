@@ -5,8 +5,8 @@ use std::time::Duration;
 use chrono::Utc;
 use common::setup_test_app;
 use metal_auth::{
-    DatabaseBackend, DatabaseStore, OAuthConfig, OAuthStateManager, RateHitOutcome,
-    RateLimitConfig, RateLimiter, SharedStateStore,
+    DatabaseBackend, DatabaseStore, DualRateHitOutcome, OAuthConfig, OAuthStateManager,
+    RateHitOutcome, RateHitRejection, RateHitSpec, RateLimitConfig, RateLimiter, SharedStateStore,
 };
 use sha2::Digest;
 use uuid::Uuid;
@@ -652,88 +652,95 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
 
     // Only this binary uses the shared tables; clear stale rows from prior runs.
     let shared = store.shared_state_store();
-    shared
-        .prune_expired(at(31_536_000))
-        .await
-        .expect("initial prune");
+    shared.set_test_now(Some(at(31_536_000)));
+    shared.prune_expired().await.expect("initial prune");
 
     // Capacity: expired rows are pruned before counting a new key.
     let expired_key = key("expired");
     let cap_key = key("cap");
     let other_key = key("other");
+    shared.set_test_now(Some(at(0)));
     assert_eq!(
         shared
-            .record_rate_hit(&expired_key, at(0), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&expired_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record expired-to-be key"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(11)));
     assert_eq!(
         shared
-            .record_rate_hit(&cap_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record after expired prune"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(11)));
     // At capacity, a new key evicts the soonest-expiring unlocked row
     // instead of being rejected: cap_key is admitted over, then re-hit
     // as newly inserted after other_key evicted it.
     assert_eq!(
         shared
-            .record_rate_hit(&other_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&other_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record over capacity"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(12)));
     assert_eq!(
         shared
-            .record_rate_hit(&cap_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("re-hit evicted key"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(12)));
     // Existing keys are exempt from capacity and still evaluated.
     assert_eq!(
         shared
-            .record_rate_hit(&cap_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record existing key at capacity"),
         RateHitOutcome::Admitted {
             newly_inserted: false
         }
     );
+    shared.set_test_now(Some(at(31_536_000)));
 
     // All-locked residue: with every row locked, a new key is genuinely
     // exhausted and the locked row survives (never evicted).
     shared
-        .prune_expired(at(31_536_000))
+        .prune_expired()
         .await
         .expect("clear rows for all-locked leg");
+    shared.set_test_now(Some(at(100)));
     assert!(matches!(
         shared
-            .record_rate_hit(&cap_key, at(100), window, 0, cooldown, 1)
+            .record_rate_hit(&cap_key, window, 0, cooldown, 1)
             .await
             .expect("seed locked row"),
         RateHitOutcome::Lockout { .. }
     ));
+    shared.set_test_now(Some(at(101)));
     assert_eq!(
         shared
-            .record_rate_hit(&other_key, at(101), window, 5, None, 1)
+            .record_rate_hit(&other_key, window, 5, None, 1)
             .await
             .expect("record over all-locked capacity"),
         RateHitOutcome::CapacityExhausted
     );
+    shared.set_test_now(Some(at(102)));
     assert!(matches!(
         shared
-            .record_rate_hit(&cap_key, at(102), window, 5, None, 1)
+            .record_rate_hit(&cap_key, window, 5, None, 1)
             .await
             .expect("re-hit locked row"),
         RateHitOutcome::Lockout { .. }
@@ -748,45 +755,50 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
     let early_key = key("early");
     let late_key = key("late");
     let fresh_key = key("fresh");
+    shared.set_test_now(Some(at(200)));
     assert_eq!(
         shared
-            .record_rate_hit(&early_key, at(200), Duration::from_secs(10), 5, None, 2)
+            .record_rate_hit(&early_key, Duration::from_secs(10), 5, None, 2)
             .await
             .expect("record early-expiring row"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(201)));
     assert_eq!(
         shared
-            .record_rate_hit(&late_key, at(201), window, 5, None, 2)
+            .record_rate_hit(&late_key, window, 5, None, 2)
             .await
             .expect("record late-expiring row"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(202)));
     assert_eq!(
         shared
-            .record_rate_hit(&fresh_key, at(202), window, 5, None, 2)
+            .record_rate_hit(&fresh_key, window, 5, None, 2)
             .await
             .expect("record fresh row over capacity"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(203)));
     assert_eq!(
         shared
-            .record_rate_hit(&late_key, at(203), window, 5, None, 2)
+            .record_rate_hit(&late_key, window, 5, None, 2)
             .await
             .expect("re-hit surviving row"),
         RateHitOutcome::Admitted {
             newly_inserted: false
         }
     );
+    shared.set_test_now(Some(at(204)));
     assert_eq!(
         shared
-            .record_rate_hit(&early_key, at(204), window, 5, None, 2)
+            .record_rate_hit(&early_key, window, 5, None, 2)
             .await
             .expect("re-hit evicted row"),
         RateHitOutcome::Admitted {
@@ -800,27 +812,30 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
     // Admit to lockout; an active lockout records nothing.
     let shared = store.shared_state_store();
     let lock_key = key("lock");
+    shared.set_test_now(Some(at(100)));
     assert_eq!(
         shared
-            .record_rate_hit(&lock_key, at(100), window, 2, cooldown, 100)
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
             .await
             .expect("first hit"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared.set_test_now(Some(at(101)));
     assert_eq!(
         shared
-            .record_rate_hit(&lock_key, at(101), window, 2, cooldown, 100)
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
             .await
             .expect("second hit"),
         RateHitOutcome::Admitted {
             newly_inserted: false
         }
     );
+    shared.set_test_now(Some(at(102)));
     assert_eq!(
         shared
-            .record_rate_hit(&lock_key, at(102), window, 2, cooldown, 100)
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
             .await
             .expect("lockout hit"),
         RateHitOutcome::Lockout {
@@ -828,9 +843,10 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
             newly_inserted: false
         }
     );
+    shared.set_test_now(Some(at(103)));
     assert_eq!(
         shared
-            .record_rate_hit(&lock_key, at(103), window, 2, cooldown, 100)
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
             .await
             .expect("locked hit"),
         RateHitOutcome::Lockout {
@@ -838,24 +854,27 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
             newly_inserted: false
         }
     );
+    shared.set_test_now(Some(at(104)));
     assert_eq!(
         shared
-            .remaining_cooldown(&lock_key, at(104))
+            .remaining_cooldown(&lock_key)
             .await
             .expect("remaining cooldown"),
         Some(298)
     );
+    shared.set_test_now(Some(at(104)));
     assert_eq!(
         shared
-            .remaining_cooldown(&key("unknown"), at(104))
+            .remaining_cooldown(&key("unknown"))
             .await
             .expect("unknown cooldown"),
         None
     );
+    shared.set_test_now(Some(at(403)));
     // Expired lockout clears attempts and admits fresh.
     assert_eq!(
         shared
-            .record_rate_hit(&lock_key, at(403), window, 2, cooldown, 100)
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
             .await
             .expect("hit after lockout expiry"),
         RateHitOutcome::Admitted {
@@ -865,32 +884,38 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
 
     // Pop frees one slot; pop on a missing key is a no-op.
     let pop_key = key("pop");
+    shared.set_test_now(Some(at(500)));
     shared
-        .record_rate_hit(&pop_key, at(500), window, 2, None, 100)
+        .record_rate_hit(&pop_key, window, 2, None, 100)
         .await
         .expect("pop first");
+    shared.set_test_now(Some(at(501)));
     shared
-        .record_rate_hit(&pop_key, at(501), window, 2, None, 100)
+        .record_rate_hit(&pop_key, window, 2, None, 100)
         .await
         .expect("pop second");
+    shared.set_test_now(Some(at(502)));
     assert!(matches!(
         shared
-            .record_rate_hit(&pop_key, at(502), window, 2, None, 100)
+            .record_rate_hit(&pop_key, window, 2, None, 100)
             .await
             .expect("pop exceeded"),
         RateHitOutcome::Exceeded { .. }
     ));
+    shared.set_test_now(Some(at(503)));
     shared
-        .pop_rate_attempt(&key("missing"), at(503), window)
+        .pop_rate_attempt(&key("missing"), window)
         .await
         .expect("pop missing");
+    shared.set_test_now(Some(at(503)));
     shared
-        .pop_rate_attempt(&pop_key, at(503), window)
+        .pop_rate_attempt(&pop_key, window)
         .await
         .expect("pop existing");
+    shared.set_test_now(Some(at(504)));
     assert_eq!(
         shared
-            .record_rate_hit(&pop_key, at(504), window, 2, None, 100)
+            .record_rate_hit(&pop_key, window, 2, None, 100)
             .await
             .expect("hit after pop"),
         RateHitOutcome::Admitted {
@@ -904,15 +929,121 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
         .reset_rate_key(&key("missing"))
         .await
         .expect("reset missing");
+    shared.set_test_now(Some(at(505)));
     assert_eq!(
         shared
-            .record_rate_hit(&pop_key, at(505), window, 2, None, 100)
+            .record_rate_hit(&pop_key, window, 2, None, 100)
             .await
             .expect("hit after reset"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+
+    // Dual recording: both survive at cap=2; at cap=1 neither persists.
+    let dual_spec = |max_attempts: u32| RateHitSpec {
+        window,
+        max_attempts,
+        cooldown: None,
+    };
+    let dual_a = key("dual_a");
+    let dual_b = key("dual_b");
+    let dual_c = key("dual_c");
+    shared.set_test_now(Some(at(600)));
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_a, dual_spec(1), &dual_b, dual_spec(1), 2)
+            .await
+            .expect("dual at cap=2"),
+        DualRateHitOutcome::Admitted
+    );
+    shared.set_test_now(Some(at(601)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_a, window, 1, None, 2)
+            .await
+            .expect("dual_a re-hit"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_b, window, 1, None, 2)
+            .await
+            .expect("dual_b re-hit"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
+    shared.reset_rate_key(&dual_b).await.expect("clear dual_b");
+    shared.set_test_now(Some(at(610)));
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_a, dual_spec(5), &dual_b, dual_spec(5), 1)
+            .await
+            .expect("dual at cap=1"),
+        DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+    );
+    shared.set_test_now(Some(at(611)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&dual_a, window, 5, None, 10)
+            .await
+            .expect("dual_a after failed dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&dual_b, window, 5, None, 10)
+            .await
+            .expect("dual_b after failed dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
+    shared.reset_rate_key(&dual_b).await.expect("clear dual_b");
+
+    // A rolled-back dual cannot erase a concurrent legitimate charge:
+    // seed one attempt on dual_a, race a single charge against a dual
+    // that fails capacity on dual_c, then dual_a holds exactly two.
+    shared.set_test_now(Some(at(620)));
+    shared
+        .record_rate_hit(&dual_a, window, 10, None, 10)
+        .await
+        .expect("seed dual_a");
+    shared.set_test_now(Some(at(621)));
+    let concurrent = {
+        let shared = shared.clone();
+        let dual_a = dual_a.clone();
+        tokio::spawn(async move {
+            shared
+                .record_rate_hit(&dual_a, window, 2, None, 10)
+                .await
+                .expect("concurrent charge")
+        })
+    };
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_a, dual_spec(10), &dual_c, dual_spec(10), 1)
+            .await
+            .expect("racing dual"),
+        DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+    );
+    assert!(matches!(
+        concurrent.await.expect("concurrent task"),
+        RateHitOutcome::Admitted { .. }
+    ));
+    shared.set_test_now(Some(at(622)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_a, window, 2, None, 10)
+            .await
+            .expect("dual_a after race"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
+    shared.reset_rate_key(&dual_c).await.expect("clear dual_c");
 
     // Claims: first wins, replay loses, an expired row can be reclaimed.
     let hash: [u8; 32] = sha2::Sha256::digest(format!("claim_{suffix}").as_bytes()).into();
@@ -954,15 +1085,9 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
 
     // Prune removes expired window and claim rows; a second prune finds none.
     let prune_key = key("prune");
+    shared.set_test_now(Some(base - chrono::Duration::hours(1)));
     shared
-        .record_rate_hit(
-            &prune_key,
-            base - chrono::Duration::hours(1),
-            Duration::from_secs(10),
-            5,
-            None,
-            100,
-        )
+        .record_rate_hit(&prune_key, Duration::from_secs(10), 5, None, 100)
         .await
         .expect("record prunable");
     let prunable_hash: [u8; 32] =
@@ -977,15 +1102,15 @@ async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
             .expect("claim prunable")
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let pruned = shared.prune_expired(Utc::now()).await.expect("prune");
+    shared.set_test_now(None);
+    let pruned = shared.prune_expired().await.expect("prune");
     assert!(pruned >= 2, "expected at least 2 pruned rows, got {pruned}");
-    assert_eq!(
-        shared.prune_expired(Utc::now()).await.expect("prune again"),
-        0
-    );
+    shared.set_test_now(None);
+    assert_eq!(shared.prune_expired().await.expect("prune again"), 0);
+    shared.set_test_now(None);
     assert_eq!(
         shared
-            .record_rate_hit(&prune_key, Utc::now(), window, 5, None, 100)
+            .record_rate_hit(&prune_key, window, 5, None, 100)
             .await
             .expect("hit after prune"),
         RateHitOutcome::Admitted {
@@ -1084,83 +1209,88 @@ async fn assert_shared_state_cross_instance(
         }
     }
     assert_eq!(wins, 1, "exactly one concurrent claim may win");
+    shared_a.set_test_now(Some(Utc::now() + chrono::Duration::days(365)));
 
     // (4) Capacity and prune sanity across instances (synthetic times).
-    shared_a
-        .prune_expired(Utc::now() + chrono::Duration::days(365))
-        .await
-        .expect("clear shared rows");
+    shared_a.prune_expired().await.expect("clear shared rows");
     let base = Utc::now();
     let at = |secs: i64| base + chrono::Duration::seconds(secs);
     let expired_key = format!("xinst_{suffix}_expired");
     let cap1_key = format!("xinst_{suffix}_cap1");
     let cap2_key = format!("xinst_{suffix}_cap2");
+    shared_a.set_test_now(Some(at(0)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&expired_key, at(0), Duration::from_secs(10), 5, None, 100)
+            .record_rate_hit(&expired_key, Duration::from_secs(10), 5, None, 100)
             .await
             .expect("record expired row"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_b.set_test_now(Some(at(11)));
     assert!(
         shared_b
-            .prune_expired(at(11))
+            .prune_expired()
             .await
             .expect("cross-instance prune")
             >= 1
     );
+    shared_b.set_test_now(Some(at(11)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&cap1_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap1_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record cap1 at cap=1 after prune"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_a.set_test_now(Some(at(11)));
     // Over capacity through the other instance: admitted by evicting
     // cap1, and instance B then observes cap1 as newly inserted again.
     assert_eq!(
         shared_a
-            .record_rate_hit(&cap2_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap2_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("record cap2 over capacity"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_b.set_test_now(Some(at(12)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&cap1_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap1_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("re-hit evicted cap1 via second instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_a.set_test_now(Some(at(12)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&cap1_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .record_rate_hit(&cap1_key, Duration::from_secs(10), 5, None, 1)
             .await
             .expect("existing cap1 via first instance"),
         RateHitOutcome::Admitted {
             newly_inserted: false
         }
     );
+    shared_a.set_test_now(Some(at(31_536_000)));
 
     // All-locked residue across instances: no evictable row, so a new key
     // exhausts and the locked row survives on the other instance too.
     shared_a
-        .prune_expired(at(31_536_000))
+        .prune_expired()
         .await
         .expect("clear rows for all-locked leg");
+    shared_b.set_test_now(Some(at(100)));
     assert!(matches!(
         shared_b
             .record_rate_hit(
                 &cap1_key,
-                at(100),
                 Duration::from_secs(60),
                 0,
                 Some(Duration::from_secs(300)),
@@ -1170,124 +1300,138 @@ async fn assert_shared_state_cross_instance(
             .expect("seed locked row via second instance"),
         RateHitOutcome::Lockout { .. }
     ));
+    shared_a.set_test_now(Some(at(101)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&cap2_key, at(101), Duration::from_secs(60), 5, None, 1)
+            .record_rate_hit(&cap2_key, Duration::from_secs(60), 5, None, 1)
             .await
             .expect("record over all-locked capacity"),
         RateHitOutcome::CapacityExhausted
     );
+    shared_b.set_test_now(Some(at(102)));
     assert!(matches!(
         shared_b
-            .record_rate_hit(&cap1_key, at(102), Duration::from_secs(60), 5, None, 1)
+            .record_rate_hit(&cap1_key, Duration::from_secs(60), 5, None, 1)
             .await
             .expect("re-hit locked row via second instance"),
         RateHitOutcome::Lockout { .. }
     ));
+    shared_a.set_test_now(Some(at(31_536_000)));
 
     // Survivor selection across instances: with two unlocked candidates
     // at capacity, the soonest-expiring row is the victim and the
     // later-expiring row keeps its counter.
     shared_a
-        .prune_expired(at(31_536_000))
+        .prune_expired()
         .await
         .expect("clear rows for survivor leg");
     let early_key = format!("xinst_{suffix}_early");
     let late_key = format!("xinst_{suffix}_late");
     let fresh_key = format!("xinst_{suffix}_fresh");
+    shared_a.set_test_now(Some(at(200)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&early_key, at(200), Duration::from_secs(10), 5, None, 2)
+            .record_rate_hit(&early_key, Duration::from_secs(10), 5, None, 2)
             .await
             .expect("record early-expiring candidate via first instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_b.set_test_now(Some(at(201)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&late_key, at(201), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&late_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("record late-expiring candidate via second instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_a.set_test_now(Some(at(202)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&fresh_key, at(202), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&fresh_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("record fresh row over capacity via first instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_b.set_test_now(Some(at(203)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&late_key, at(203), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&late_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("re-hit surviving candidate via second instance"),
         RateHitOutcome::Admitted {
             newly_inserted: false
         }
     );
+    shared_b.set_test_now(Some(at(204)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&early_key, at(204), Duration::from_secs(10), 5, None, 2)
+            .record_rate_hit(&early_key, Duration::from_secs(10), 5, None, 2)
             .await
             .expect("re-hit evicted candidate via second instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_a.set_test_now(Some(at(31_536_000)));
 
     // Tie-break: equal expiries evict the smallest key.
     shared_a
-        .prune_expired(at(31_536_000))
+        .prune_expired()
         .await
         .expect("clear rows for tie-break leg");
     let tie_a_key = format!("xinst_{suffix}_tie_a");
     let tie_b_key = format!("xinst_{suffix}_tie_b");
     let tie_fresh_key = format!("xinst_{suffix}_tie_fresh");
+    shared_b.set_test_now(Some(at(300)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&tie_b_key, at(300), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&tie_b_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("record tie candidate b via second instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_a.set_test_now(Some(at(300)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&tie_a_key, at(300), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&tie_a_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("record tie candidate a via first instance"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_a.set_test_now(Some(at(301)));
     assert_eq!(
         shared_a
-            .record_rate_hit(&tie_fresh_key, at(301), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&tie_fresh_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("record fresh row over tied capacity"),
         RateHitOutcome::Admitted {
             newly_inserted: true
         }
     );
+    shared_b.set_test_now(Some(at(302)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&tie_b_key, at(302), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&tie_b_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("re-hit tie survivor via second instance"),
         RateHitOutcome::Admitted {
             newly_inserted: false
         }
     );
+    shared_b.set_test_now(Some(at(303)));
     assert_eq!(
         shared_b
-            .record_rate_hit(&tie_a_key, at(303), Duration::from_secs(60), 5, None, 2)
+            .record_rate_hit(&tie_a_key, Duration::from_secs(60), 5, None, 2)
             .await
             .expect("re-hit evicted tie candidate via second instance"),
         RateHitOutcome::Admitted {
@@ -1530,6 +1674,74 @@ async fn test_store_get_user_by_email_case_insensitive() {
     assert_get_user_by_email_case_insensitive(app.state.store().as_ref()).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_pg_clock_advance_during_lock_wait_cannot_shrink_lockout() {
+    let app = setup_test_app().await.expect("test app initialization");
+    let url = app.state.config.database_url.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .min_connections(1)
+        .connect(&url)
+        .await
+        .expect("postgres pool");
+    let store = metal_auth::PostgresStore::new(pool.clone());
+    let shared = store.shared_state_store();
+    let key = format!("heldlock_{}", Uuid::new_v4());
+    let base = Utc::now();
+    shared.set_test_now(Some(base));
+    shared
+        .record_rate_hit(&key, Duration::from_secs(60), 5, None, 10)
+        .await
+        .expect("seed held-lock row");
+
+    // Hold the row lock from a raw transaction; the recording below
+    // must sample its clock only after that lock is released.
+    let mut holder = pool.begin().await.expect("holder tx");
+    sqlx::query("SELECT key FROM rate_limit_windows WHERE key = $1 FOR UPDATE")
+        .bind(&key)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("holder lock");
+    let waiting = {
+        let shared = shared.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            shared
+                .record_rate_hit(
+                    &key,
+                    Duration::from_secs(60),
+                    0,
+                    Some(Duration::from_secs(300)),
+                    10,
+                )
+                .await
+                .expect("waiting hit")
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    shared.set_test_now(Some(base + chrono::Duration::seconds(100)));
+    holder.commit().await.expect("holder commit");
+    assert_eq!(
+        waiting.await.expect("waiting task"),
+        RateHitOutcome::Lockout {
+            retry_after_secs: 300,
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared
+            .remaining_cooldown(&key)
+            .await
+            .expect("cooldown lookup"),
+        Some(300)
+    );
+    shared
+        .reset_rate_key(&key)
+        .await
+        .expect("clear held-lock row");
+    shared.set_test_now(None);
+}
+
 #[tokio::test]
 async fn test_store_shared_state_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -1670,6 +1882,69 @@ mod mysql_contract_tests {
             return;
         };
         assert_get_user_by_email_case_insensitive(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mysql_clock_advance_during_lock_wait_cannot_shrink_lockout() {
+        let Some(store) = get_mysql_store().await else {
+            eprintln!(
+                "skipping test_mysql_clock_advance_during_lock_wait: MYSQL_DATABASE_URL not set"
+            );
+            return;
+        };
+        let shared = store.shared_state_store();
+        let key = format!("heldlock_{}", Uuid::new_v4());
+        let base = Utc::now();
+        shared.set_test_now(Some(base));
+        shared
+            .record_rate_hit(&key, Duration::from_secs(60), 5, None, 10)
+            .await
+            .expect("seed held-lock row");
+
+        let mut holder = store.pool().begin().await.expect("holder tx");
+        sqlx::query("SELECT `key` FROM rate_limit_windows WHERE `key` = ? FOR UPDATE")
+            .bind(&key)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("holder lock");
+        let waiting = {
+            let shared = shared.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                shared
+                    .record_rate_hit(
+                        &key,
+                        Duration::from_secs(60),
+                        0,
+                        Some(Duration::from_secs(300)),
+                        10,
+                    )
+                    .await
+                    .expect("waiting hit")
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shared.set_test_now(Some(base + chrono::Duration::seconds(100)));
+        holder.commit().await.expect("holder commit");
+        assert_eq!(
+            waiting.await.expect("waiting task"),
+            RateHitOutcome::Lockout {
+                retry_after_secs: 300,
+                newly_inserted: false
+            }
+        );
+        assert_eq!(
+            shared
+                .remaining_cooldown(&key)
+                .await
+                .expect("cooldown lookup"),
+            Some(300)
+        );
+        shared
+            .reset_rate_key(&key)
+            .await
+            .expect("clear held-lock row");
+        shared.set_test_now(None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

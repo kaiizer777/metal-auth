@@ -6,7 +6,7 @@ use tokio::time::sleep;
 
 use crate::{
     config::{RateLimitConfig, TotpConfig},
-    db::{RateHitOutcome, SharedStateStore},
+    db::{DualRateHitOutcome, RateHitOutcome, RateHitRejection, RateHitSpec, SharedStateStore},
     error::{AppError, ErrorCode},
 };
 
@@ -468,7 +468,7 @@ impl RateLimiter {
         self.check_dual_keys(&ip_key, &acct_key).await
     }
 
-    /// Internal dual-key evaluation with rollback on capacity failure.
+    /// Internal dual-key evaluation as one atomic store recording.
     async fn check_dual_keys(
         &self,
         first_key: &str,
@@ -477,45 +477,30 @@ impl RateLimiter {
         if !self.config.enabled {
             return Ok(());
         }
-        let (first_admission, first_res) = self
-            .check_internal(
-                first_key,
-                self.config.max_attempts,
-                self.config.window(),
-                Some(self.config.cooldown()),
-            )
-            .await;
-        first_res?;
-
-        let (_, second_res) = self
-            .check_internal(
-                second_key,
-                self.config.max_attempts,
-                self.config.window(),
-                Some(self.config.cooldown()),
-            )
-            .await;
-
-        if let Err(e) = second_res {
-            if e == RateLimitRejection::CapacityExhausted {
-                let rollback = if first_admission == KeyAdmission::NewlyInserted {
-                    self.store.reset_rate_key(first_key).await
-                } else {
-                    self.store
-                        .pop_rate_attempt(first_key, self.config.window())
-                        .await
-                };
-                if let Err(e) = rollback {
-                    tracing::warn!(
-                        event = "rate_limiter_rollback_failed",
-                        key_prefix = Self::key_prefix(first_key),
-                        error = %e,
-                    );
-                }
+        let spec = RateHitSpec {
+            window: self.config.window(),
+            max_attempts: self.config.max_attempts,
+            cooldown: Some(self.config.cooldown()),
+        };
+        let outcome = match self
+            .store
+            .record_rate_hits_dual(first_key, spec, second_key, spec, self.max_entries)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(Self::store_unavailable(first_key, &error));
             }
-            return Err(e);
+        };
+        match outcome {
+            DualRateHitOutcome::Admitted => Ok(()),
+            DualRateHitOutcome::FirstRejected(rejection)
+            | DualRateHitOutcome::SecondRejected(rejection) => Err(match rejection {
+                RateHitRejection::Exceeded(secs) => RateLimitRejection::Exceeded(secs),
+                RateHitRejection::Lockout(secs) => RateLimitRejection::Lockout(secs),
+                RateHitRejection::CapacityExhausted => RateLimitRejection::CapacityExhausted,
+            }),
         }
-        Ok(())
     }
 
     /// Reset rate limit counter for an account only, leaving IP counters intact.
@@ -903,11 +888,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rate_limit_dual_key_rollback_on_capacity_failure() {
-        // Sequential rollback coverage no longer exists under eviction:
-        // the second key usually evicts an unlocked row instead of
-        // exhausting. The rollback code is retained for the race window
-        // and the all-locked case (see capacity_rejection test).
+    async fn dual_both_keys_survive_at_cap2_after_evicting_filler() {
+        // The atomic dual evicts excluding both incoming keys, so the
+        // filler is the victim and both charges survive at cap=2.
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
@@ -916,26 +899,18 @@ mod tests {
         };
         let limiter = limiter_with_capacity(config, 2);
 
-        // Filler expires soonest (5s window vs the config's 60s).
         assert!(limiter.allow("filler", 5, Duration::from_secs(5)).await);
-
-        // IP admitted filling capacity; account admission evicts the
-        // filler, not the just-inserted IP row (latest expiry).
         assert!(
             limiter
                 .check_dual("192.0.2.1", "victim@example.com")
                 .await
                 .is_ok()
         );
-
-        // IP charge survived: it holds 1 attempt, so exactly 4 more
-        // admit before the max of 5 trips.
         for _ in 0..4 {
             assert!(limiter.check_ip("192.0.2.1").await.is_ok());
         }
         assert!(limiter.check_ip("192.0.2.1").await.is_err());
     }
-
     #[tokio::test]
     async fn test_rate_limit_remaining_cooldown_accuracy() {
         let config = RateLimitConfig {
@@ -1116,13 +1091,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dual_key_rollback_accuracy_on_capacity_failure() {
-        // Under eviction, sequential second-key exhaustion is reachable
-        // only via the race window or all-locked rows; the rollback code
-        // in check_dual_keys is retained unchanged for those cases and
-        // is not claimed as sequentially covered here. This test proves
-        // the all-locked residue: a dual call at full locked capacity
-        // rejects CapacityExhausted and inserts nothing for the IP key.
+    async fn dual_capacity_failure_persists_neither_key() {
+        // At cap=1 with the only slot locked, the atomic dual cannot
+        // admit either new key: nothing is persisted for either.
         let store = InMemorySharedStateStore::new();
         let config = RateLimitConfig {
             enabled: true,
@@ -1131,7 +1102,6 @@ mod tests {
             login_cooldown_secs: 60,
         };
         let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
-        // Seed the only slot as locked.
         store
             .record_rate_hit(
                 "ip:192.0.2.99",
@@ -1145,20 +1115,36 @@ mod tests {
 
         let res = limiter.check_dual("192.0.2.1", "victim@example.com").await;
         assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
+        // Neither key persisted: each is a fresh insertion afterwards.
         assert_eq!(
             store
-                .remaining_cooldown("ip:192.0.2.1")
+                .record_rate_hit("ip:192.0.2.1", Duration::from_secs(60), 5, None, 10)
                 .await
-                .expect("cooldown lookup"),
-            None
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
         );
-        // The locked row survived: still locked out, never evicted.
+        assert_eq!(
+            store
+                .record_rate_hit(
+                    "account:victim@example.com",
+                    Duration::from_secs(60),
+                    5,
+                    None,
+                    10
+                )
+                .await
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
         assert!(matches!(
             limiter.check_ip("192.0.2.99").await.unwrap_err(),
             RateLimitRejection::Lockout(_)
         ));
     }
-
     #[tokio::test]
     async fn test_reclaim_preserves_explicit_duration_zero() {
         let limiter = limiter_with_capacity(RateLimitConfig::default(), 1);
@@ -1690,82 +1676,32 @@ mod tests {
         assert!(limiter_b.allow(key, 2, window).await);
     }
 
-    struct FailingRollbackStore {
-        inner: InMemorySharedStateStore,
-    }
-
-    #[async_trait::async_trait]
-    impl SharedStateStore for FailingRollbackStore {
-        async fn record_rate_hit(
-            &self,
-            key: &str,
-            window: Duration,
-            max_attempts: u32,
-            cooldown: Option<Duration>,
-            max_entries: usize,
-        ) -> Result<RateHitOutcome, AppError> {
-            // Simulate the race-window exhaustion that eviction makes
-            // unreachable sequentially: the account (second) key always
-            // exhausts, so check_dual_keys attempts rollback below.
-            if key.starts_with("account:") {
-                return Ok(RateHitOutcome::CapacityExhausted);
-            }
-            self.inner
-                .record_rate_hit(key, window, max_attempts, cooldown, max_entries)
-                .await
-        }
-
-        async fn pop_rate_attempt(&self, _key: &str, _window: Duration) -> Result<(), AppError> {
-            Err(AppError::DatabaseUnavailable(crate::error::DbError::new(
-                "Database unavailable",
-            )))
-        }
-
-        async fn reset_rate_key(&self, _key: &str) -> Result<(), AppError> {
-            Err(AppError::DatabaseUnavailable(crate::error::DbError::new(
-                "Database unavailable",
-            )))
-        }
-
-        async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
-            self.inner.remaining_cooldown(key).await
-        }
-
-        async fn prune_expired(&self) -> Result<u64, AppError> {
-            self.inner.prune_expired().await
-        }
-
-        async fn claim_oauth_state(
-            &self,
-            token_hash: [u8; 32],
-            expires_at: chrono::DateTime<chrono::Utc>,
-        ) -> Result<bool, AppError> {
-            self.inner.claim_oauth_state(token_hash, expires_at).await
-        }
-    }
-
     #[tokio::test]
-    async fn rollback_failure_returns_original_capacity_rejection() {
-        let config = RateLimitConfig {
-            enabled: true,
-            max_attempts: 5,
-            window_secs: 60,
-            login_cooldown_secs: 60,
-        };
-        let limiter = RateLimiter::with_config_and_capacity(
-            config,
-            1,
-            Arc::new(FailingRollbackStore {
-                inner: InMemorySharedStateStore::new(),
-            }),
+    async fn dual_store_error_maps_to_store_unavailable() {
+        let store = InMemorySharedStateStore::new();
+        store.set_inject_error(true);
+        let limiter = RateLimiter::with_config(
+            RateLimitConfig {
+                enabled: true,
+                max_attempts: 5,
+                window_secs: 60,
+                login_cooldown_secs: 60,
+            },
+            Arc::new(store),
         );
-        // The wrapper forces second-key exhaustion (race window only);
-        // both rollback branches must still surface the original rejection.
-        // Newly-inserted first key: reset rollback fails.
-        let res = limiter.check_dual("192.0.2.1", "victim@example.com").await;
-        assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
-        // Pre-existing first key: pop rollback fails.
-        let res2 = limiter.check_dual("192.0.2.1", "other@example.com").await;
-        assert_eq!(res2.unwrap_err(), RateLimitRejection::CapacityExhausted);
+        assert_eq!(
+            limiter
+                .check_dual("192.0.2.1", "victim@example.com")
+                .await
+                .unwrap_err(),
+            RateLimitRejection::StoreUnavailable
+        );
+        assert_eq!(
+            limiter
+                .check_password_reset("192.0.2.1", "victim@example.com")
+                .await
+                .unwrap_err(),
+            RateLimitRejection::StoreUnavailable
+        );
     }
 }

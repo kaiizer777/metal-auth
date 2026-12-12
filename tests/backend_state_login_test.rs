@@ -1343,9 +1343,8 @@ async fn mongo_login_vs_reset_race_linearizes() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let token = token.ok_or(AppError::Internal)?;
-        auth_service2
-            .reset_password(&token, "ResetRace!_new1")
-            .await
+        let new_password = format!("{password}R1!");
+        auth_service2.reset_password(&token, &new_password).await
     });
 
     let login_result = login_task.await.expect("login task panicked");

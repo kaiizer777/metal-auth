@@ -286,14 +286,13 @@ async fn run_outbox_maintenance(
     startup: bool,
 ) {
     let phase = if startup { " on startup" } else { "" };
-    if startup {
-        if let Err(e) = store
+    if startup
+        && let Err(e) = store
             .outbox()
             .recover_stale_processing(config.lease_duration)
             .await
-        {
-            error!(err = %e, "failed to recover stale outbox processing records{phase}");
-        }
+    {
+        error!(err = %e, "failed to recover stale outbox processing records{phase}");
     }
     if let Err(e) = store.sessions().delete_expired_sessions().await {
         error!(err = %e, "failed to delete expired sessions{phase}");
@@ -361,6 +360,7 @@ mod tests {
     // In-memory `OutboxStore` so the claim→deliver→settle flow is covered
     // without a database; per-backend SQL semantics stay with the PG
     // integration tests below.
+    #[derive(Debug)]
     struct FakeOutboxStore {
         rows: std::sync::Mutex<Vec<EmailOutbox>>,
     }
@@ -515,15 +515,354 @@ mod tests {
         }
 
         async fn recover_stale_processing(&self, _stale: Duration) -> Result<u64, AppError> {
+            let now = Utc::now();
             let mut rows = self.rows.lock().unwrap();
             let mut recovered = 0;
             for row in rows.iter_mut() {
-                if row.status == crate::db::models::OUTBOX_STATUS_PROCESSING {
+                if row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                    && row.next_retry_at <= now
+                {
                     row.status = crate::db::models::OUTBOX_STATUS_PENDING.into();
                     recovered += 1;
                 }
             }
             Ok(recovered)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeSessionStore {
+        expiries: std::sync::Mutex<Vec<(uuid::Uuid, chrono::DateTime<Utc>)>>,
+    }
+
+    impl FakeSessionStore {
+        fn contains(&self, id: uuid::Uuid) -> bool {
+            self.expiries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(row_id, _)| *row_id == id)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::db::store::SessionStore for FakeSessionStore {
+        async fn create_session(
+            &self,
+            _user_id: uuid::Uuid,
+            _token_hash: &str,
+            _session_type: &str,
+            _csrf_token: Option<&str>,
+            _absolute_expires_at: chrono::DateTime<Utc>,
+        ) -> Result<crate::db::models::Session, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn get_session_by_token_hash(
+            &self,
+            _token_hash: &str,
+        ) -> Result<Option<crate::db::models::Session>, AppError> {
+            Ok(None)
+        }
+        async fn touch_session(
+            &self,
+            _session_id: uuid::Uuid,
+            _last_active_at: chrono::DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn rotate_session(
+            &self,
+            _session_id: uuid::Uuid,
+            _new_token_hash: &str,
+            _new_csrf_token: Option<&str>,
+            _last_active_at: chrono::DateTime<Utc>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn delete_session(&self, _session_id: uuid::Uuid) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn delete_by_token_hash(&self, _token_hash: &str) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn delete_user_sessions(&self, _user_id: uuid::Uuid) -> Result<u64, AppError> {
+            Ok(0)
+        }
+        async fn list_user_sessions(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<Vec<crate::db::models::Session>, AppError> {
+            Ok(Vec::new())
+        }
+        async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
+            let now = Utc::now();
+            let mut rows = self.expiries.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(_, expires_at)| *expires_at > now);
+            Ok((before - rows.len()) as u64)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeTokenStore {
+        verification: std::sync::Mutex<Vec<(Vec<u8>, chrono::DateTime<Utc>)>>,
+        reset: std::sync::Mutex<Vec<(Vec<u8>, chrono::DateTime<Utc>)>>,
+    }
+
+    impl FakeTokenStore {
+        fn contains_verification(&self, token_hash: &[u8]) -> bool {
+            self.verification
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(row_hash, _)| row_hash == token_hash)
+        }
+
+        fn contains_reset(&self, token_hash: &[u8]) -> bool {
+            self.reset
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(row_hash, _)| row_hash == token_hash)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::db::store::TokenStore for FakeTokenStore {
+        async fn create_verification_token(
+            &self,
+            _user_id: uuid::Uuid,
+            _token_hash: &[u8],
+            _expires_at: chrono::DateTime<Utc>,
+        ) -> Result<crate::db::models::VerificationToken, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn consume_verification_token(
+            &self,
+            _token_hash: &[u8],
+        ) -> Result<Option<crate::db::models::VerificationToken>, AppError> {
+            Ok(None)
+        }
+        async fn create_password_reset_token(
+            &self,
+            _user_id: uuid::Uuid,
+            _token_hash: &[u8],
+            _expires_at: chrono::DateTime<Utc>,
+        ) -> Result<crate::db::models::PasswordResetToken, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn consume_password_reset_token(
+            &self,
+            _token_hash: &[u8],
+        ) -> Result<Option<crate::db::models::PasswordResetToken>, AppError> {
+            Ok(None)
+        }
+        async fn delete_user_password_reset_tokens(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<u64, AppError> {
+            Ok(0)
+        }
+        async fn delete_verification_tokens_for_user(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<u64, AppError> {
+            Ok(0)
+        }
+        async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+            let now = Utc::now();
+            let mut rows = self.verification.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(_, expires_at)| *expires_at > now);
+            Ok((before - rows.len()) as u64)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeUserStore;
+
+    #[async_trait::async_trait]
+    impl crate::db::store::UserStore for FakeUserStore {
+        async fn create_user(
+            &self,
+            _email: &str,
+            _password_hash: &str,
+        ) -> Result<crate::db::models::User, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn get_user_by_id(
+            &self,
+            _id: uuid::Uuid,
+        ) -> Result<Option<crate::db::models::User>, AppError> {
+            Ok(None)
+        }
+        async fn get_user_by_email(
+            &self,
+            _email: &str,
+        ) -> Result<Option<crate::db::models::User>, AppError> {
+            Ok(None)
+        }
+        async fn set_email_verified(
+            &self,
+            _user_id: uuid::Uuid,
+            _verified: bool,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn update_password_hash(
+            &self,
+            _user_id: uuid::Uuid,
+            _new_hash: &str,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn delete_user(&self, _user_id: uuid::Uuid) -> Result<bool, AppError> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeOAuthStore;
+
+    #[async_trait::async_trait]
+    impl crate::db::store::OAuthStore for FakeOAuthStore {
+        async fn get_account(
+            &self,
+            _provider_id: &str,
+            _provider_user_id: &str,
+        ) -> Result<Option<crate::db::models::OAuthAccount>, AppError> {
+            Ok(None)
+        }
+        async fn list_accounts_for_user(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<Vec<crate::db::models::OAuthAccount>, AppError> {
+            Ok(Vec::new())
+        }
+        async fn link_account(
+            &self,
+            _user_id: uuid::Uuid,
+            _provider_id: &str,
+            _provider_user_id: &str,
+            _email: &str,
+        ) -> Result<crate::db::models::OAuthAccount, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn unlink_account(
+            &self,
+            _user_id: uuid::Uuid,
+            _provider_id: &str,
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeTotpStore;
+
+    #[async_trait::async_trait]
+    impl crate::db::store::TotpStore for FakeTotpStore {
+        async fn get_secret(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<Option<crate::db::models::TotpSecret>, AppError> {
+            Ok(None)
+        }
+        async fn upsert_secret(
+            &self,
+            _user_id: uuid::Uuid,
+            _encrypted_secret: &[u8],
+            _backup_codes: serde_json::Value,
+        ) -> Result<crate::db::models::TotpSecret, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn enable_totp(&self, _user_id: uuid::Uuid) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn disable_totp(&self, _user_id: uuid::Uuid) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn record_used_code(
+            &self,
+            _user_id: uuid::Uuid,
+            _code_hash: &[u8],
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn is_code_used(
+            &self,
+            _user_id: uuid::Uuid,
+            _code_hash: &[u8],
+        ) -> Result<bool, AppError> {
+            Ok(false)
+        }
+        async fn create_two_factor_token(
+            &self,
+            _user_id: uuid::Uuid,
+            _token_hash: &[u8],
+            _credential_hash: &str,
+            _expires_at: chrono::DateTime<Utc>,
+        ) -> Result<crate::db::models::TwoFactorToken, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn consume_two_factor_token(
+            &self,
+            _token_hash: &[u8],
+        ) -> Result<Option<crate::db::models::TwoFactorToken>, AppError> {
+            Ok(None)
+        }
+        async fn delete_two_factor_tokens_for_user(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<u64, AppError> {
+            Ok(0)
+        }
+        async fn prune_expired_two_factor_tokens(&self) -> Result<u64, AppError> {
+            Ok(0)
+        }
+        async fn prune_used_codes(&self, _max_age: Duration) -> Result<u64, AppError> {
+            Ok(0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeDatabaseStore {
+        users: FakeUserStore,
+        sessions: Arc<FakeSessionStore>,
+        tokens: Arc<FakeTokenStore>,
+        outbox: Arc<FakeOutboxStore>,
+        oauth: FakeOAuthStore,
+        totp: FakeTotpStore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::db::store::DatabaseStore for FakeDatabaseStore {
+        fn backend(&self) -> crate::config::DatabaseBackend {
+            crate::config::DatabaseBackend::Postgres
+        }
+        fn users(&self) -> &dyn crate::db::store::UserStore {
+            &self.users
+        }
+        fn sessions(&self) -> &dyn crate::db::store::SessionStore {
+            &*self.sessions
+        }
+        fn tokens(&self) -> &dyn crate::db::store::TokenStore {
+            &*self.tokens
+        }
+        fn outbox(&self) -> &dyn crate::db::store::OutboxStore {
+            &*self.outbox
+        }
+        fn oauth(&self) -> &dyn crate::db::store::OAuthStore {
+            &self.oauth
+        }
+        fn totp(&self) -> &dyn crate::db::store::TotpStore {
+            &self.totp
+        }
+        async fn begin(&self) -> Result<Box<dyn crate::db::store::StoreTx>, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn ping(&self) -> Result<(), AppError> {
+            Ok(())
         }
     }
 
@@ -1117,6 +1456,144 @@ mod tests {
         assert_eq!(row.error_log, b_row.error_log);
         assert_eq!(row.sent_at, b_row.sent_at);
         assert_eq!(row.next_retry_at, b_row.next_retry_at);
+    }
+
+    #[tokio::test]
+    async fn worker_reaps_expired_sessions_tokens_and_failed_rows() {
+        let now = Utc::now();
+        let expired_session = uuid::Uuid::new_v4();
+        let live_session = uuid::Uuid::new_v4();
+        let sessions = Arc::new(FakeSessionStore {
+            expiries: std::sync::Mutex::new(vec![
+                (expired_session, now - ChronoDuration::hours(1)),
+                (live_session, now + ChronoDuration::hours(1)),
+            ]),
+        });
+        let expired_token = vec![1u8; 32];
+        let live_token = vec![2u8; 32];
+        let expired_reset = vec![3u8; 32];
+        let tokens = Arc::new(FakeTokenStore {
+            verification: std::sync::Mutex::new(vec![
+                (expired_token.clone(), now - ChronoDuration::hours(1)),
+                (live_token.clone(), now + ChronoDuration::hours(1)),
+            ]),
+            reset: std::sync::Mutex::new(vec![(
+                expired_reset.clone(),
+                now - ChronoDuration::hours(1),
+            )]),
+        });
+
+        let mut old_failed = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        old_failed.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        old_failed.created_at = now - ChronoDuration::days(10);
+        let old_failed_id = old_failed.id;
+        let mut fresh_failed = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        fresh_failed.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        let fresh_failed_id = fresh_failed.id;
+        let mut leased = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        leased.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        leased.created_at = now - ChronoDuration::days(10);
+        leased.next_retry_at = now + ChronoDuration::hours(1);
+        let leased_id = leased.id;
+        let outbox = Arc::new(FakeOutboxStore::with_rows(vec![
+            old_failed,
+            fresh_failed,
+            leased,
+        ]));
+        let outbox_contains =
+            |id: uuid::Uuid| outbox.rows.lock().unwrap().iter().any(|row| row.id == id);
+
+        let store: Arc<dyn DatabaseStore> = Arc::new(FakeDatabaseStore {
+            users: FakeUserStore,
+            sessions: sessions.clone(),
+            tokens: tokens.clone(),
+            outbox: outbox.clone(),
+            oauth: FakeOAuthStore,
+            totp: FakeTotpStore,
+        });
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(run_outbox_worker_until(
+            store,
+            None,
+            Duration::from_secs(1),
+            OutboxWorkerConfig::default(),
+            notify.clone(),
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !sessions.contains(expired_session)
+                    && !tokens.contains_verification(&expired_token)
+                    && !outbox_contains(old_failed_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup maintenance must reap expired rows");
+
+        assert!(sessions.contains(live_session), "live session must survive");
+        assert!(
+            tokens.contains_verification(&live_token),
+            "live verification token must survive"
+        );
+        assert!(
+            tokens.contains_reset(&expired_reset),
+            "reset tokens are out of scope and must survive"
+        );
+        assert!(
+            outbox_contains(fresh_failed_id),
+            "fresh failed row must survive"
+        );
+        let leased_row = outbox
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.id == leased_id)
+            .cloned()
+            .expect("leased row must survive");
+        assert_eq!(
+            leased_row.status,
+            crate::db::models::OUTBOX_STATUS_PROCESSING
+        );
+
+        let tick_session = uuid::Uuid::new_v4();
+        sessions
+            .expiries
+            .lock()
+            .unwrap()
+            .push((tick_session, Utc::now() - ChronoDuration::hours(1)));
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !sessions.contains(tick_session) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("poll maintenance must reap rows expired after startup");
+
+        shutdown_tx.send(true).expect("signal shutdown");
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker stops after shutdown")
+            .expect("worker join");
     }
 
     #[test]

@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
-use metal_auth::db::models::{OUTBOX_STATUS_FAILED, OUTBOX_STATUS_PENDING, OUTBOX_STATUS_SENT};
+use metal_auth::db::models::{
+    OUTBOX_STATUS_FAILED, OUTBOX_STATUS_PENDING, OUTBOX_STATUS_PROCESSING, OUTBOX_STATUS_SENT,
+};
 use metal_auth::db::outbox::{
     claim_pending_outbox, cleanup_sent_outbox, get_outbox_by_id, insert_outbox,
     recover_stale_processing,
@@ -935,6 +937,227 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
         .await;
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(outbox_row.id)
+        .execute(&app.pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&app.pool)
+        .await;
+}
+
+#[tokio::test]
+async fn test_outbox_worker_reaps_expired_sessions_tokens_and_failed_rows() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let password_hash = metal_auth::crypto::hash_password(&dynamic_password(), &test_auth_config())
+        .expect("hash fixture password");
+    let user_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, TRUE) \
+         RETURNING id",
+    )
+    .bind(&email)
+    .bind(password_hash)
+    .fetch_one(&app.pool)
+    .await
+    .expect("insert user");
+
+    let now = chrono::Utc::now();
+    let expired_session = uuid::Uuid::new_v4();
+    let live_session = uuid::Uuid::new_v4();
+    for (id, expires) in [
+        (expired_session, now - chrono::Duration::hours(1)),
+        (live_session, now + chrono::Duration::hours(1)),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, token_hash, session_type, absolute_expires_at) \
+             VALUES ($1, $2, $3, 'cookie', $4)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(format!("reap_{id}"))
+        .bind(expires)
+        .execute(&app.pool)
+        .await
+        .expect("seed session");
+    }
+
+    let expired_hash = fixture_token_hash();
+    let live_hash = fixture_token_hash();
+    for (hash, expires) in [
+        (&expired_hash, now - chrono::Duration::hours(1)),
+        (&live_hash, now + chrono::Duration::hours(1)),
+    ] {
+        sqlx::query(
+            "INSERT INTO verification_tokens (token_hash, user_id, expires_at) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(&hash[..])
+        .bind(user_id)
+        .bind(expires)
+        .execute(&app.pool)
+        .await
+        .expect("seed verification token");
+    }
+
+    async fn seed_failed(
+        pool: &sqlx::PgPool,
+        user_id: uuid::Uuid,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> uuid::Uuid {
+        let recipient = format!("reap_failed_{}@example.com", uuid::Uuid::new_v4());
+        let row = insert_outbox(
+            pool,
+            &recipient,
+            "verification",
+            json!({
+                "user_id": user_id,
+                "to": recipient,
+                "token": "tok",
+                "url": "https://example.com",
+                "expires_at": chrono::Utc::now()
+            }),
+        )
+        .await
+        .expect("insert outbox row");
+        sqlx::query("UPDATE email_outbox SET status = $1, created_at = $2 WHERE id = $3")
+            .bind(OUTBOX_STATUS_FAILED)
+            .bind(created_at)
+            .bind(row.id)
+            .execute(pool)
+            .await
+            .expect("mark seeded row failed");
+        row.id
+    }
+
+    let old_failed = seed_failed(&app.pool, user_id, now - chrono::Duration::days(10)).await;
+    let fresh_failed = seed_failed(&app.pool, user_id, now).await;
+    let leased_recipient = format!("reap_leased_{}@example.com", uuid::Uuid::new_v4());
+    let leased_row = insert_outbox(
+        &app.pool,
+        &leased_recipient,
+        "verification",
+        json!({
+            "user_id": user_id,
+            "to": leased_recipient,
+            "token": "tok",
+            "url": "https://example.com",
+            "expires_at": chrono::Utc::now()
+        }),
+    )
+    .await
+    .expect("insert leased outbox row");
+    sqlx::query(
+        "UPDATE email_outbox SET status = $1, created_at = NOW() - INTERVAL '10 days', \
+         next_retry_at = NOW() + INTERVAL '1 hour' WHERE id = $2",
+    )
+    .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(leased_row.id)
+    .execute(&app.pool)
+    .await
+    .expect("mark seeded row leased");
+
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(run_outbox_worker_until(
+        app.state.store.clone(),
+        Some(Arc::new(NoopEmailSender) as SharedEmailSender),
+        Duration::from_secs(5),
+        OutboxWorkerConfig::default(),
+        notify,
+        shutdown_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if get_outbox_by_id(&app.pool, old_failed)
+                .await
+                .expect("fetch old failed row")
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup maintenance must purge the old failed row");
+
+    shutdown_tx.send(true).expect("signal shutdown");
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("worker stops after shutdown signal")
+        .expect("worker join");
+
+    let session_count = |id: uuid::Uuid| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions")
+        }
+    };
+    assert_eq!(
+        session_count(expired_session).await,
+        0,
+        "expired session reaped"
+    );
+    assert_eq!(
+        session_count(live_session).await,
+        1,
+        "live session survives"
+    );
+
+    let token_count = |hash: Vec<u8>| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM verification_tokens WHERE token_hash = $1",
+            )
+            .bind(&hash[..])
+            .fetch_one(&pool)
+            .await
+            .expect("count verification tokens")
+        }
+    };
+    assert_eq!(
+        token_count(expired_hash.clone()).await,
+        0,
+        "expired verification token reaped"
+    );
+    assert_eq!(
+        token_count(live_hash.clone()).await,
+        1,
+        "live verification token survives"
+    );
+
+    assert!(
+        get_outbox_by_id(&app.pool, fresh_failed)
+            .await
+            .expect("fetch fresh failed row")
+            .is_some(),
+        "fresh failed row survives"
+    );
+    let leased = get_outbox_by_id(&app.pool, leased_row.id)
+        .await
+        .expect("fetch leased row")
+        .expect("leased row survives");
+    assert_eq!(leased.status, OUTBOX_STATUS_PROCESSING);
+
+    let _ = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&app.pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&app.pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM email_outbox WHERE id = ANY($1)")
+        .bind([fresh_failed, leased_row.id])
         .execute(&app.pool)
         .await;
     let _ = sqlx::query("DELETE FROM users WHERE id = $1")

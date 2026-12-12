@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use metal_auth::{
-    AppState, Config, ErrorCode, ErrorResponse,
+    AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
     crypto::{argon2::hash_password, token::generate_token},
     handler::create_router,
 };
@@ -162,7 +162,15 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
-    let state = AppState::new(pool.clone(), cfg).expect("failed to create app state with live DB");
+    // Blocking dispatcher, no sender (as the default had): prevents the background
+    // worker's maintenance sweep from deleting rows seeded by a test mid-flight.
+    let dispatcher = Arc::new(
+        EmailDispatcher::new_blocking(None, cfg.email_dispatch_timeout)
+            .with_base_url(&cfg.base_url)
+            .with_outbox_config(&cfg),
+    );
+    let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
+        .expect("failed to create app state with live DB");
     let router = create_router(state.clone()).expect("failed to create router for live DB test");
     Some(LiveDbTestContext {
         router,

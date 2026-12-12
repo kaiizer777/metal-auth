@@ -25,6 +25,12 @@ pub fn calculate_backoff(
     backoff.min(max_backoff)
 }
 
+// Backend reclaim treats `next_retry_at <= NOW()` as expired, so the
+// deadline itself is already expired.
+fn lease_expired(deadline: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> bool {
+    now >= deadline
+}
+
 /// Atomically claims and processes a batch of pending outbox messages.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub async fn process_outbox_batch(
@@ -65,8 +71,17 @@ async fn deliver_single_message(
         email_type,
         payload,
         retry_count,
+        next_retry_at: lease_deadline,
         ..
     } = msg;
+    if lease_expired(lease_deadline, Utc::now()) {
+        warn!(
+            op = "outbox_delivery",
+            id = %id,
+            "outbox lease expired before delivery; skipping for reclaim"
+        );
+        return;
+    }
     let result = match email_type.as_str() {
         EMAIL_TYPE_VERIFICATION => {
             match serde_json::from_value::<VerificationEmailPayload>(payload) {
@@ -78,7 +93,7 @@ async fn deliver_single_message(
                     // persistence boundary anyway so `error_log` never depends on it.
                     let err_msg = sanitize_error_str(&format!("corrupt verification payload: {e}"));
                     error!(op = "outbox_delivery", id = %id, err = %err_msg);
-                    mark_failed(store, id, &err_msg).await;
+                    mark_failed(store, id, lease_deadline, &err_msg).await;
                     return;
                 }
             }
@@ -92,7 +107,7 @@ async fn deliver_single_message(
                     let err_msg =
                         sanitize_error_str(&format!("corrupt password reset payload: {e}"));
                     error!(op = "outbox_delivery", id = %id, err = %err_msg);
-                    mark_failed(store, id, &err_msg).await;
+                    mark_failed(store, id, lease_deadline, &err_msg).await;
                     return;
                 }
             }
@@ -100,34 +115,57 @@ async fn deliver_single_message(
         unknown => {
             let err_msg = sanitize_error_str(&format!("unknown email type: {unknown}"));
             error!(op = "outbox_delivery", id = %id, err = %err_msg);
-            mark_failed(store, id, &err_msg).await;
+            mark_failed(store, id, lease_deadline, &err_msg).await;
             return;
         }
     };
 
     match result {
         // Lease misses stay log-only inside the store impls, so settle is fire-and-log.
-        Ok(Ok(())) => match store.mark_outbox_sent(id).await {
-            Ok(()) => {
-                info!(op = "outbox_delivery", id = %id, email_type = %email_type, "outbox email sent")
+        Ok(Ok(())) => {
+            if lease_expired(lease_deadline, Utc::now()) {
+                warn!(
+                    op = "outbox_delivery",
+                    id = %id,
+                    "outbox lease expired after send; skipping sent settle for reclaim"
+                );
+            } else {
+                match store.mark_outbox_sent(id).await {
+                    Ok(()) => {
+                        info!(op = "outbox_delivery", id = %id, email_type = %email_type, "outbox email sent")
+                    }
+                    Err(e) => {
+                        error!(op = "outbox_delivery", id = %id, err = %e, "database error marking sent")
+                    }
+                }
             }
-            Err(e) => {
-                error!(op = "outbox_delivery", id = %id, err = %e, "database error marking sent")
-            }
-        },
+        }
         Ok(Err(send_err)) => {
             let err_msg = format!("send error: {}", sanitize_sender_error(&send_err));
-            handle_delivery_failure(store, id, retry_count, &err_msg, config).await;
+            handle_delivery_failure(store, id, lease_deadline, retry_count, &err_msg, config).await;
         }
         Err(_elapsed) => {
             let err_msg = "send timed out".to_string();
-            handle_delivery_failure(store, id, retry_count, &err_msg, config).await;
+            handle_delivery_failure(store, id, lease_deadline, retry_count, &err_msg, config).await;
         }
     }
 }
 
 // Shared terminal-failure path: persists a sanitized `error_log` and logs it.
-async fn mark_failed(store: &dyn OutboxStore, id: uuid::Uuid, err_msg: &str) {
+async fn mark_failed(
+    store: &dyn OutboxStore,
+    id: uuid::Uuid,
+    lease_deadline: chrono::DateTime<Utc>,
+    err_msg: &str,
+) {
+    if lease_expired(lease_deadline, Utc::now()) {
+        warn!(
+            op = "outbox_delivery",
+            id = %id,
+            "outbox lease expired; skipping failed settle for reclaim"
+        );
+        return;
+    }
     if let Err(e) = store.mark_outbox_failed(id, err_msg).await {
         error!(op = "outbox_delivery", id = %id, err = %e, "database error marking outbox as failed")
     }
@@ -137,10 +175,19 @@ async fn mark_failed(store: &dyn OutboxStore, id: uuid::Uuid, err_msg: &str) {
 async fn handle_delivery_failure(
     store: &dyn OutboxStore,
     id: uuid::Uuid,
+    lease_deadline: chrono::DateTime<Utc>,
     retry_count: i32,
     err_msg: &str,
     config: &OutboxWorkerConfig,
 ) {
+    if lease_expired(lease_deadline, Utc::now()) {
+        warn!(
+            op = "outbox_delivery",
+            id = %id,
+            "outbox lease expired; skipping failure settle for reclaim"
+        );
+        return;
+    }
     let next_retry_count = retry_count + 1;
     if next_retry_count >= config.max_retries as i32 {
         error!(
@@ -612,6 +659,14 @@ mod tests {
             store.row(id).status,
             crate::db::models::OUTBOX_STATUS_FAILED
         );
+    }
+
+    #[test]
+    fn lease_expired_boundary() {
+        let now = Utc::now();
+        assert!(lease_expired(now, now));
+        assert!(!lease_expired(now + ChronoDuration::seconds(1), now));
+        assert!(lease_expired(now - ChronoDuration::seconds(1), now));
     }
 
     #[test]

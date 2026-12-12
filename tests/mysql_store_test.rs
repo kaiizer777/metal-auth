@@ -1006,6 +1006,54 @@ async fn test_mysql_dropped_tx_releases_totp_lock() {
 }
 
 #[tokio::test]
+async fn test_mysql_totp_lock_acquisition_times_out_bounded() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!("skipping test_mysql_totp_lock_acquisition_times_out_bounded: MYSQL_URL not set");
+        return;
+    };
+    let store = MySqlStore::new(pool.clone());
+    let user_id = Uuid::new_v4();
+    let lock_name = format!("metal-auth-totp-{user_id}");
+
+    // Hold the per-user lock from a raw second connection.
+    let mut holder = pool.acquire().await.expect("acquire holder conn");
+    let held: i64 = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+        .bind(&lock_name)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("holder GET_LOCK");
+    assert_eq!(held, 1);
+
+    let mut tx = store.begin().await.expect("begin tx");
+    let started = std::time::Instant::now();
+    let result = tx.lock_totp_user(user_id).await;
+    let elapsed = started.elapsed();
+
+    let err = result.expect_err("contended lock must time out, not wait forever");
+    assert!(
+        matches!(&err, metal_auth::AppError::Database(_)),
+        "timeout must surface as Database error, got {err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("failed to acquire per-user TOTP lock")
+            || format!("{err:?}").contains("failed to acquire per-user TOTP lock"),
+        "timeout must keep the existing acquisition message, got {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(25) && elapsed < Duration::from_secs(60),
+        "bounded wait expected ~30s, took {elapsed:?}"
+    );
+    tx.rollback().await.expect("rollback after timeout");
+    let _: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+        .bind(&lock_name)
+        .fetch_optional(&mut *holder)
+        .await
+        .ok()
+        .flatten();
+}
+
+#[tokio::test]
 async fn test_mysql_concurrency_single_use_token_race() {
     let Some(pool) = get_test_mysql_pool().await else {
         eprintln!("skipping test_mysql_concurrency_single_use_token_race: MYSQL_URL not set");

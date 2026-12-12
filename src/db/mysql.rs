@@ -27,6 +27,15 @@ use crate::{
     error::AppError,
 };
 
+/// Bound on the per-user TOTP GET_LOCK wait (server-side seconds).
+///
+/// An unbounded wait turns an off-runtime drop leak (connection returned to
+/// the pool still holding the session lock) into permanent per-user TOTP
+/// denial plus pool exhaustion. 30s is 6x the 5s per-operation acquire
+/// budget and covers DB jitter plus a short queue of serialized same-user
+/// attempts; in-lock sections contain only DB ops plus AES/HMAC.
+const TOTP_GET_LOCK_TIMEOUT_SECS: i64 = 30;
+
 pub mod auth;
 pub mod oauth;
 pub mod outbox;
@@ -1115,8 +1124,9 @@ impl StoreTx for MySqlTx {
             held.push(name.clone());
         }
         let acquired: Result<Option<i64>, sqlx::Error> =
-            sqlx::query_scalar("SELECT GET_LOCK(?, -1)")
+            sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
                 .bind(&name)
+                .bind(TOTP_GET_LOCK_TIMEOUT_SECS)
                 .fetch_optional(&mut **tx)
                 .await;
         if !matches!(acquired, Ok(Some(1))) {

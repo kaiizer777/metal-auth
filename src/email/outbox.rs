@@ -600,7 +600,7 @@ mod tests {
             verification_payload_value(),
         )]));
         let a_claimed = store
-            .claim_pending_outbox(1, Duration::from_millis(250))
+            .claim_pending_outbox(1, Duration::from_secs(5))
             .await
             .unwrap()
             .into_iter()

@@ -131,6 +131,14 @@ fn next_version(version: i64) -> Result<i64, AppError> {
     version.checked_add(1).ok_or_else(contention_error)
 }
 
+// Random generation as the initial version fences a pending write against a
+// replacement window recreated under the same key after deletion (ABA).
+fn new_generation() -> i64 {
+    let bytes = bson::Uuid::new().bytes();
+    let head: [u8; 8] = bytes[..8].try_into().unwrap_or([0; 8]);
+    i64::from_be_bytes(head)
+}
+
 async fn find_window(db: &Database, key: &str) -> Result<Option<RateLimitWindowDoc>, AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
     coll.find_one(doc! { "_id": key })
@@ -253,7 +261,7 @@ pub async fn record_rate_hit(
                     attempts: encode_attempts(&eval.attempts)?,
                     locked_until: encode_locked_until(eval.locked_until)?,
                     expires_at: micros_to_bson(eval.expires_at)?,
-                    version: 0,
+                    version: new_generation(),
                 };
                 match coll.insert_one(&new_doc).await {
                     Ok(_) => return Ok(eval_outcome),
@@ -419,6 +427,12 @@ mod tests {
         assert_eq!(bson_doc.get_i64("version").unwrap(), 0);
         let roundtrip: RateLimitWindowDoc = bson::from_document(bson_doc).unwrap();
         assert_eq!(roundtrip, doc);
+    }
+
+    #[test]
+    fn new_generations_differ_from_each_other_and_zero() {
+        assert_ne!(new_generation(), new_generation());
+        assert_ne!(new_generation(), 0);
     }
 
     #[test]

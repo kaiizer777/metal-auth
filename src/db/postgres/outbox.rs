@@ -92,6 +92,18 @@ where
         .map_err(AppError::from)
 }
 
+pub async fn cleanup_failed_outbox<'e, E>(
+    executor: E,
+    retention_duration: Duration,
+) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    crate::db::outbox::cleanup_failed_outbox(executor, retention_duration)
+        .await
+        .map_err(AppError::from)
+}
+
 pub async fn recover_stale_processing(pool: &PgPool) -> Result<u64, AppError> {
     crate::db::outbox::recover_stale_processing(pool)
         .await

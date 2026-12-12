@@ -229,6 +229,30 @@ where
     Ok(result.rows_affected())
 }
 
+pub async fn cleanup_failed_outbox<'e, E>(
+    executor: E,
+    retention_duration: Duration,
+) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let cutoff = Utc::now()
+        - ChronoDuration::from_std(retention_duration).unwrap_or(ChronoDuration::days(7));
+    let result = sqlx::query(
+        r#"
+        DELETE FROM email_outbox
+        WHERE status = ? AND created_at < ?
+        "#,
+    )
+    .bind(OUTBOX_STATUS_FAILED)
+    .bind(cutoff)
+    .execute(executor)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(result.rows_affected())
+}
+
 pub async fn recover_stale_processing(pool: &MySqlPool) -> Result<u64, AppError> {
     let result = sqlx::query(
         r#"

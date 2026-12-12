@@ -132,6 +132,33 @@ where
     Ok(result.rows_affected())
 }
 
+/// Purges terminally failed outbox messages older than the retention duration.
+///
+/// Age is measured from `created_at`; no failure timestamp exists.
+/// Only `status = 'failed'` rows are removed.
+pub async fn cleanup_failed_outbox<'e, E>(
+    executor: E,
+    retention_window: Duration,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let cutoff =
+        Utc::now() - ChronoDuration::from_std(retention_window).unwrap_or(ChronoDuration::days(7));
+    let result = sqlx::query(
+        r#"
+        DELETE FROM email_outbox
+        WHERE status = $1 AND created_at < $2
+        "#,
+    )
+    .bind(OUTBOX_STATUS_FAILED)
+    .bind(cutoff)
+    .execute(executor)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
 /// Marks an outbox message as successfully sent.
 ///
 /// Verifies `status = 'processing'` to ensure the worker holds an active claim lease.

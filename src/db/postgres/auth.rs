@@ -252,3 +252,15 @@ where
 
     Ok(result.rows_affected())
 }
+
+pub async fn delete_expired_verification_tokens<'e, E>(executor: E) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let result = sqlx::query("DELETE FROM verification_tokens WHERE expires_at <= NOW()")
+        .execute(executor)
+        .await
+        .map_err(AppError::from)?;
+
+    Ok(result.rows_affected())
+}

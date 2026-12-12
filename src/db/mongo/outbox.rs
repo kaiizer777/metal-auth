@@ -278,6 +278,29 @@ pub async fn cleanup_sent_outbox(
     Ok(res.deleted_count)
 }
 
+pub async fn cleanup_failed_outbox(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    retention_duration: Duration,
+) -> Result<u64, AppError> {
+    let retention_chrono =
+        chrono::Duration::from_std(retention_duration).unwrap_or(chrono::Duration::days(7));
+    let cutoff = Utc::now() - retention_chrono;
+
+    let filter = doc! {
+        "status": OUTBOX_STATUS_FAILED,
+        "created_at": { "$lt": BsonDateTime::from_chrono(cutoff) }
+    };
+    let coll = db.collection::<EmailOutboxDoc>(EMAIL_OUTBOX_COLLECTION);
+    let res = match session.as_deref_mut() {
+        Some(s) => coll.delete_many(filter).session(s).await,
+        None => coll.delete_many(filter).await,
+    }
+    .map_err(AppError::from)?;
+
+    Ok(res.deleted_count)
+}
+
 pub async fn recover_stale_processing(
     db: &Database,
     mut session: Option<&mut ClientSession>,

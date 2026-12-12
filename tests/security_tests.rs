@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use metal_auth::{
-    AppState, Config, ErrorCode, ErrorResponse,
+    AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
     crypto::{argon2::hash_password, token::generate_token},
     handler::create_router,
 };
@@ -174,7 +174,15 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
-    let state = AppState::new(pool.clone(), cfg).expect("failed to create app state with live DB");
+    // Blocking dispatcher, no sender (as the default had): prevents the background
+    // worker's maintenance sweep from deleting rows seeded by a test mid-flight.
+    let dispatcher = Arc::new(
+        EmailDispatcher::new_blocking(None, cfg.email_dispatch_timeout)
+            .with_base_url(&cfg.base_url)
+            .with_outbox_config(&cfg),
+    );
+    let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
+        .expect("failed to create app state with live DB");
     let router = create_router(state.clone()).expect("failed to create router for live DB test");
     Some(LiveDbTestContext {
         router,
@@ -2019,7 +2027,7 @@ async fn test_require_email_verification_block() {
     .unwrap();
     let user_id: Uuid = row.get("id");
 
-    // Login with unverified email must return 403 Forbidden with EMAIL_NOT_VERIFIED
+    // Login with unverified email must return the generic 401 credential failure
     let req = json_request(
         Method::POST,
         "/auth/login",
@@ -2027,9 +2035,9 @@ async fn test_require_email_verification_block() {
     );
     let resp = ctx.router.clone().oneshot(req).await.unwrap();
     let (status, _, body_str) = response_json(resp).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let err: ErrorResponse = serde_json::from_str(&body_str).unwrap();
-    assert_eq!(err.code, ErrorCode::EmailNotVerified);
+    assert_eq!(err.code, ErrorCode::InvalidCredentials);
 
     // Once email is verified, login must succeed
     sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")

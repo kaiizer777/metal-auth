@@ -222,13 +222,21 @@ pub async fn record_rate_hit(
                     let Some(candidate) = candidate else {
                         return Ok(RateHitOutcome::CapacityExhausted);
                     };
+                    // Version+lock fenced: a candidate locked or updated
+                    // since the find must never be evicted.
+                    let delete_filter = doc! {
+                        "_id": candidate.key.as_str(),
+                        "version": candidate.version,
+                        "locked_until": { "$eq": bson::Bson::Null },
+                    };
                     let res = coll
-                        .delete_one(doc! { "_id": candidate.key })
+                        .delete_one(delete_filter)
                         .await
                         .map_err(AppError::from)?;
                     if res.deleted_count == 0 {
-                        // Concurrent deleter won; recount and pick the
-                        // next candidate rather than refusing admission.
+                        // Fence miss: row changed, locked, or a concurrent
+                        // deleter won; recount and re-pick rather than
+                        // refusing admission.
                         continue;
                     }
                 }

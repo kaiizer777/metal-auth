@@ -277,7 +277,7 @@ impl AuthServiceImpl {
                 }
 
                 if self.config.require_email_verification && !email_verified {
-                    return Err(AppError::EmailNotVerified);
+                    return Err(AppError::InvalidCredentials);
                 }
 
                 Ok(AuthenticatedLogin {
@@ -1197,11 +1197,11 @@ mod tests {
         .unwrap();
         let user_id: Uuid = row.get("id");
 
-        // Login must fail because email is unverified
+        // Correct password on unverified account: generic credential failure.
         let res = ctx.service.login(&email, password).await;
         assert!(
-            matches!(res, Err(AppError::EmailNotVerified)),
-            "login must be blocked when unverified: {:?}",
+            matches!(res, Err(AppError::InvalidCredentials)),
+            "login must fail generically when unverified: {:?}",
             res
         );
 

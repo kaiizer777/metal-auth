@@ -199,6 +199,7 @@ pub async fn record_rate_hit(
                 if max_entries == 0 {
                     return Ok(RateHitOutcome::CapacityExhausted);
                 }
+                let mut fence_misses: u32 = 0;
                 loop {
                     let count = coll
                         .count_documents(doc! {})
@@ -236,7 +237,11 @@ pub async fn record_rate_hit(
                     if res.deleted_count == 0 {
                         // Fence miss: row changed, locked, or a concurrent
                         // deleter won; recount and re-pick rather than
-                        // refusing admission.
+                        // refusing admission, bounded like other retries.
+                        fence_misses += 1;
+                        if fence_misses >= MAX_WRITE_ATTEMPTS {
+                            return Err(contention_error());
+                        }
                         continue;
                     }
                 }

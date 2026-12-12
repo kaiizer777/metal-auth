@@ -408,6 +408,61 @@ async fn test_mongo_standalone_opt_in_allows_pseudo_transaction() {
     assert!(tx.commit().await.is_ok());
 }
 
+#[tokio::test]
+async fn test_mongo_standalone_no_opt_in_invalidate_by_hash_falls_back_to_delete() {
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .expect("mongo_store_test: ping failed; a failure, not a skip");
+    ensure_indexes(&db)
+        .await
+        .expect("create mongo indexes for standalone fallback store");
+    // Force the standalone-no-opt-in topology regardless of the server.
+    let store = MongoStore::new(client, &db_name, false, false);
+    let email = format!("standalone_fallback_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    let token_hash = format!("standalone_fallback_{}", Uuid::new_v4());
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &token_hash,
+            "bearer",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create session");
+
+    let session_service = metal_auth::SessionService::new(
+        std::sync::Arc::new(store.clone()) as std::sync::Arc<dyn metal_auth::DatabaseStore>,
+        std::sync::Arc::new(Config::default()),
+    );
+    session_service
+        .invalidate_by_hash(&token_hash)
+        .await
+        .expect("standalone fallback delete must succeed");
+    assert!(
+        store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("read session after fallback")
+            .is_none(),
+        "session must be gone after fallback delete"
+    );
+    session_service
+        .invalidate_by_hash(&format!("standalone_missing_{}", Uuid::new_v4()))
+        .await
+        .expect("nonexistent hash is idempotent Ok");
+    let _ = store.users().delete_user(user.id).await;
+}
+
 #[test]
 fn test_nosql_operator_injection_resilience() {
     let malicious_email = "{\"$ne\": null}";

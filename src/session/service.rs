@@ -410,10 +410,28 @@ impl SessionService {
     /// its commit (proven on replica set); closing that residual needs
     /// a mechanism beyond the fence.
     pub async fn invalidate_by_hash(&self, token_hash: &str) -> Result<(), AppError> {
-        let mut tx = self.store.begin().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to begin transaction for session invalidation");
-            e
-        })?;
+        let mut tx = match self.store.begin().await {
+            Ok(tx) => tx,
+            Err(AppError::TransactionNotSupported) => {
+                // Standalone Mongo without opt-in: a single-doc delete
+                // needs no transaction. Restore the pre-transactional
+                // logout path on this topology only.
+                self.store
+                    .sessions()
+                    .delete_by_token_hash(token_hash)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "Failed to delete session by hash");
+                        e
+                    })?;
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to begin transaction for session invalidation");
+                return Err(e);
+            }
+        };
         tx.sessions()
             .delete_by_token_hash(token_hash)
             .await

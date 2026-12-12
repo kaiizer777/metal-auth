@@ -407,19 +407,24 @@ mod tests {
         async fn claim_pending_outbox(
             &self,
             batch_size: u32,
-            _lock_duration: Duration,
+            lock_duration: Duration,
         ) -> Result<Vec<EmailOutbox>, AppError> {
             let now = Utc::now();
+            let lease_deadline =
+                now + ChronoDuration::from_std(lock_duration).unwrap_or(ChronoDuration::zero());
             let mut rows = self.rows.lock().unwrap();
             let mut claimed = Vec::new();
             for row in rows.iter_mut() {
                 if claimed.len() >= batch_size as usize {
                     break;
                 }
-                if row.status == crate::db::models::OUTBOX_STATUS_PENDING
-                    && row.next_retry_at <= now
-                {
+                let reclaimable = row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                    && row.next_retry_at <= now;
+                let claimable = row.status == crate::db::models::OUTBOX_STATUS_PENDING
+                    && row.next_retry_at <= now;
+                if reclaimable || claimable {
                     row.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+                    row.next_retry_at = lease_deadline;
                     claimed.push(row.clone());
                 }
             }
@@ -447,7 +452,9 @@ mod tests {
             error_log: &str,
         ) -> Result<(), AppError> {
             let mut rows = self.rows.lock().unwrap();
-            if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+            if let Some(row) = rows.iter_mut().find(|r| r.id == id)
+                && row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+            {
                 row.retry_count = retry_count;
                 row.next_retry_at = next_retry_at;
                 row.error_log = Some(error_log.into());
@@ -462,7 +469,9 @@ mod tests {
             error_log: &str,
         ) -> Result<(), AppError> {
             let mut rows = self.rows.lock().unwrap();
-            if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
+            if let Some(row) = rows.iter_mut().find(|r| r.id == id)
+                && row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+            {
                 row.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
                 row.error_log = Some(error_log.into());
             }
@@ -536,6 +545,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_claim_stamps_lease_and_reclaims_expired_only() {
+        use crate::db::store::OutboxStore as _;
+
+        let mut expired = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        expired.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        expired.next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        let expired_id = expired.id;
+        let mut live = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        live.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        live.next_retry_at = Utc::now() + ChronoDuration::seconds(60);
+        let live_id = live.id;
+        let store = FakeOutboxStore::with_rows(vec![expired, live]);
+
+        assert!(
+            store
+                .claim_pending_outbox(0, Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let claimed = store
+            .claim_pending_outbox(10, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, expired_id);
+        assert!(claimed[0].next_retry_at > Utc::now());
+        assert_eq!(
+            store.row(live_id).status,
+            crate::db::models::OUTBOX_STATUS_PROCESSING
+        );
+        assert!(store.row(live_id).next_retry_at > Utc::now() + ChronoDuration::seconds(30));
+    }
+
+    #[tokio::test]
     async fn batch_claim_delivers_and_marks_sent() {
         let store = FakeOutboxStore::with_rows(vec![
             fake_msg(
@@ -569,6 +619,7 @@ mod tests {
             verification_payload_value(),
         );
         msg.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        msg.next_retry_at = Utc::now() + ChronoDuration::seconds(60);
         let id = msg.id;
         let store = FakeOutboxStore::with_rows(vec![msg]);
         let sender: SharedEmailSender = Arc::new(FakeSender::failing());
@@ -600,6 +651,7 @@ mod tests {
             verification_payload_value(),
         );
         msg.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        msg.next_retry_at = Utc::now() + ChronoDuration::seconds(60);
         let id = msg.id;
         let store = FakeOutboxStore::with_rows(vec![msg]);
         let sender: SharedEmailSender = Arc::new(FakeSender::failing());
@@ -624,6 +676,7 @@ mod tests {
             serde_json::json!({"corrupt": true}),
         );
         msg.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        msg.next_retry_at = Utc::now() + ChronoDuration::seconds(60);
         let id = msg.id;
         let store = FakeOutboxStore::with_rows(vec![msg]);
         let sender = Arc::new(FakeSender::ok());
@@ -644,6 +697,7 @@ mod tests {
     async fn unknown_type_marks_failed() {
         let mut msg = fake_msg("unknown_notification", serde_json::json!({}));
         msg.status = crate::db::models::OUTBOX_STATUS_PROCESSING.into();
+        msg.next_retry_at = Utc::now() + ChronoDuration::seconds(60);
         let id = msg.id;
         let store = FakeOutboxStore::with_rows(vec![msg]);
         let sender: SharedEmailSender = Arc::new(FakeSender::ok());

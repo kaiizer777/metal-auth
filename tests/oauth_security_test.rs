@@ -1511,7 +1511,6 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
         ("microsoft", ms_email),
         ("discord", disc_email),
         ("x", x_email),
-        ("facebook", fb_email),
     ] {
         let resp = initiate_and_callback(&app, provider, "auth_code").await;
         assert_eq!(resp.status(), StatusCode::OK, "provider={provider}");
@@ -1537,6 +1536,24 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
         .unwrap();
         assert_eq!(linked, 1, "provider={provider}");
     }
+
+    let resp = initiate_and_callback(&app, "facebook", "auth_code").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.error_code(), Some(ErrorCode::OAuthEmailUnverified));
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
+        .bind(&fb_email)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(user_count, 0);
+    let linked_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE email = $1")
+            .bind(&fb_email)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(linked_count, 0);
 }
 
 #[tokio::test]

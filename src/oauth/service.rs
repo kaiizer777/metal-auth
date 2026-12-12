@@ -474,75 +474,103 @@ impl OAuthService {
         clear_cookie_header: String,
     ) -> Result<OAuthCallbackOutcome, AppError> {
         let provider_id = ctx.provider_id;
-        let mut tx = self.store.begin().await?;
+        let store = self.store.clone();
+        let session_hash = payload.session_hash.clone();
+        let redirect_url_owned = payload.redirect_url.clone();
+        let provider_user_id = user_info.provider_user_id.clone();
+        let info_email = user_info.email.clone();
 
-        // The initiating session must still be live. A logout, revoke-all, or
-        // account deletion in flight blocks the link; the row lock serializes
-        // this check with revocation. Fail closed pre-commit.
-        let session_live = self
-            .session_is_live(&mut *tx, link_user_id, payload.session_hash.as_deref())
-            .await?;
-        if !session_live {
-            let _ = tx.rollback().await;
-            self.log_callback_failure(provider_id, "link_session_revoked");
-            return Err(AppError::OAuthStateInvalid);
+        // Whole body retries on transient write conflict: the retry
+        // rechecks `session_is_live`, so a revocation that committed in
+        // between fails closed with `OAuthStateInvalid`.
+        enum LinkOutcome {
+            Linked(User, OAuthAccount, String),
+            UniqueRace(User, String),
         }
+        let outcome = crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let session_hash = session_hash.clone();
+            let redirect_url_owned = redirect_url_owned.clone();
+            let provider_user_id = provider_user_id.clone();
+            let info_email = info_email.clone();
+            async move {
+                let this = self;
+                let mut tx = store.begin().await?;
 
-        // The session gate above covers a deleted account (sessions cascade), so
-        // this is the same contract error rather than a server fault.
-        let user = tx
-            .users()
-            .get_user_by_id(link_user_id)
-            .await?
-            .ok_or(AppError::OAuthStateInvalid)?;
+                // The initiating session must still be live. A logout, revoke-all, or
+                // account deletion in flight blocks the link; the row lock serializes
+                // this check with revocation. Fail closed pre-commit.
+                let session_live = this
+                    .session_is_live(&mut *tx, link_user_id, session_hash.as_deref())
+                    .await?;
+                if !session_live {
+                    let _ = tx.rollback().await;
+                    this.log_callback_failure(provider_id, "link_session_revoked");
+                    return Err(AppError::OAuthStateInvalid);
+                }
 
-        let redirect_url = payload.redirect_url.unwrap_or_else(|| "/".to_string());
+                // The session gate above covers a deleted account (sessions cascade), so
+                // this is the same contract error rather than a server fault.
+                let user = tx
+                    .users()
+                    .get_user_by_id(link_user_id)
+                    .await?
+                    .ok_or(AppError::OAuthStateInvalid)?;
 
-        let email = user_info
-            .email
-            .as_deref()
-            .ok_or(AppError::OAuthEmailRequired)?;
+                let redirect_url = redirect_url_owned.unwrap_or_else(|| "/".to_string());
 
-        let write = match Self::link_identity_in_tx(
-            &mut *tx,
-            link_user_id,
-            provider_id,
-            email,
-            &user_info.provider_user_id,
-        )
-        .await
-        {
-            Ok(write) => write,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
+                let email = info_email.as_deref().ok_or(AppError::OAuthEmailRequired)?;
+
+                let write = match Self::link_identity_in_tx(
+                    &mut *tx,
+                    link_user_id,
+                    provider_id,
+                    email,
+                    &provider_user_id,
+                )
+                .await
+                {
+                    Ok(write) => write,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
+
+                let account = match write {
+                    LinkWrite::Created { account, .. } | LinkWrite::Existing { account, .. } => {
+                        account
+                    }
+                    LinkWrite::UniqueRace => {
+                        let _ = tx.rollback().await;
+                        return Ok(LinkOutcome::UniqueRace(user, redirect_url));
+                    }
+                };
+
+                tx.commit().await?;
+
+                Ok(LinkOutcome::Linked(user, account, redirect_url))
             }
-        };
-
-        let account = match write {
-            LinkWrite::Created { account, .. } | LinkWrite::Existing { account, .. } => account,
-            LinkWrite::UniqueRace => {
-                let _ = tx.rollback().await;
-                return self
-                    .resolve_link_race(link_user_id, provider_id, &user_info.provider_user_id)
-                    .await
-                    .map(|account| OAuthCallbackOutcome::Linked {
-                        user,
-                        account,
-                        redirect_url,
-                        clear_cookie_header,
-                    });
-            }
-        };
-
-        tx.commit().await?;
-
-        Ok(OAuthCallbackOutcome::Linked {
-            user,
-            account,
-            redirect_url,
-            clear_cookie_header,
         })
+        .await?;
+
+        match outcome {
+            LinkOutcome::Linked(user, account, redirect_url) => Ok(OAuthCallbackOutcome::Linked {
+                user,
+                account,
+                redirect_url,
+                clear_cookie_header,
+            }),
+            LinkOutcome::UniqueRace(user, redirect_url) => self
+                .resolve_link_race(link_user_id, provider_id, &provider_user_id)
+                .await
+                .map(|account| OAuthCallbackOutcome::Linked {
+                    user,
+                    account,
+                    redirect_url,
+                    clear_cookie_header,
+                }),
+        }
     }
 
     /// Resolves or provisions the local user for a login callback and issues a session.
@@ -588,68 +616,93 @@ impl OAuthService {
         // transaction, so an activation that lands after the read waits for this commit
         // instead of slipping between the decision and the insert. This is the same shape
         // as `handler::auth::issue_session_after_gate`. Fail closed — a gate read error
-        // aborts the login.
-        let mut transaction = self.session_service.store().begin().await?;
-        let enabled = match transaction.totp().is_totp_enabled_locked(user.id).await {
-            Ok(enabled) => enabled,
-            Err(error) => {
-                let _ = transaction.rollback().await;
-                return Err(error);
-            }
-        };
-
-        if enabled {
-            let _ = transaction.rollback().await;
-            // Minting can only fail on infrastructure (its INSERT), never on user input.
-            // Report it as unavailable — the class `handler::auth` uses for the same
-            // failure — instead of letting a `Database` error surface as a 500.
-            let challenge_token = match self
-                .totp_service
-                .generate_two_factor_token(user.id, &user.password_hash)
-                .await
-            {
-                Ok(token) => token,
-                Err(error) => {
-                    // `AppError`'s variants display a fixed summary, so the SQLx cause is only
-                    // reachable through the source chain; without it this line cannot diagnose
-                    // a real mint failure.
-                    let cause = std::error::Error::source(&error);
-                    tracing::error!(
-                        error = %error,
-                        cause = ?cause,
-                        user_id = %user.id,
-                        provider = ctx.provider_id,
-                        "oauth callback refused: second-factor challenge could not be minted"
-                    );
-                    return Err(AppError::TwoFactorUnavailable);
-                }
-            };
-            tracing::info!(
-                target: "security_event",
-                event = "two_factor_challenge_issued",
-                provider = ctx.provider_id,
-                user_id = %user.id,
-                ip = ?ctx.ip,
-            );
-            return Ok(OAuthCallbackOutcome::TwoFactorRequired {
-                challenge_token,
-                redirect_url,
-                clear_cookie_header,
-            });
+        // aborts the login. The gate transaction retries whole on transient write
+        // conflict (a retry re-reads the factor); `converge_link` above stays outside.
+        enum GateOutcome {
+            Enabled,
+            Session(Session, String),
         }
+        let gate_user_id = user.id;
+        let outcome = crate::db::with_write_conflict_retry(|| {
+            let store = self.session_service.store().clone();
+            let session_service = self.session_service.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                let enabled = match transaction
+                    .totp()
+                    .is_totp_enabled_locked(gate_user_id)
+                    .await
+                {
+                    Ok(enabled) => enabled,
+                    Err(error) => {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                };
 
-        let (session, raw_token) = match self
-            .session_service
-            .create_session_in(&mut *transaction, user.id, None, ctx.session_type)
-            .await
-        {
-            Ok(created) => created,
-            Err(error) => {
-                let _ = transaction.rollback().await;
-                return Err(error);
+                if enabled {
+                    let _ = transaction.rollback().await;
+                    return Ok(GateOutcome::Enabled);
+                }
+
+                let created = match session_service
+                    .create_session_in(&mut *transaction, gate_user_id, None, ctx.session_type)
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(error) => {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                };
+                transaction.commit().await?;
+
+                Ok(GateOutcome::Session(created.0, created.1))
             }
+        })
+        .await?;
+
+        let (session, raw_token) = match outcome {
+            GateOutcome::Enabled => {
+                // Minting can only fail on infrastructure (its INSERT), never on user input.
+                // Report it as unavailable — the class `handler::auth` uses for the same
+                // failure — instead of letting a `Database` error surface as a 500.
+                let challenge_token = match self
+                    .totp_service
+                    .generate_two_factor_token(user.id, &user.password_hash)
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        // `AppError`'s variants display a fixed summary, so the SQLx cause is only
+                        // reachable through the source chain; without it this line cannot diagnose
+                        // a real mint failure.
+                        let cause = std::error::Error::source(&error);
+                        tracing::error!(
+                            error = %error,
+                            cause = ?cause,
+                            user_id = %user.id,
+                            provider = ctx.provider_id,
+                            "oauth callback refused: second-factor challenge could not be minted"
+                        );
+                        return Err(AppError::TwoFactorUnavailable);
+                    }
+                };
+                tracing::info!(
+                    target: "security_event",
+                    event = "two_factor_challenge_issued",
+                    provider = ctx.provider_id,
+                    user_id = %user.id,
+                    ip = ?ctx.ip,
+                );
+                return Ok(OAuthCallbackOutcome::TwoFactorRequired {
+                    challenge_token,
+                    redirect_url,
+                    clear_cookie_header,
+                });
+            }
+            GateOutcome::Session(session, raw_token) => (session, raw_token),
         };
-        transaction.commit().await?;
 
         // `create_session_in` leaves logging to its caller; keep the standalone path's
         // `session_created` event on this one.
@@ -1130,42 +1183,54 @@ impl OAuthService {
 
     /// Unlinks an external provider, preventing account lockout if no usable password remains.
     pub async fn unlink_account(&self, user_id: Uuid, provider_id: &str) -> Result<(), AppError> {
-        let mut tx = self.store.begin().await?;
+        let store = self.store.clone();
+        let provider_id_owned = provider_id.to_owned();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let provider_id = provider_id_owned.clone();
+            async move {
+                let this = self;
+                let mut tx = store.begin().await?;
 
-        // Purge pending challenges before the users lock: their snapshot is the live
-        // `password_hash`, which unlink never changes, so a challenge minted through
-        // this provider would otherwise stay redeemable. Challenges-first mirrors
-        // `reset_password` and the redemption lock order, and a rejection below rolls
-        // back, so the purge only commits with the link delete.
-        tx.totp().delete_two_factor_tokens_for_user(user_id).await?;
+                // Purge pending challenges before the users lock: their snapshot is the live
+                // `password_hash`, which unlink never changes, so a challenge minted through
+                // this provider would otherwise stay redeemable. Challenges-first mirrors
+                // `reset_password` and the redemption lock order, and a rejection below rolls
+                // back, so the purge only commits with the link delete.
+                tx.totp().delete_two_factor_tokens_for_user(user_id).await?;
 
-        // Acquire exclusive row lock on user record to serialize concurrent unlinking.
-        let password_hash = tx
-            .users()
-            .get_password_hash_locked(user_id)
-            .await?
-            .ok_or(AppError::NotFound)?;
+                // Acquire exclusive row lock on user record to serialize concurrent unlinking.
+                let password_hash = tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?
+                    .ok_or(AppError::NotFound)?;
 
-        let accounts = tx.oauth().list_accounts_for_user(user_id).await?;
+                let accounts = tx.oauth().list_accounts_for_user(user_id).await?;
 
-        if !accounts
-            .iter()
-            .any(|account| account.provider_id == provider_id)
-        {
-            let _ = tx.rollback().await;
-            return Err(AppError::NotFound);
-        }
+                if !accounts
+                    .iter()
+                    .any(|account| account.provider_id == provider_id)
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::NotFound);
+                }
 
-        if self.remaining_auth_methods(&accounts, provider_id, &password_hash) == 0 {
-            let _ = tx.rollback().await;
-            return Err(AppError::ValidationError(
-                "Cannot unlink the only authentication method".to_string(),
-            ));
-        }
+                if this.remaining_auth_methods(&accounts, &provider_id, &password_hash) == 0 {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::ValidationError(
+                        "Cannot unlink the only authentication method".to_string(),
+                    ));
+                }
 
-        tx.oauth().unlink_account(user_id, provider_id).await?;
+                tx.oauth().unlink_account(user_id, &provider_id).await?;
 
-        tx.commit().await?;
+                tx.commit().await?;
+
+                Ok(())
+            }
+        })
+        .await?;
 
         tracing::info!(
             event = "oauth_account_unlinked",

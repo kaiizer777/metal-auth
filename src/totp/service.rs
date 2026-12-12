@@ -536,26 +536,35 @@ impl TotpService {
                     .await
             }
             FreshAuthProof::TotpCode(code) => {
-                let mut transaction = self.store.begin().await?;
-                // Before the factor row lock: the advisory key is always acquired first so
-                // a disable and a login presenting the same code cannot cross orders.
-                transaction.lock_totp_user(user_id).await?;
-                let body = async {
-                    self.lock_factor_for_disable(&mut *transaction, user_id)
-                        .await?;
-                    self.verify_and_record_totp(&mut *transaction, user_id, &code)
-                        .await?;
-                    self.delete_factor_state_in(&mut *transaction, user_id)
-                        .await
-                }
-                .await;
-                match body {
-                    Ok(()) => transaction.commit().await,
-                    Err(error) => {
-                        let _ = transaction.rollback().await;
-                        Err(error)
+                let store = self.store.clone();
+                crate::db::with_write_conflict_retry(|| {
+                    let store = store.clone();
+                    let code = code.clone();
+                    async move {
+                        let this = self;
+                        let mut transaction = store.begin().await?;
+                        // Before the factor row lock: the advisory key is always acquired first so
+                        // a disable and a login presenting the same code cannot cross orders.
+                        transaction.lock_totp_user(user_id).await?;
+                        let body = async {
+                            this.lock_factor_for_disable(&mut *transaction, user_id)
+                                .await?;
+                            this.verify_and_record_totp(&mut *transaction, user_id, &code)
+                                .await?;
+                            this.delete_factor_state_in(&mut *transaction, user_id)
+                                .await
+                        }
+                        .await;
+                        match body {
+                            Ok(()) => transaction.commit().await,
+                            Err(error) => {
+                                let _ = transaction.rollback().await;
+                                Err(error)
+                            }
+                        }
                     }
-                }
+                })
+                .await
             }
         }
     }
@@ -627,49 +636,60 @@ impl TotpService {
         user_id: Uuid,
         verified_hash: &str,
     ) -> Result<(), AppError> {
-        let mut transaction = self.store.begin().await?;
-        // Keeps the replay-log and challenge wipe below inside the per-user arbitration.
-        transaction.lock_totp_user(user_id).await?;
-        // The factor delete is the exclusive factor-row lock: it waits on a gate's
-        // share lock before the `users` row is touched, and an absent row deletes
-        // nothing, so a repeat disable still succeeds. Rolled back if the credential
-        // re-check below fails.
-        transaction
-            .totp()
-            .delete_secret_and_used_codes(user_id)
-            .await?;
-        // Before the `users` lock: redemption takes the challenge row first and the
-        // `users` row second, so this order keeps disable and an in-flight verify from
-        // deadlocking on the same two resources (mirrors `reset_password`).
-        transaction
-            .totp()
-            .delete_two_factor_tokens_for_user(user_id)
-            .await?;
-        let current = transaction
-            .users()
-            .get_password_hash_locked(user_id)
-            .await?;
-        let fresh = match current {
-            Some(ref stored) if stored.len() == verified_hash.len() => {
-                stored.as_bytes().ct_eq(verified_hash.as_bytes()).into()
-            }
-            _ => false,
-        };
-        if !fresh {
-            let _ = transaction.rollback().await;
-            return Err(AppError::InvalidCredentials);
-        }
+        let store = self.store.clone();
+        let verified_hash_owned = verified_hash.to_owned();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let verified_hash = verified_hash_owned.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                // Keeps the replay-log and challenge wipe below inside the per-user arbitration.
+                transaction.lock_totp_user(user_id).await?;
+                // The factor delete is the exclusive factor-row lock: it waits on a gate's
+                // share lock before the `users` row is touched, and an absent row deletes
+                // nothing, so a repeat disable still succeeds. Rolled back if the credential
+                // re-check below fails.
+                transaction
+                    .totp()
+                    .delete_secret_and_used_codes(user_id)
+                    .await?;
+                // Before the `users` lock: redemption takes the challenge row first and the
+                // `users` row second, so this order keeps disable and an in-flight verify from
+                // deadlocking on the same two resources (mirrors `reset_password`).
+                transaction
+                    .totp()
+                    .delete_two_factor_tokens_for_user(user_id)
+                    .await?;
+                let current = transaction
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?;
+                let fresh = match current {
+                    Some(ref stored) if stored.len() == verified_hash.len() => {
+                        stored.as_bytes().ct_eq(verified_hash.as_bytes()).into()
+                    }
+                    _ => false,
+                };
+                if !fresh {
+                    let _ = transaction.rollback().await;
+                    return Err(AppError::InvalidCredentials);
+                }
 
-        // Reaps any challenge minted between the purge above and the commit; the
-        // factor and replay-log deletes already ran.
-        if let Err(error) = self
-            .delete_factor_state_in(&mut *transaction, user_id)
-            .await
-        {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-        transaction.commit().await
+                // Reaps any challenge minted between the purge above and the commit; the
+                // factor and replay-log deletes already ran.
+                if let Err(error) = self
+                    .delete_factor_state_in(&mut *transaction, user_id)
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                transaction.commit().await?;
+
+                Ok(())
+            }
+        })
+        .await
     }
 
     /// Delete the factor, the replay log, and any live challenge tokens on the

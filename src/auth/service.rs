@@ -350,45 +350,54 @@ impl AuthServiceImpl {
     /// On success, updates user's `email_verified = true` and `updated_at = NOW()`.
     pub async fn verify_email(&self, token: &str) -> AppResult<()> {
         let token_hash = hash_token(token)?;
+        let store = self.store.clone();
 
-        let mut tx = self.store.begin().await?;
+        // Whole tx body retries on transient write conflict: the aborted
+        // tx rolls back the token consume, so a retry re-consumes it.
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut tx = store.begin().await?;
 
-        let consumed = tx.tokens().consume_verification_token(&token_hash).await?;
+                let consumed = tx.tokens().consume_verification_token(&token_hash).await?;
 
-        let consumed = match consumed {
-            None => {
-                let _ = tx.rollback().await;
-                return Err(AppError::InvalidToken);
+                let consumed = match consumed {
+                    None => {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::InvalidToken);
+                    }
+                    Some(token) => token,
+                };
+
+                let user_id = consumed.user_id;
+
+                if consumed.expires_at < Utc::now() {
+                    tx.commit().await?;
+                    return Err(AppError::TokenExpired);
+                }
+
+                // Existence-check under the user lock; a missing user rolls back,
+                // which restores the just-consumed token.
+                if tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::InvalidToken);
+                }
+
+                if let Err(e) = tx.users().set_email_verified(user_id, true).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
+                tx.commit().await?;
+                Ok(())
             }
-            Some(token) => token,
-        };
-
-        let user_id = consumed.user_id;
-
-        if consumed.expires_at < Utc::now() {
-            tx.commit().await?;
-            return Err(AppError::TokenExpired);
-        }
-
-        // Existence-check under the user lock; a missing user rolls back,
-        // which restores the just-consumed token.
-        if tx
-            .users()
-            .get_password_hash_locked(user_id)
-            .await?
-            .is_none()
-        {
-            let _ = tx.rollback().await;
-            return Err(AppError::InvalidToken);
-        }
-
-        if let Err(e) = tx.users().set_email_verified(user_id, true).await {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
-
-        tx.commit().await?;
-        Ok(())
+        })
+        .await
     }
 
     // ─── Request password reset ───────────────────────────────────────────────
@@ -434,55 +443,69 @@ impl AuthServiceImpl {
 
         if let Some(user) = maybe_user {
             let user_id = user.id;
+            let store = self.store.clone();
 
-            let mut tx = self.store.begin().await?;
+            // Tx section only (token/payload precomputed above stay outside):
+            // a conflict retry re-runs delete-then-insert, preserving the
+            // single-live-token policy.
+            crate::db::with_write_conflict_retry(|| {
+                let store = store.clone();
+                let normalized_email = normalized_email.clone();
+                let payload_json = payload_json.clone();
+                async move {
+                    let mut tx = store.begin().await?;
 
-            // Serialize concurrent issuance for this user: the row lock orders
-            // racing requests so the second DELETE observes the first INSERT,
-            // preserving the single-live-token policy. Held through commit.
-            if tx
-                .users()
-                .get_password_hash_locked(user_id)
-                .await?
-                .is_none()
-            {
-                let _ = tx.rollback().await;
-                return Ok(());
-            }
+                    // Serialize concurrent issuance for this user: the row lock orders
+                    // racing requests so the second DELETE observes the first INSERT,
+                    // preserving the single-live-token policy. Held through commit.
+                    if tx
+                        .users()
+                        .get_password_hash_locked(user_id)
+                        .await?
+                        .is_none()
+                    {
+                        let _ = tx.rollback().await;
+                        return Ok(());
+                    }
 
-            // Single-live-token policy: revoke all prior tokens for this user
-            // before issuing a fresh one, so N rapid requests leave exactly one
-            // valid token instead of N simultaneously valid live tokens.
-            if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
+                    // Single-live-token policy: revoke all prior tokens for this user
+                    // before issuing a fresh one, so N rapid requests leave exactly one
+                    // valid token instead of N simultaneously valid live tokens.
+                    if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
 
-            let insert_res = tx
-                .tokens()
-                .create_password_reset_token(user_id, &token_hash, expires_at)
-                .await;
+                    let insert_res = tx
+                        .tokens()
+                        .create_password_reset_token(user_id, &token_hash, expires_at)
+                        .await;
 
-            if let Err(e) = insert_res {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
+                    if let Err(e) = insert_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
 
-            let outbox_res = tx
-                .outbox()
-                .insert_outbox(
-                    &normalized_email,
-                    crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
-                    payload_json,
-                )
-                .await;
+                    let outbox_res = tx
+                        .outbox()
+                        .insert_outbox(
+                            &normalized_email,
+                            crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                            payload_json,
+                        )
+                        .await;
 
-            if let Err(e) = outbox_res {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
+                    if let Err(e) = outbox_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
 
-            tx.commit().await?;
+                    tx.commit().await?;
+
+                    Ok(())
+                }
+            })
+            .await?;
 
             self.dispatcher.on_outbox_committed().await;
         } else {
@@ -529,55 +552,63 @@ impl AuthServiceImpl {
             .await
             .map_err(|_| AppError::Internal)??;
 
-        let mut tx = self.store.begin().await?;
+        let store = self.store.clone();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let new_hash = new_hash.clone();
+            async move {
+                let mut tx = store.begin().await?;
 
-        // Before the `users` lock: redemption takes the challenge row first and the
-        // `users` row second, so this order keeps reset and an in-flight verify from
-        // deadlocking on the same two resources.
-        if let Err(e) = tx.totp().delete_two_factor_tokens_for_user(user_id).await {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
+                // Before the `users` lock: redemption takes the challenge row first and the
+                // `users` row second, so this order keeps reset and an in-flight verify from
+                // deadlocking on the same two resources.
+                if let Err(e) = tx.totp().delete_two_factor_tokens_for_user(user_id).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        // Serialize concurrent resets for this user: the lock orders two
-        // simultaneously consumed tokens deterministically instead of racing
-        // the final `UPDATE users` (last-writer-wins on identical cost).
-        // The locked read also proves the user still exists.
-        if tx
-            .users()
-            .get_password_hash_locked(user_id)
-            .await?
-            .is_none()
-        {
-            let _ = tx.rollback().await;
-            return Err(AppError::InvalidToken);
-        }
+                // Serialize concurrent resets for this user: the lock orders two
+                // simultaneously consumed tokens deterministically instead of racing
+                // the final `UPDATE users` (last-writer-wins on identical cost).
+                // The locked read also proves the user still exists.
+                if tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::InvalidToken);
+                }
 
-        if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
+                if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        // Invalidate ALL remaining reset tokens for this user
-        if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
+                // Invalidate ALL remaining reset tokens for this user
+                if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        // Invalidate ALL sessions for this user upon password change
-        if let Err(e) = tx.sessions().delete_user_sessions(user_id).await {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
+                // Invalidate ALL sessions for this user upon password change
+                if let Err(e) = tx.sessions().delete_user_sessions(user_id).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        tracing::info!(
-            event = "all_sessions_invalidated",
-            user_id = %user_id,
-            triggered_by = "password_change",
-        );
+                tracing::info!(
+                    event = "all_sessions_invalidated",
+                    user_id = %user_id,
+                    triggered_by = "password_change",
+                );
 
-        tx.commit().await?;
-        Ok(())
+                tx.commit().await?;
+                Ok(())
+            }
+        })
+        .await
     }
 }
 

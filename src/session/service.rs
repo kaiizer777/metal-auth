@@ -121,26 +121,48 @@ impl SessionService {
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<(Session, String), AppError> {
-        let mut tx = self.store.begin().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to begin transaction for create_session");
-            e
-        })?;
+        let store = self.store.clone();
+        let expected_credential_hash = expected_credential_hash.map(str::to_owned);
+        let session_type_owned = session_type.to_owned();
+        let (session, raw_id) = crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let expected_credential_hash = expected_credential_hash.clone();
+            let session_type_owned = session_type_owned.clone();
+            async move {
+                // `self` is only borrowed for `create_session_in`, which
+                // regenerates the raw id per attempt, so a conflict retry
+                // never reuses an aborted session id.
+                let this = self;
+                let mut tx = store.begin().await.map_err(|e| {
+                    tracing::error!(error = %e, "Failed to begin transaction for create_session");
+                    e
+                })?;
 
-        let result = self
-            .create_session_in(&mut *tx, user_id, expected_credential_hash, session_type)
-            .await;
-        let (session, raw_id) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = tx.rollback().await;
-                return Err(error);
+                let result = this
+                    .create_session_in(
+                        &mut *tx,
+                        user_id,
+                        expected_credential_hash.as_deref(),
+                        &session_type_owned,
+                    )
+                    .await;
+                let (session, raw_id) = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        return Err(error);
+                    }
+                };
+
+                tx.commit().await.map_err(|e| {
+                    tracing::error!(error = %e, "Failed to commit session creation transaction");
+                    e
+                })?;
+
+                Ok((session, raw_id))
             }
-        };
-
-        tx.commit().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to commit session creation transaction");
-            e
-        })?;
+        })
+        .await?;
 
         tracing::info!(
             event = "session_created",
@@ -394,36 +416,45 @@ impl SessionService {
 
     /// Invalidate all active and inactive sessions belonging to `user_id`.
     pub async fn invalidate_all_user_sessions(&self, user_id: Uuid) -> Result<(), AppError> {
-        let mut tx = self.store.begin().await.map_err(|e| {
-            tracing::error!(error = %e, user_id = %user_id, "Failed to begin transaction for revoke-all");
-            e
-        })?;
+        let store = self.store.clone();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut tx = store.begin().await.map_err(|e| {
+                    tracing::error!(error = %e, user_id = %user_id, "Failed to begin transaction for revoke-all");
+                    e
+                })?;
 
-        // Serialize with rotate_session, which locks this row before
-        // deleting/inserting sessions: whichever tx locks first wins, so no
-        // rotate can mint a session this DELETE never sees. The locked read
-        // is the lock; a missing user still revokes (zero rows) as before.
-        let _ = tx
-            .users()
-            .get_password_hash_locked(user_id)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, user_id = %user_id, "Failed to lock user row for revoke-all");
-                e
-            })?;
+                // Serialize with rotate_session, which locks this row before
+                // deleting/inserting sessions: whichever tx locks first wins, so no
+                // rotate can mint a session this DELETE never sees. The locked read
+                // is the lock; a missing user still revokes (zero rows) as before.
+                let _ = tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, user_id = %user_id, "Failed to lock user row for revoke-all");
+                        e
+                    })?;
 
-        tx.sessions()
-            .delete_user_sessions(user_id)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, user_id = %user_id, "Failed to delete all user sessions");
-                e
-            })?;
+                tx.sessions()
+                    .delete_user_sessions(user_id)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, user_id = %user_id, "Failed to delete all user sessions");
+                        e
+                    })?;
 
-        tx.commit().await.map_err(|e| {
-            tracing::error!(error = %e, user_id = %user_id, "Failed to commit revoke-all sessions transaction");
-            e
-        })?;
+                tx.commit().await.map_err(|e| {
+                    tracing::error!(error = %e, user_id = %user_id, "Failed to commit revoke-all sessions transaction");
+                    e
+                })?;
+
+                Ok(())
+            }
+        })
+        .await?;
 
         tracing::info!(
             event = "all_sessions_invalidated",
@@ -451,85 +482,100 @@ impl SessionService {
         let old_session = self.get_session(old_raw_id).await?;
         let old_hash = Self::hash_raw_id(old_raw_id);
 
-        let mut tx = self.store.begin().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to begin transaction for rotate_session");
-            e
-        })?;
+        let store = self.store.clone();
+        let old_hash_owned = old_hash.clone();
+        let session_type_owned = old_session.session_type.clone();
+        let old_session_user_id = old_session.user_id;
+        let old_absolute_expires_at = old_session.absolute_expires_at;
+        let (session, raw_id) = crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let old_hash = old_hash_owned.clone();
+            let session_type_owned = session_type_owned.clone();
+            async move {
+                let mut tx = store.begin().await.map_err(|e| {
+                    tracing::error!(error = %e, "Failed to begin transaction for rotate_session");
+                    e
+                })?;
 
-        // Serialize with reset_password's purge: the reset tx locks the user
-        // row before deleting sessions, so whichever tx locks first wins.
-        // Reset-first leaves no locked session row below.
-        if tx
-            .users()
-            .get_password_hash_locked(old_session.user_id)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to lock user row for session rotation");
-                e
-            })?
-            .is_none()
-        {
-            let _ = tx.rollback().await;
-            return Err(AppError::SessionInvalid);
-        }
+                // Serialize with reset_password's purge: the reset tx locks the user
+                // row before deleting sessions, so whichever tx locks first wins.
+                // Reset-first leaves no locked session row below.
+                if tx
+                    .users()
+                    .get_password_hash_locked(old_session_user_id)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "Failed to lock user row for session rotation");
+                        e
+                    })?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::SessionInvalid);
+                }
 
-        // Locked re-read: exactly one concurrent rotation sees the row and
-        // deletes it; the loser blocks, then finds it gone — no replay.
-        let locked = tx
-            .sessions()
-            .get_session_locked(&old_hash, old_session.user_id)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to lock old session during rotation");
-                e
-            })?;
-        let Some(locked) = locked else {
-            let _ = tx.rollback().await;
-            return Err(AppError::SessionNotFound);
-        };
+                // Locked re-read: exactly one concurrent rotation sees the row and
+                // deletes it; the loser blocks, then finds it gone — no replay.
+                let locked = tx
+                    .sessions()
+                    .get_session_locked(&old_hash, old_session_user_id)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "Failed to lock old session during rotation");
+                        e
+                    })?;
+                let Some(locked) = locked else {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::SessionNotFound);
+                };
 
-        if let Err(e) = tx.sessions().delete_session(locked.id).await {
-            tracing::error!(error = %e, "Failed to delete old session during rotation");
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
+                if let Err(e) = tx.sessions().delete_session(locked.id).await {
+                    tracing::error!(error = %e, "Failed to delete old session during rotation");
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        let raw_id = Self::generate_raw_id();
-        let token_hash = Self::hash_raw_id(&raw_id);
-        // Preserve old absolute deadline to prevent infinite session extension (ASVS L1)
-        let absolute_expires_at = old_session.absolute_expires_at;
+                let raw_id = Self::generate_raw_id();
+                let token_hash = Self::hash_raw_id(&raw_id);
+                // Preserve old absolute deadline to prevent infinite session extension (ASVS L1)
+                let absolute_expires_at = old_absolute_expires_at;
 
-        let csrf_token = if old_session.session_type == "cookie" {
-            let mut csrf_bytes = [0u8; 32];
-            OsRng.fill_bytes(&mut csrf_bytes);
-            Some(hex::encode(csrf_bytes))
-        } else {
-            None
-        };
+                let csrf_token = if session_type_owned == "cookie" {
+                    let mut csrf_bytes = [0u8; 32];
+                    OsRng.fill_bytes(&mut csrf_bytes);
+                    Some(hex::encode(csrf_bytes))
+                } else {
+                    None
+                };
 
-        let session = match tx
-            .sessions()
-            .create_session(
-                old_session.user_id,
-                &token_hash,
-                &old_session.session_type,
-                csrf_token.as_deref(),
-                absolute_expires_at,
-            )
-            .await
-        {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to insert rotated session");
-                let _ = tx.rollback().await;
-                return Err(e);
+                let session = match tx
+                    .sessions()
+                    .create_session(
+                        old_session_user_id,
+                        &token_hash,
+                        &session_type_owned,
+                        csrf_token.as_deref(),
+                        absolute_expires_at,
+                    )
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(e) => {
+                        tracing::error!(error = %e, "Failed to insert rotated session");
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
+
+                tx.commit().await.map_err(|e| {
+                    tracing::error!(error = %e, "Failed to commit session rotation transaction");
+                    e
+                })?;
+
+                Ok((session, raw_id))
             }
-        };
-
-        tx.commit().await.map_err(|e| {
-            tracing::error!(error = %e, "Failed to commit session rotation transaction");
-            e
-        })?;
+        })
+        .await?;
 
         // Token hashes are stable session correlators — never log them.
         tracing::info!(

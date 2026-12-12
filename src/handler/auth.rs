@@ -496,44 +496,53 @@ async fn issue_session_after_gate(
     credential_hash: &str,
     session_type: &str,
 ) -> Result<PasswordLoginOutcome, AppError> {
-    let mut transaction = session_service.store().begin().await.map_err(|error| {
-        tracing::error!(error = %error, "failed to begin the login gate transaction");
-        error
-    })?;
-
-    let enabled = match transaction.totp().is_totp_enabled_locked(user_id).await {
-        Ok(enabled) => enabled,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-    };
-    if enabled {
-        let _ = transaction.rollback().await;
-        return Ok(PasswordLoginOutcome::SecondFactorRequired);
-    }
-
-    match session_service
-        .create_session_in(
-            &mut *transaction,
-            user_id,
-            Some(credential_hash),
-            session_type,
-        )
-        .await
-    {
-        Ok((session, raw_id)) => {
-            transaction.commit().await.map_err(|error| {
-                tracing::error!(error = %error, "failed to commit the login gate transaction");
+    let credential_hash_owned = credential_hash.to_owned();
+    let session_type_owned = session_type.to_owned();
+    crate::db::with_write_conflict_retry(|| {
+        let credential_hash = credential_hash_owned.clone();
+        let session_type = session_type_owned.clone();
+        async move {
+            let mut transaction = session_service.store().begin().await.map_err(|error| {
+                tracing::error!(error = %error, "failed to begin the login gate transaction");
                 error
             })?;
-            Ok(PasswordLoginOutcome::Session(session, raw_id))
+
+            let enabled = match transaction.totp().is_totp_enabled_locked(user_id).await {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+            if enabled {
+                let _ = transaction.rollback().await;
+                return Ok(PasswordLoginOutcome::SecondFactorRequired);
+            }
+
+            match session_service
+                .create_session_in(
+                    &mut *transaction,
+                    user_id,
+                    Some(&credential_hash),
+                    &session_type,
+                )
+                .await
+            {
+                Ok((session, raw_id)) => {
+                    transaction.commit().await.map_err(|error| {
+                        tracing::error!(error = %error, "failed to commit the login gate transaction");
+                        error
+                    })?;
+                    Ok(PasswordLoginOutcome::Session(session, raw_id))
+                }
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    Err(error)
+                }
+            }
         }
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            Err(error)
-        }
-    }
+    })
+    .await
 }
 
 /// POST /auth/logout

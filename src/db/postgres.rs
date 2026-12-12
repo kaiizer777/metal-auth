@@ -14,8 +14,8 @@ use crate::{
             User, VerificationToken,
         },
         store::{
-            DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore,
-            UserStore,
+            DatabaseStore, OAuthStore, OutboxStore, RateHitOutcome, SessionStore, SharedStateStore,
+            StoreTx, TokenStore, TotpStore, UserStore,
         },
     },
     error::AppError,
@@ -25,6 +25,7 @@ pub mod auth;
 pub mod oauth;
 pub mod outbox;
 pub mod session;
+pub mod shared;
 pub mod totp;
 
 /// PostgreSQL-backed implementation of [`DatabaseStore`].
@@ -327,6 +328,63 @@ impl TotpStore for PostgresStore {
 }
 
 #[async_trait]
+impl SharedStateStore for PostgresStore {
+    async fn record_rate_hit(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Result<RateHitOutcome, AppError> {
+        shared::record_rate_hit(
+            &self.pool,
+            key,
+            now,
+            window,
+            max_attempts,
+            cooldown,
+            max_entries,
+        )
+        .await
+    }
+
+    async fn pop_rate_attempt(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+        window: Duration,
+    ) -> Result<(), AppError> {
+        shared::pop_rate_attempt(&self.pool, key, now, window).await
+    }
+
+    async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
+        shared::reset_rate_key(&self.pool, key).await
+    }
+
+    async fn remaining_cooldown(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<u64>, AppError> {
+        shared::remaining_cooldown(&self.pool, key, now).await
+    }
+
+    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
+        shared::prune_expired(&self.pool, now).await
+    }
+
+    async fn claim_oauth_state(
+        &self,
+        token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        shared::claim_oauth_state(&self.pool, token_hash, expires_at).await
+    }
+}
+
+#[async_trait]
 impl DatabaseStore for PostgresStore {
     fn backend(&self) -> DatabaseBackend {
         DatabaseBackend::Postgres
@@ -354,6 +412,10 @@ impl DatabaseStore for PostgresStore {
 
     fn totp(&self) -> &dyn TotpStore {
         self
+    }
+
+    fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+        Arc::new(self.clone())
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {

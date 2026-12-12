@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[cfg(any(test, feature = "test-utils"))]
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -195,6 +195,7 @@ pub trait DatabaseStore: Send + Sync + std::fmt::Debug {
     fn outbox(&self) -> &dyn OutboxStore;
     fn oauth(&self) -> &dyn OAuthStore;
     fn totp(&self) -> &dyn TotpStore;
+    fn shared_state_store(&self) -> Arc<dyn SharedStateStore>;
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError>;
     async fn ping(&self) -> Result<(), AppError>;
 }

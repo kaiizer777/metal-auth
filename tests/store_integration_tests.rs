@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use common::setup_test_app;
-use metal_auth::{DatabaseBackend, DatabaseStore};
+use metal_auth::{DatabaseBackend, DatabaseStore, RateHitOutcome};
 use sha2::Digest;
 use uuid::Uuid;
 
@@ -635,6 +635,258 @@ async fn assert_totp_upsert_enabled_row_rejected(store: &dyn DatabaseStore) {
     let _ = store.users().delete_user(user.id).await;
 }
 
+async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
+    let suffix = Uuid::new_v4();
+    let key = |name: &str| format!("shared_{suffix}_{name}");
+    let base = Utc::now();
+    let at = |secs: i64| base + chrono::Duration::seconds(secs);
+    let window = Duration::from_secs(60);
+    let cooldown = Some(Duration::from_secs(300));
+
+    // Only this binary uses the shared tables; clear stale rows from prior runs.
+    let shared = store.shared_state_store();
+    shared
+        .prune_expired(at(31_536_000))
+        .await
+        .expect("initial prune");
+
+    // Capacity: expired rows are pruned before counting a new key.
+    let expired_key = key("expired");
+    let cap_key = key("cap");
+    let other_key = key("other");
+    assert_eq!(
+        shared
+            .record_rate_hit(&expired_key, at(0), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record expired-to-be key"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&cap_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record after expired prune"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&other_key, at(11), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record over capacity"),
+        RateHitOutcome::CapacityExhausted
+    );
+    // Capacity rejection inserted nothing; the existing key is still evaluated.
+    assert_eq!(
+        shared
+            .record_rate_hit(&other_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record over capacity again"),
+        RateHitOutcome::CapacityExhausted
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&cap_key, at(12), Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record existing key at capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+
+    // Admit to lockout; an active lockout records nothing.
+    let shared = store.shared_state_store();
+    let lock_key = key("lock");
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, at(100), window, 2, cooldown, 100)
+            .await
+            .expect("first hit"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, at(101), window, 2, cooldown, 100)
+            .await
+            .expect("second hit"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, at(102), window, 2, cooldown, 100)
+            .await
+            .expect("lockout hit"),
+        RateHitOutcome::Lockout {
+            retry_after_secs: 300,
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, at(103), window, 2, cooldown, 100)
+            .await
+            .expect("locked hit"),
+        RateHitOutcome::Lockout {
+            retry_after_secs: 299,
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared
+            .remaining_cooldown(&lock_key, at(104))
+            .await
+            .expect("remaining cooldown"),
+        Some(298)
+    );
+    assert_eq!(
+        shared
+            .remaining_cooldown(&key("unknown"), at(104))
+            .await
+            .expect("unknown cooldown"),
+        None
+    );
+    // Expired lockout clears attempts and admits fresh.
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, at(403), window, 2, cooldown, 100)
+            .await
+            .expect("hit after lockout expiry"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+
+    // Pop frees one slot; pop on a missing key is a no-op.
+    let pop_key = key("pop");
+    shared
+        .record_rate_hit(&pop_key, at(500), window, 2, None, 100)
+        .await
+        .expect("pop first");
+    shared
+        .record_rate_hit(&pop_key, at(501), window, 2, None, 100)
+        .await
+        .expect("pop second");
+    assert!(matches!(
+        shared
+            .record_rate_hit(&pop_key, at(502), window, 2, None, 100)
+            .await
+            .expect("pop exceeded"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared
+        .pop_rate_attempt(&key("missing"), at(503), window)
+        .await
+        .expect("pop missing");
+    shared
+        .pop_rate_attempt(&pop_key, at(503), window)
+        .await
+        .expect("pop existing");
+    assert_eq!(
+        shared
+            .record_rate_hit(&pop_key, at(504), window, 2, None, 100)
+            .await
+            .expect("hit after pop"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+
+    // Reset deletes the row; the next hit inserts fresh.
+    shared.reset_rate_key(&pop_key).await.expect("reset");
+    shared
+        .reset_rate_key(&key("missing"))
+        .await
+        .expect("reset missing");
+    assert_eq!(
+        shared
+            .record_rate_hit(&pop_key, at(505), window, 2, None, 100)
+            .await
+            .expect("hit after reset"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    // Claims: first wins, replay loses, an expired row can be reclaimed.
+    let hash: [u8; 32] = sha2::Sha256::digest(format!("claim_{suffix}").as_bytes()).into();
+    let future = Utc::now() + Duration::from_secs(3600);
+    assert!(shared.claim_oauth_state(hash, future).await.expect("claim"));
+    assert!(
+        !shared
+            .claim_oauth_state(hash, future)
+            .await
+            .expect("claim replay")
+    );
+    let stale_hash: [u8; 32] = sha2::Sha256::digest(format!("stale_{suffix}").as_bytes()).into();
+    let past = Utc::now() - Duration::from_secs(3600);
+    assert!(
+        shared
+            .claim_oauth_state(stale_hash, past)
+            .await
+            .expect("claim stale")
+    );
+    assert!(
+        shared
+            .claim_oauth_state(stale_hash, future)
+            .await
+            .expect("reclaim stale")
+    );
+    assert!(
+        !shared
+            .claim_oauth_state(stale_hash, future)
+            .await
+            .expect("claim after reclaim")
+    );
+
+    // Prune removes expired window and claim rows; a second prune finds none.
+    let prune_key = key("prune");
+    shared
+        .record_rate_hit(
+            &prune_key,
+            base - chrono::Duration::hours(1),
+            Duration::from_secs(10),
+            5,
+            None,
+            100,
+        )
+        .await
+        .expect("record prunable");
+    let prunable_hash: [u8; 32] =
+        sha2::Sha256::digest(format!("prunable_{suffix}").as_bytes()).into();
+    assert!(
+        shared
+            .claim_oauth_state(prunable_hash, past)
+            .await
+            .expect("claim prunable")
+    );
+    let pruned = shared.prune_expired(Utc::now()).await.expect("prune");
+    assert!(pruned >= 2, "expected at least 2 pruned rows, got {pruned}");
+    assert_eq!(
+        shared.prune_expired(Utc::now()).await.expect("prune again"),
+        0
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&prune_key, Utc::now(), window, 5, None, 100)
+            .await
+            .expect("hit after prune"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    for name in ["expired", "cap", "lock", "pop", "prune"] {
+        let _ = shared.reset_rate_key(&key(name)).await;
+    }
+}
+
 async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
     let email = format!("store_ci_{}@example.com", Uuid::new_v4());
     let user = store
@@ -853,6 +1105,12 @@ async fn test_store_totp_upsert_enabled_row_rejected() {
 async fn test_store_get_user_by_email_case_insensitive() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_get_user_by_email_case_insensitive(app.state.store().as_ref()).await;
+}
+
+#[tokio::test]
+async fn test_store_shared_state_lifecycle() {
+    let app = setup_test_app().await.expect("test app initialization");
+    assert_shared_state_lifecycle(app.state.store().as_ref()).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

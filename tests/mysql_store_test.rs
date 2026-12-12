@@ -1057,3 +1057,65 @@ async fn test_mysql_concurrency_single_use_token_race() {
         "exactly one concurrent consumer must acquire the token"
     );
 }
+
+#[tokio::test]
+async fn test_mysql_consume_backup_code_wildcard_literal() {
+    let Some(pool) = get_test_mysql_pool().await else {
+        eprintln!("skipping test_mysql_consume_backup_code_wildcard_literal: MYSQL_URL not set");
+        return;
+    };
+    let store = MySqlStore::new(pool);
+    let email = format!("bcesc_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+
+    // PHC-shaped plain value first: escaped == raw, behaviour unchanged.
+    let plain = "$argon2id$v=19$m=16,t=2,p=1$c2FsdA$aGFzaA";
+    let wildcard = "100%_\\literal";
+    store
+        .totp()
+        .upsert_secret(
+            user.id,
+            &[1, 2, 3],
+            serde_json::json!([plain, wildcard, "neighbour"]),
+        )
+        .await
+        .expect("seed backup codes");
+
+    assert!(
+        store
+            .totp()
+            .consume_backup_code(user.id, wildcard)
+            .await
+            .expect("consume wildcard-bearing code")
+    );
+    let secret = store
+        .totp()
+        .get_secret(user.id)
+        .await
+        .expect("read secret")
+        .expect("secret present");
+    assert_eq!(
+        secret.backup_codes,
+        serde_json::json!([plain, "neighbour"]),
+        "exactly the wildcard-bearing element removed, neighbours intact"
+    );
+
+    assert!(
+        store
+            .totp()
+            .consume_backup_code(user.id, plain)
+            .await
+            .expect("consume plain PHC-shaped code")
+    );
+    let secret = store
+        .totp()
+        .get_secret(user.id)
+        .await
+        .expect("read secret")
+        .expect("secret present");
+    assert_eq!(secret.backup_codes, serde_json::json!(["neighbour"]));
+}

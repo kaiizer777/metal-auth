@@ -380,6 +380,17 @@ where
     Ok(result.rows_affected() > 0)
 }
 
+fn escape_json_search_pattern(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 pub async fn consume_backup_code<'e, E>(
     executor: E,
     user_id: Uuid,
@@ -388,18 +399,19 @@ pub async fn consume_backup_code<'e, E>(
 where
     E: Executor<'e, Database = MySql>,
 {
+    let escaped_hash = escape_json_search_pattern(matched_hash);
     let result = sqlx::query(
         r#"
         UPDATE totp_secrets
         SET backup_codes = JSON_REMOVE(
                 backup_codes,
-                JSON_UNQUOTE(JSON_SEARCH(backup_codes, 'one', ?))
+                JSON_UNQUOTE(JSON_SEARCH(backup_codes, 'one', ?, '\\'))
             ),
             updated_at = UTC_TIMESTAMP(6)
         WHERE user_id = ? AND JSON_CONTAINS(backup_codes, JSON_QUOTE(?))
         "#,
     )
-    .bind(matched_hash)
+    .bind(escaped_hash)
     .bind(user_id)
     .bind(matched_hash)
     .execute(executor)
@@ -499,5 +511,17 @@ mod tests {
 
         let q3 = "INSERT INTO two_factor_tokens (id, user_id, token_hash, credential_hash, expires_at) VALUES (?, ?, ?, ?, ?)";
         assert_eq!(q3.matches('?').count(), 5);
+    }
+
+    #[test]
+    fn json_search_escape_table() {
+        let escaped = super::escape_json_search_pattern;
+        assert_eq!(escaped(""), "");
+        assert_eq!(escaped("plain"), "plain");
+        assert_eq!(escaped("100%"), "100\\%");
+        assert_eq!(escaped("a_b"), "a\\_b");
+        assert_eq!(escaped("a\\b"), "a\\\\b");
+        assert_eq!(escaped("%_\\"), "\\%\\_\\\\");
+        assert_eq!(escaped("trailing\\"), "trailing\\\\");
     }
 }

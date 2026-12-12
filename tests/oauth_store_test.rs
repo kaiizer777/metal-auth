@@ -57,6 +57,44 @@ async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
         "expected OAuthAccountLinkConflict, got {conflict:?}"
     );
 
+    let other_provider_user_id = format!("oid-{}", Uuid::new_v4());
+    let same_user_conflict = store
+        .oauth()
+        .link_account(
+            user_one.id,
+            provider_id,
+            &other_provider_user_id,
+            &email_one,
+        )
+        .await
+        .expect_err("different provider account for same user must fail");
+    assert!(
+        matches!(same_user_conflict, AppError::OAuthAccountLinkConflict),
+        "expected OAuthAccountLinkConflict, got {same_user_conflict:?}"
+    );
+    let listed_after_conflict = store
+        .oauth()
+        .list_accounts_for_user(user_one.id)
+        .await
+        .expect("list linked accounts after conflict");
+    assert_eq!(listed_after_conflict.len(), 1);
+    assert_eq!(listed_after_conflict[0].id, linked.id);
+
+    // A different provider for the same user stays legal.
+    let other_provider = format!("other-{}", Uuid::new_v4());
+    store
+        .oauth()
+        .link_account(user_one.id, "github", &other_provider, &email_one)
+        .await
+        .expect("different provider for same user must succeed");
+    assert!(
+        store
+            .oauth()
+            .unlink_account(user_one.id, "github")
+            .await
+            .expect("unlink other provider")
+    );
+
     let unlinked = store
         .oauth()
         .unlink_account(user_one.id, provider_id)

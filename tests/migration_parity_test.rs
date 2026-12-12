@@ -546,7 +546,7 @@ fn postgres_and_mysql_trees_are_in_parity() {
             .map(|t| t.columns.len())
             .sum::<usize>();
         assert_eq!(schema.tables.len(), 9, "{tree} tables");
-        assert_eq!(schema.indexes.len(), 17, "{tree} indexes");
+        assert_eq!(schema.indexes.len(), 18, "{tree} indexes");
         assert_eq!(schema.foreign_keys.len(), 7, "{tree} foreign keys");
         assert_eq!(columns, 55, "{tree} columns");
         // Pins the action parse: a swallowed action would also read as `NO ACTION`.

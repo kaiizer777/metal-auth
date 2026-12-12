@@ -1605,7 +1605,7 @@ async fn test_unlink_disabled_provider_lockout_prevention() {
 }
 
 #[tokio::test]
-async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
+async fn test_unlink_single_identity_lockout_prevention() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
         return;
@@ -1627,19 +1627,14 @@ async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
     .await
     .unwrap();
 
-    // User linked two different Google accounts, no password, no other provider
+    // Passwordless user whose only auth method is a single Google link
     sqlx::query(
-        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10)",
+        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(Uuid::new_v4())
     .bind(user_id)
     .bind("google")
     .bind("goog-sub-1")
-    .bind(&email)
-    .bind(Uuid::new_v4())
-    .bind(user_id)
-    .bind("google")
-    .bind("goog-sub-2")
     .bind(&email)
     .execute(&app.pool)
     .await
@@ -1659,7 +1654,7 @@ async fn test_unlink_multi_identities_same_provider_lockout_prevention() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    // Unlinking Google would remove both Google rows, leaving user with 0 auth methods. Must be rejected!
+    // Unlinking Google would leave user with 0 auth methods. Must be rejected!
     let res = svc.unlink_account(user_id, "google").await;
     assert!(matches!(res, Err(AppError::ValidationError(_))));
 }
@@ -2183,6 +2178,81 @@ async fn login_with_linked_identity_returns_owner_not_conflict() {
 }
 
 #[tokio::test]
+async fn authenticated_link_different_provider_account_conflicts() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(&app.pool).await.expect("truncate");
+
+    let email = dynamic_email();
+    let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
+    let sub_a = format!("goog-auth-a-{}", Uuid::new_v4());
+    let sub_b = format!("goog-auth-b-{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, 'google', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(&sub_a)
+    .bind(&email)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let google_mock = Arc::new(MockOAuthProvider::new(
+        "google",
+        UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: sub_b.clone(),
+            email: Some(email.clone()),
+            email_verified: true,
+            name: None,
+            avatar_url: None,
+        },
+    ));
+    let svc = create_test_oauth_service(&app, google_mock, None);
+
+    let info_b = UserInfo {
+        provider_id: "google".to_string(),
+        provider_user_id: sub_b.clone(),
+        email: Some(email.clone()),
+        email_verified: true,
+        name: None,
+        avatar_url: None,
+    };
+    let res = svc.link_identity_to_user(user_id, "google", &info_b).await;
+    let Err(err) = res else {
+        panic!("expected OAuthAccountLinkConflict, got {res:?}");
+    };
+    assert!(matches!(err, AppError::OAuthAccountLinkConflict));
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(link_count_for_identity(&app, &sub_a).await, 1);
+    assert_eq!(link_count_for_identity(&app, &sub_b).await, 0);
+
+    // A different provider for the same user still succeeds.
+    let github_info = UserInfo {
+        provider_id: "github".to_string(),
+        provider_user_id: format!("gh-auth-{}", Uuid::new_v4()),
+        email: Some(email.clone()),
+        email_verified: true,
+        name: None,
+        avatar_url: None,
+    };
+    svc.link_identity_to_user(user_id, "github", &github_info)
+        .await
+        .expect("different provider must link");
+    let google_rows: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = 'google'",
+    )
+    .bind(user_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(google_rows.0, 1);
+}
+
+#[tokio::test]
 async fn concurrent_link_same_identity_exactly_one_wins() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
@@ -2243,6 +2313,80 @@ async fn concurrent_link_same_identity_exactly_one_wins() {
         .await
         .unwrap();
     assert_eq!(user_count.0, 2);
+}
+
+#[tokio::test]
+async fn login_different_provider_account_generic_failure() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(&app.pool).await.expect("truncate");
+
+    let email = dynamic_email();
+    let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
+    let sub_a = format!("goog-login-a-{}", Uuid::new_v4());
+    let sub_b = format!("goog-login-b-{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, 'google', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(&sub_a)
+    .bind(&email)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let google_mock = Arc::new(MockOAuthProvider::new(
+        "google",
+        UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: sub_b.clone(),
+            email: Some(email.clone()),
+            email_verified: true,
+            name: None,
+            avatar_url: None,
+        },
+    ));
+    let svc = create_test_oauth_service(&app, google_mock, None);
+    let (auth_url, set_cookie) = svc.get_authorization_url("google", None).unwrap();
+    let state_token = extract_state_from_url(&auth_url).to_string();
+
+    let res = svc
+        .handle_callback_extended(
+            "google",
+            "valid_code",
+            &state_token,
+            Some(&set_cookie),
+            "cookie",
+            None,
+            None,
+        )
+        .await;
+    let Err(err) = res else {
+        panic!("expected generic login failure, got {res:?}");
+    };
+    assert!(
+        matches!(err, AppError::InvalidCredentials),
+        "expected InvalidCredentials, got {err:?}"
+    );
+    assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+    assert_eq!(err.error_code(), ErrorCode::InvalidCredentials);
+    assert_eq!(err.response_message(), "Invalid email or password");
+
+    assert_eq!(link_count_for_identity(&app, &sub_a).await, 1);
+    assert_eq!(link_count_for_identity(&app, &sub_b).await, 0);
+    let user_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(user_count.0, 1);
+    let session_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(session_count.0, 0, "no session may be issued");
 }
 
 // Login-path identity race: the provider email resolves to one local account

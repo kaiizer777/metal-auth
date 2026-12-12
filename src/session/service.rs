@@ -402,15 +402,29 @@ impl SessionService {
     }
 
     /// Invalidate a session by its stored SHA-256 hash. Idempotent.
+    ///
+    /// Transactional (begin + delete + commit) so the revocation is a
+    /// single atomic transaction write on every backend. On Mongo the
+    /// session-document fence alone does not make a concurrent link
+    /// transaction abort when this delete commits between its fence and
+    /// its commit (proven on replica set); closing that residual needs
+    /// a mechanism beyond the fence.
     pub async fn invalidate_by_hash(&self, token_hash: &str) -> Result<(), AppError> {
-        self.store
-            .sessions()
+        let mut tx = self.store.begin().await.map_err(|e| {
+            tracing::error!(error = %e, "Failed to begin transaction for session invalidation");
+            e
+        })?;
+        tx.sessions()
             .delete_by_token_hash(token_hash)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Failed to delete session by hash");
                 e
             })?;
+        tx.commit().await.map_err(|e| {
+            tracing::error!(error = %e, "Failed to commit session invalidation");
+            e
+        })?;
         Ok(())
     }
 

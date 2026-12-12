@@ -1283,3 +1283,232 @@ async fn live_mongodb_bearer_journey() {
     live_bearer_journey(&app).await;
     app.teardown_mongo().await;
 }
+
+// ─── Mongo fence race proofs (replica set; env-gated like live journeys) ────
+
+#[cfg(feature = "mongodb")]
+async fn mongo_race_app() -> Option<common::TestApp> {
+    if !env_present(&["MONGODB_URI", "MONGODB_URL", "MONGO_URL"]) {
+        eprintln!("SKIP mongo race test: MONGODB_URI unset");
+        return None;
+    }
+    let app = common::setup_mongo_test_app().await?;
+    // Fences are inert on standalone pseudo-transactions: skip there.
+    match app.state.store().begin().await {
+        Ok(tx) => {
+            let _ = tx.rollback().await;
+        }
+        Err(_) => {
+            eprintln!("SKIP mongo race test: transactions unavailable (standalone)");
+            app.teardown_mongo().await;
+            return None;
+        }
+    }
+    Some(app)
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn mongo_login_vs_reset_race_linearizes() {
+    let Some(app) = mongo_race_app().await else {
+        return;
+    };
+    let (email, password) = common::create_verified_user(&app).await;
+    let proof = app
+        .state
+        .auth_service
+        .login_with_proof(&email, &password)
+        .await
+        .expect("login proof");
+
+    let session_service = app.state.session_service.clone();
+    let (user_id, credential_hash) = (proof.user_id, proof.credential_hash.clone());
+    let login_task = tokio::spawn(async move {
+        session_service
+            .create_session_checked(user_id, &credential_hash, "bearer", None, None)
+            .await
+    });
+
+    let auth_service2 = app.state.auth_service.clone();
+    let email2 = email.clone();
+    let app_email = app.email_sender.clone();
+    let reset_task = tokio::spawn(async move {
+        auth_service2.request_password_reset(&email2).await?;
+        let mut token = None;
+        for _ in 0..30 {
+            token = app_email.reset_token_for(&email2);
+            if token.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let token = token.ok_or(AppError::Internal)?;
+        auth_service2
+            .reset_password(&token, "ResetRace!_new1")
+            .await
+    });
+
+    let login_result = login_task.await.expect("login task panicked");
+    let reset_result = reset_task.await.expect("reset task panicked");
+    assert!(
+        matches!(reset_result, Ok(())),
+        "password reset must linearize successfully, got {reset_result:?}"
+    );
+    match login_result {
+        Ok((_session, raw)) => {
+            let after = app.state.session_service.get_session(&raw).await;
+            assert!(
+                after.is_err(),
+                "session minted from the pre-reset proof must not survive the reset"
+            );
+        }
+        Err(AppError::SessionInvalid) => {}
+        Err(other) => panic!("login must linearize as SessionInvalid, got {other:?}"),
+    }
+    app.teardown_mongo().await;
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn mongo_double_reset_request_leaves_single_live_token() {
+    let Some(app) = mongo_race_app().await else {
+        return;
+    };
+    let (email, _password) = common::create_verified_user(&app).await;
+
+    let a = app.state.auth_service.clone();
+    let b = app.state.auth_service.clone();
+    let e1 = email.clone();
+    let e2 = email.clone();
+    let (r1, r2) = tokio::join!(
+        async move { a.request_password_reset(&e1).await },
+        async move { b.request_password_reset(&e2).await },
+    );
+    assert!(
+        matches!(r1, Ok(())) && matches!(r2, Ok(())),
+        "both requests Ok: {r1:?} {r2:?}"
+    );
+
+    // Collect every reset token the two requests emailed.
+    let mut tokens: Vec<String> = Vec::new();
+    for _ in 0..30 {
+        tokens = app
+            .email_sender
+            .reset_calls()
+            .iter()
+            .filter(|p| p.to == email)
+            .map(|p| p.token.clone())
+            .collect();
+        if tokens.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!tokens.is_empty(), "at least one reset email must arrive");
+    tokens.sort();
+    tokens.dedup();
+
+    let mut successes = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        let new_pw = format!("DoubleReset!_new{i}");
+        if app
+            .state
+            .auth_service
+            .reset_password(token, &new_pw)
+            .await
+            .is_ok()
+        {
+            successes += 1;
+        }
+    }
+    assert_eq!(
+        successes, 1,
+        "exactly one live reset token must survive the race"
+    );
+    app.teardown_mongo().await;
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn mongo_gate_vs_activation_race_linearizes() {
+    let Some(app) = mongo_race_app().await else {
+        return;
+    };
+    for _iteration in 0..5 {
+        // Service-level signup/verify avoids the shared HTTP rate-limit bucket.
+        let email = common::dynamic_email();
+        let password = common::dynamic_password();
+        app.state
+            .auth_service
+            .signup(&email, &password)
+            .await
+            .expect("signup");
+        let mut verify_token = None;
+        for _ in 0..30 {
+            verify_token = app.email_sender.verification_token_for(&email);
+            if verify_token.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        app.state
+            .auth_service
+            .verify_email(&verify_token.expect("verification email"))
+            .await
+            .expect("verify email");
+
+        let proof = app
+            .state
+            .auth_service
+            .login_with_proof(&email, &password)
+            .await
+            .expect("login proof");
+        let enrolled = app
+            .state
+            .totp_service
+            .enroll_totp(proof.user_id)
+            .await
+            .expect("enroll");
+        let code = common::totp_code(&enrolled.secret_base32);
+
+        let totp_service = app.state.totp_service.clone();
+        let user_id = proof.user_id;
+        let activation = tokio::spawn(async move {
+            totp_service
+                .confirm_enrollment(user_id, &code, "127.0.0.1")
+                .await
+        });
+        let ip = common::dynamic_ip();
+        let login_resp = app
+            .post_json_with_ip(
+                "/auth/login",
+                serde_json::json!({ "email": email, "password": password }),
+                &ip,
+            )
+            .await;
+        let activation_result = activation.await.expect("activation task panicked");
+
+        assert_eq!(
+            login_resp.status(),
+            axum::http::StatusCode::OK,
+            "gate login must never surface a database conflict: {}",
+            login_resp.body_str
+        );
+        let challenged = login_resp.json["two_factor_required"] == serde_json::json!(true);
+        let cookie_prefix = format!("{}=", app.state.config.session.cookie_name);
+        let has_session = login_resp
+            .headers
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .any(|v| v.to_str().is_ok_and(|s| s.starts_with(&cookie_prefix)));
+        assert_ne!(
+            challenged, has_session,
+            "login must linearize to exactly one of session/challenge (challenged={challenged}, session={has_session}, activation={activation_result:?})"
+        );
+        assert!(
+            matches!(activation_result, Ok(()) | Err(AppError::Database(_))),
+            "activation must succeed or lose as a database conflict, got {activation_result:?}"
+        );
+    }
+    app.teardown_mongo().await;
+}

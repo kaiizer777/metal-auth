@@ -2437,3 +2437,230 @@ async fn test_mongo_guarded_insert_arbitrates_on_server_time() {
     );
     let _ = store.users().delete_user(user.id).await;
 }
+
+// ─── Fence conflict proofs (replica set only; fences are inert standalone) ───
+
+#[tokio::test]
+async fn test_mongo_user_fence_conflicts_concurrent_writer() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_user_fence_conflicts_concurrent_writer: MONGO_URL not set");
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping fence test: not a replica set");
+        return;
+    }
+    let email = format!("fenceu_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+
+    let mut tx_a = store.begin().await.expect("begin tx a");
+    tx_a.users()
+        .get_password_hash_locked(user.id)
+        .await
+        .expect("tx a fences user")
+        .expect("user present");
+    let email_a2 = format!("fenceu_a_{}@example.com", Uuid::new_v4());
+    tx_a.users()
+        .create_user(&email_a2, "hash")
+        .await
+        .expect("tx a writes distinct doc");
+
+    let mut tx_b = store.begin().await.expect("begin tx b");
+    let b_fenced = tx_b.users().get_password_hash_locked(user.id).await;
+    let b_result: Result<(), AppError> = async {
+        b_fenced?;
+        let email_b2 = format!("fenceu_b_{}@example.com", Uuid::new_v4());
+        tx_b.users().create_user(&email_b2, "hash").await?;
+        tx_b.commit().await
+    }
+    .await;
+
+    let a_result = tx_a.commit().await;
+    match (&a_result, &b_result) {
+        (Ok(()), Err(AppError::Database(_))) => {}
+        (Ok(()), Err(other)) => {
+            panic!("tx b must fail with a database write conflict, got {other:?}")
+        }
+        (Err(_), Ok(())) => panic!("both fence writers cannot commit; tx a lost unexpectedly"),
+        (Ok(()), Ok(())) => panic!("exactly one concurrent fence writer must fail"),
+        (Err(e), Err(other)) => panic!("exactly one must succeed: a={e:?} b={other:?}"),
+    }
+    let _ = store.users().delete_user(user.id).await;
+}
+
+#[tokio::test]
+async fn test_mongo_factor_fence_conflicts_concurrent_writer() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!(
+            "skipping test_mongo_factor_fence_conflicts_concurrent_writer: MONGO_URL not set"
+        );
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping fence test: not a replica set");
+        return;
+    }
+    let email = format!("fencef_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    store
+        .totp()
+        .upsert_secret(user.id, &[1, 2, 3], serde_json::json!(["bc1"]))
+        .await
+        .expect("seed factor row");
+
+    let mut tx_a = store.begin().await.expect("begin tx a");
+    assert!(
+        !tx_a
+            .totp()
+            .is_totp_enabled_locked(user.id)
+            .await
+            .expect("tx a fences factor")
+    );
+    let email_a2 = format!("fencef_a_{}@example.com", Uuid::new_v4());
+    tx_a.users()
+        .create_user(&email_a2, "hash")
+        .await
+        .expect("tx a writes distinct doc");
+
+    let mut tx_b = store.begin().await.expect("begin tx b");
+    let b_fenced = tx_b.totp().is_totp_enabled_locked(user.id).await;
+    let b_result: Result<(), AppError> = async {
+        b_fenced?;
+        let email_b2 = format!("fencef_b_{}@example.com", Uuid::new_v4());
+        tx_b.users().create_user(&email_b2, "hash").await?;
+        tx_b.commit().await
+    }
+    .await;
+
+    let a_result = tx_a.commit().await;
+    match (&a_result, &b_result) {
+        (Ok(()), Err(AppError::Database(_))) => {}
+        (Ok(()), Err(other)) => {
+            panic!("tx b must fail with a database write conflict, got {other:?}")
+        }
+        (Err(_), Ok(())) => panic!("both fence writers cannot commit; tx a lost unexpectedly"),
+        (Ok(()), Ok(())) => panic!("exactly one concurrent fence writer must fail"),
+        (Err(e), Err(other)) => panic!("exactly one must succeed: a={e:?} b={other:?}"),
+    }
+    let _ = store.users().delete_user(user.id).await;
+}
+
+// Decides the A6 fallback: a non-transactional (or transactional, post-F3b)
+// logout delete committed while a link-shaped tx holds the session fence
+// must make the link commit fail (logout linearized first), never both stand.
+#[tokio::test]
+#[ignore = "A6 residual: session fence does not conflict with a concurrent logout delete committed between fence and link commit, even when the delete is transactional (F3b). Both commits succeed; needs a mechanism decision beyond the $inc fence. See dossier coder-195-remaining.md."]
+async fn test_mongo_link_tx_conflicts_with_concurrent_logout() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!(
+            "skipping test_mongo_link_tx_conflicts_with_concurrent_logout: MONGO_URL not set"
+        );
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping fence test: not a replica set");
+        return;
+    }
+    let email = format!("linklogout_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    let token_hash = format!("linklogout_{}", Uuid::new_v4());
+    let session = store
+        .sessions()
+        .create_session(
+            user.id,
+            &token_hash,
+            "bearer",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create session");
+
+    // Link-shaped tx: fence the session, then write the identity.
+    let mut tx = store.begin().await.expect("begin link tx");
+    let live = tx
+        .sessions()
+        .get_session_locked(&token_hash, user.id)
+        .await
+        .expect("fence session")
+        .is_some();
+    assert!(live, "initiating session must be live at fence time");
+    tx.oauth()
+        .link_account(
+            user.id,
+            "google",
+            &format!("pid-{}", Uuid::new_v4()),
+            &email,
+        )
+        .await
+        .expect("link write inside tx");
+
+    // Logout lands while the link tx is still open, through the service
+    // revocation path (transactional delete: a non-transactional delete
+    // was proven not to conflict with the link tx commit).
+    let svc_cfg = metal_auth::Config {
+        database_url: "mongodb://127.0.0.1:27017/metal_auth_test".to_string(),
+        backend: metal_auth::DatabaseBackend::Mongodb,
+        mongo: Some(metal_auth::MongoConfig {
+            database_name: "metal_auth_test".to_string(),
+            allow_non_transactional_standalone: true,
+        }),
+        port: 8080,
+        allowed_origins: vec!["https://app.example.com".to_string()],
+        allowed_methods: vec!["GET".into(), "POST".into(), "OPTIONS".into()],
+        allowed_headers: vec!["Authorization".into(), "Content-Type".into()],
+        max_connections: 10,
+        min_connections: 1,
+        base_url: "https://example.com".to_string(),
+        email_dispatch_timeout: Duration::from_secs(10),
+        async_email_dispatch: true,
+        outbox_poll_interval: Duration::from_millis(50),
+        outbox_batch_size: 50,
+        outbox_max_retries: 5,
+        outbox_initial_backoff: Duration::from_secs(1),
+        outbox_max_backoff: Duration::from_secs(300),
+        outbox_sent_retention: Duration::from_secs(7 * 24 * 3600),
+        session: metal_auth::SessionConfig::default(),
+        rate_limit: metal_auth::RateLimitConfig::default(),
+        oauth: metal_auth::OAuthConfig::default(),
+        totp: metal_auth::TotpConfig {
+            encryption_key: Some("00".repeat(32)),
+            ..metal_auth::TotpConfig::default()
+        },
+        auth: metal_auth::AppConfig {
+            argon2_m_cost: 19456,
+            argon2_t_cost: 2,
+            argon2_p_cost: 1,
+            ..metal_auth::AppConfig::default()
+        },
+        trust_proxy_hops: 0,
+    };
+    let session_service = metal_auth::SessionService::new(
+        std::sync::Arc::new(store.clone()) as std::sync::Arc<dyn metal_auth::DatabaseStore>,
+        std::sync::Arc::new(svc_cfg),
+    );
+    session_service
+        .invalidate_by_hash(&token_hash)
+        .await
+        .expect("logout delete");
+
+    let commit_result = tx.commit().await;
+    assert!(
+        matches!(commit_result, Err(AppError::Database(_))),
+        "link commit must conflict after logout committed first, got {commit_result:?} \
+         (session {session:?})"
+    );
+    let _ = store.users().delete_user(user.id).await;
+}

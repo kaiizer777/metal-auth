@@ -14,6 +14,7 @@ use crate::{
     db::{
         models::{TotpSecret, TwoFactorToken},
         mongo::{
+            bounded_with,
             indexes::{
                 TOTP_SECRETS_COLLECTION, TOTP_USED_CODES_COLLECTION, TWO_FACTOR_TOKENS_COLLECTION,
                 USERS_COLLECTION,
@@ -478,7 +479,12 @@ pub async fn record_used_code_guarded(
     }
     .map_err(AppError::from)?;
 
-    if server_now(db).await? >= window_end {
+    let db_for_now = db.clone();
+    let now = bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
+        server_now(&db_for_now).await
+    })
+    .await?;
+    if now >= window_end {
         return Ok(false);
     }
 

@@ -833,7 +833,6 @@ mod tests {
         async fn record_rate_hit(
             &self,
             _key: &str,
-            _now: chrono::DateTime<Utc>,
             _window: Duration,
             _max_attempts: u32,
             _cooldown: Option<Duration>,
@@ -841,25 +840,16 @@ mod tests {
         ) -> Result<crate::db::store::RateHitOutcome, AppError> {
             Err(AppError::Internal)
         }
-        async fn pop_rate_attempt(
-            &self,
-            _key: &str,
-            _now: chrono::DateTime<Utc>,
-            _window: Duration,
-        ) -> Result<(), AppError> {
+        async fn pop_rate_attempt(&self, _key: &str, _window: Duration) -> Result<(), AppError> {
             Err(AppError::Internal)
         }
         async fn reset_rate_key(&self, _key: &str) -> Result<(), AppError> {
             Err(AppError::Internal)
         }
-        async fn remaining_cooldown(
-            &self,
-            _key: &str,
-            _now: chrono::DateTime<Utc>,
-        ) -> Result<Option<u64>, AppError> {
+        async fn remaining_cooldown(&self, _key: &str) -> Result<Option<u64>, AppError> {
             Err(AppError::Internal)
         }
-        async fn prune_expired(&self, _now: chrono::DateTime<Utc>) -> Result<u64, AppError> {
+        async fn prune_expired(&self) -> Result<u64, AppError> {
             Err(AppError::Internal)
         }
         async fn claim_oauth_state(

@@ -340,47 +340,28 @@ impl SharedStateStore for PostgresStore {
     async fn record_rate_hit(
         &self,
         key: &str,
-        now: DateTime<Utc>,
         window: Duration,
         max_attempts: u32,
         cooldown: Option<Duration>,
         max_entries: usize,
     ) -> Result<RateHitOutcome, AppError> {
-        shared::record_rate_hit(
-            &self.pool,
-            key,
-            now,
-            window,
-            max_attempts,
-            cooldown,
-            max_entries,
-        )
-        .await
+        shared::record_rate_hit(&self.pool, key, window, max_attempts, cooldown, max_entries).await
     }
 
-    async fn pop_rate_attempt(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-        window: Duration,
-    ) -> Result<(), AppError> {
-        shared::pop_rate_attempt(&self.pool, key, now, window).await
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
+        shared::pop_rate_attempt(&self.pool, key, window).await
     }
 
     async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
         shared::reset_rate_key(&self.pool, key).await
     }
 
-    async fn remaining_cooldown(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<u64>, AppError> {
-        shared::remaining_cooldown(&self.pool, key, now).await
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
+        shared::remaining_cooldown(&self.pool, key).await
     }
 
-    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
-        shared::prune_expired(&self.pool, now).await
+    async fn prune_expired(&self) -> Result<u64, AppError> {
+        shared::prune_expired(&self.pool).await
     }
 
     async fn claim_oauth_state(

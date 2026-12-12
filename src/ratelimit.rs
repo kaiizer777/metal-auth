@@ -2,7 +2,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use chrono::Utc;
 use tokio::time::sleep;
 
 use crate::{
@@ -208,7 +207,7 @@ impl RateLimiter {
     ) -> (KeyAdmission, Result<(), RateLimitRejection>) {
         let outcome = match self
             .store
-            .record_rate_hit(key, Utc::now(), window, max, cooldown, self.max_entries)
+            .record_rate_hit(key, window, max, cooldown, self.max_entries)
             .await
         {
             Ok(outcome) => outcome,
@@ -257,7 +256,7 @@ impl RateLimiter {
 
     /// Return remaining lockout duration in seconds (minimum 1s) if key is actively locked out.
     pub async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
-        self.store.remaining_cooldown(key, Utc::now()).await
+        self.store.remaining_cooldown(key).await
     }
 
     /// Check rate limit against configured rules and enforce cooldown on exceed.
@@ -503,7 +502,7 @@ impl RateLimiter {
                     self.store.reset_rate_key(first_key).await
                 } else {
                     self.store
-                        .pop_rate_attempt(first_key, Utc::now(), self.config.window())
+                        .pop_rate_attempt(first_key, self.config.window())
                         .await
                 };
                 if let Err(e) = rollback {
@@ -535,7 +534,7 @@ impl RateLimiter {
     /// `_window` is retained for call-site compatibility: expiry is stored
     /// per row, so the store needs no window argument.
     pub async fn cleanup(&self, _window: Duration) -> Result<u64, AppError> {
-        self.store.prune_expired(Utc::now()).await
+        self.store.prune_expired().await
     }
 
     /// Spawn a background task periodically pruning expired keys.
@@ -1095,7 +1094,6 @@ mod tests {
         let seeded = store
             .record_rate_hit(
                 "ip:192.0.2.77",
-                chrono::Utc::now(),
                 Duration::from_secs(60),
                 0,
                 Some(Duration::from_millis(1800)),
@@ -1137,7 +1135,6 @@ mod tests {
         store
             .record_rate_hit(
                 "ip:192.0.2.99",
-                Utc::now(),
                 Duration::from_secs(60),
                 0,
                 Some(Duration::from_secs(300)),
@@ -1150,7 +1147,7 @@ mod tests {
         assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
         assert_eq!(
             store
-                .remaining_cooldown("ip:192.0.2.1", Utc::now())
+                .remaining_cooldown("ip:192.0.2.1")
                 .await
                 .expect("cooldown lookup"),
             None
@@ -1342,7 +1339,6 @@ mod tests {
         store
             .record_rate_hit(
                 "ip:192.0.2.10",
-                Utc::now(),
                 Duration::from_secs(60),
                 0,
                 Some(Duration::from_secs(300)),
@@ -1703,7 +1699,6 @@ mod tests {
         async fn record_rate_hit(
             &self,
             key: &str,
-            now: chrono::DateTime<chrono::Utc>,
             window: Duration,
             max_attempts: u32,
             cooldown: Option<Duration>,
@@ -1716,16 +1711,11 @@ mod tests {
                 return Ok(RateHitOutcome::CapacityExhausted);
             }
             self.inner
-                .record_rate_hit(key, now, window, max_attempts, cooldown, max_entries)
+                .record_rate_hit(key, window, max_attempts, cooldown, max_entries)
                 .await
         }
 
-        async fn pop_rate_attempt(
-            &self,
-            _key: &str,
-            _now: chrono::DateTime<chrono::Utc>,
-            _window: Duration,
-        ) -> Result<(), AppError> {
+        async fn pop_rate_attempt(&self, _key: &str, _window: Duration) -> Result<(), AppError> {
             Err(AppError::DatabaseUnavailable(crate::error::DbError::new(
                 "Database unavailable",
             )))
@@ -1737,16 +1727,12 @@ mod tests {
             )))
         }
 
-        async fn remaining_cooldown(
-            &self,
-            key: &str,
-            now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<Option<u64>, AppError> {
-            self.inner.remaining_cooldown(key, now).await
+        async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
+            self.inner.remaining_cooldown(key).await
         }
 
-        async fn prune_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Result<u64, AppError> {
-            self.inner.prune_expired(now).await
+        async fn prune_expired(&self) -> Result<u64, AppError> {
+            self.inner.prune_expired().await
         }
 
         async fn claim_oauth_state(

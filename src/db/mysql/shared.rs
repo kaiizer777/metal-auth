@@ -196,7 +196,6 @@ where
 pub async fn record_rate_hit(
     pool: &MySqlPool,
     key: &str,
-    now: DateTime<Utc>,
     window: Duration,
     max_attempts: u32,
     cooldown: Option<Duration>,
@@ -205,9 +204,7 @@ pub async fn record_rate_hit(
     // InnoDB gap/insert-intention locks can deadlock concurrent same-key
     // transactions; retrying the whole transaction is the standard remedy.
     for attempt in 0..MAX_TX_ATTEMPTS {
-        match record_rate_hit_once(pool, key, now, window, max_attempts, cooldown, max_entries)
-            .await
-        {
+        match record_rate_hit_once(pool, key, window, max_attempts, cooldown, max_entries).await {
             Err(err) if attempt + 1 < MAX_TX_ATTEMPTS && is_deadlock(&err) => {
                 backoff(attempt).await
             }
@@ -220,12 +217,12 @@ pub async fn record_rate_hit(
 async fn record_rate_hit_once(
     pool: &MySqlPool,
     key: &str,
-    now: DateTime<Utc>,
     window: Duration,
     max_attempts: u32,
     cooldown: Option<Duration>,
     max_entries: usize,
 ) -> Result<RateHitOutcome, AppError> {
+    let now = Utc::now();
     let now_us = now_micros(now);
     let mut tx = pool.begin().await.map_err(AppError::from)?;
 
@@ -311,11 +308,10 @@ async fn record_rate_hit_once(
 pub async fn pop_rate_attempt(
     pool: &MySqlPool,
     key: &str,
-    now: DateTime<Utc>,
     window: Duration,
 ) -> Result<(), AppError> {
     for attempt in 0..MAX_TX_ATTEMPTS {
-        match pop_rate_attempt_once(pool, key, now, window).await {
+        match pop_rate_attempt_once(pool, key, window).await {
             Err(err) if attempt + 1 < MAX_TX_ATTEMPTS && is_deadlock(&err) => {
                 backoff(attempt).await
             }
@@ -328,9 +324,9 @@ pub async fn pop_rate_attempt(
 async fn pop_rate_attempt_once(
     pool: &MySqlPool,
     key: &str,
-    now: DateTime<Utc>,
     window: Duration,
 ) -> Result<(), AppError> {
+    let now = Utc::now();
     let mut tx = pool.begin().await.map_err(AppError::from)?;
     let Some((attempts_json, locked_until_dt)) = select_for_update(&mut *tx, key).await? else {
         tx.rollback().await.map_err(AppError::from)?;
@@ -373,11 +369,8 @@ pub async fn reset_rate_key(pool: &MySqlPool, key: &str) -> Result<(), AppError>
     unreachable!("retry loop always returns")
 }
 
-pub async fn remaining_cooldown(
-    pool: &MySqlPool,
-    key: &str,
-    now: DateTime<Utc>,
-) -> Result<Option<u64>, AppError> {
+pub async fn remaining_cooldown(pool: &MySqlPool, key: &str) -> Result<Option<u64>, AppError> {
+    let now = Utc::now();
     let locked_until: Option<Option<DateTime<Utc>>> =
         sqlx::query_scalar("SELECT locked_until FROM rate_limit_windows WHERE `key` = ?")
             .bind(key)
@@ -390,9 +383,9 @@ pub async fn remaining_cooldown(
     })
 }
 
-pub async fn prune_expired(pool: &MySqlPool, now: DateTime<Utc>) -> Result<u64, AppError> {
+pub async fn prune_expired(pool: &MySqlPool) -> Result<u64, AppError> {
     for attempt in 0..MAX_TX_ATTEMPTS {
-        match prune_expired_once(pool, now).await {
+        match prune_expired_once(pool).await {
             Err(err) if attempt + 1 < MAX_TX_ATTEMPTS && is_deadlock(&err) => {
                 backoff(attempt).await
             }
@@ -402,7 +395,8 @@ pub async fn prune_expired(pool: &MySqlPool, now: DateTime<Utc>) -> Result<u64, 
     unreachable!("retry loop always returns")
 }
 
-async fn prune_expired_once(pool: &MySqlPool, now: DateTime<Utc>) -> Result<u64, AppError> {
+async fn prune_expired_once(pool: &MySqlPool) -> Result<u64, AppError> {
+    let now = Utc::now();
     let mut tx = pool.begin().await.map_err(AppError::from)?;
     let windows = delete_expired_windows(&mut *tx, now, None).await?;
     let consumed = delete_expired_consumed(&mut *tx, now).await?;

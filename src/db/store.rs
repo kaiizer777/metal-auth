@@ -205,8 +205,7 @@ pub trait DatabaseStore: Send + Sync + std::fmt::Debug {
 /// Outcome of [`SharedStateStore::record_rate_hit`].
 ///
 /// `Exceeded` and `Lockout` carry whole retry-after seconds (minimum 1,
-/// ceiling-rounded). `Admitted`, `Exceeded`, and `Lockout` report whether
-/// this call newly inserted the key row, which dual-key rollback depends on.
+/// ceiling-rounded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateHitOutcome {
     /// Attempt recorded and admitted.
@@ -233,14 +232,91 @@ pub enum RateHitOutcome {
     CapacityExhausted,
 }
 
+/// Per-key parameters for one charge in a dual-key recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateHitSpec {
+    /// Sliding window for the key's attempts.
+    pub window: Duration,
+    /// Maximum admitted attempts per window for the key.
+    pub max_attempts: u32,
+    /// Cooldown applied when the key trips its limit, if any.
+    pub cooldown: Option<Duration>,
+}
+
+/// Rejection of one key in a dual-key recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateHitRejection {
+    /// Limit reached; carries retry-after seconds.
+    Exceeded(u64),
+    /// Locked out; carries retry-after seconds.
+    Lockout(u64),
+    /// No evictable row exists at capacity for a new key.
+    CapacityExhausted,
+}
+
+/// Outcome of [`SharedStateStore::record_rate_hits_dual`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualRateHitOutcome {
+    /// Both keys recorded and admitted.
+    Admitted,
+    /// First key rejected; neither key recorded.
+    FirstRejected(RateHitRejection),
+    /// Second key rejected; neither key recorded.
+    SecondRejected(RateHitRejection),
+}
+
+impl From<RateHitOutcome> for RateHitRejection {
+    fn from(outcome: RateHitOutcome) -> Self {
+        match outcome {
+            RateHitOutcome::Admitted { .. } => RateHitRejection::Exceeded(1),
+            RateHitOutcome::Exceeded {
+                retry_after_secs, ..
+            } => RateHitRejection::Exceeded(retry_after_secs),
+            RateHitOutcome::Lockout {
+                retry_after_secs, ..
+            } => RateHitRejection::Lockout(retry_after_secs),
+            RateHitOutcome::CapacityExhausted => RateHitRejection::CapacityExhausted,
+        }
+    }
+}
+
+/// Capacity rejection of a dual recording, attributed to the new key
+/// that does not fit: with room for one new key the second new key
+/// loses; existing keys are exempt.
+#[allow(dead_code)]
+pub(crate) fn dual_capacity_outcome(
+    first_new: bool,
+    second_new: bool,
+    max_entries: usize,
+) -> DualRateHitOutcome {
+    debug_assert!(first_new || second_new);
+    if first_new && (!second_new || max_entries == 0) {
+        DualRateHitOutcome::FirstRejected(RateHitRejection::CapacityExhausted)
+    } else {
+        DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+    }
+}
+
 /// Backend-agnostic shared state for rate limiting and OAuth state claims.
 ///
-/// Evaluation instants are passed per call so backends never read a clock
-/// inconsistently with the caller's instant (state claims use store time).
+/// Every backend re-samples time at its serialized write point (under the
+/// row lock, store lock, post-read evaluation, or in-transaction DB clock);
+/// callers never supply an evaluation instant.
 /// Store failures are [`AppError`], never outcome variants.
 #[async_trait]
 pub trait SharedStateStore: Send + Sync {
-    /// Record one attempt under `key` at `now` and evaluate the window.
+    /// Current instant for this store. Backends with a database clock
+    /// sample it inside their transactions instead of calling this.
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    /// Override the sampled instant with `now` (`None` restores real time).
+    /// Test-only hook; the provided implementation is a no-op.
+    #[cfg(any(test, feature = "test-utils"))]
+    fn set_test_now(&self, _now: Option<DateTime<Utc>>) {}
+
+    /// Record one attempt under `key` and evaluate the window.
     ///
     /// New-key path: prune expired rows first, then while over
     /// `max_entries` evict the unlocked row with smallest `expires_at`
@@ -250,29 +326,77 @@ pub trait SharedStateStore: Send + Sync {
     async fn record_rate_hit(
         &self,
         key: &str,
-        now: DateTime<Utc>,
         window: Duration,
         max_attempts: u32,
         cooldown: Option<Duration>,
         max_entries: usize,
     ) -> Result<RateHitOutcome, AppError>;
-    /// Remove the most recent recorded attempt under `key`, if any.
-    async fn pop_rate_attempt(
+
+    /// Record one attempt under each key as a single both-or-neither store
+    /// operation: both admitted, or neither key recorded. A rejection
+    /// writes nothing (prior charges on either key stay intact) and never
+    /// erases another replica's hit or lockout. Eviction excludes both
+    /// keys. Equal keys charge the same row twice, sequentially, under
+    /// the same both-or-neither rule.
+    async fn record_rate_hits_dual(
         &self,
-        key: &str,
-        now: DateTime<Utc>,
-        window: Duration,
-    ) -> Result<(), AppError>;
+        first_key: &str,
+        first: RateHitSpec,
+        second_key: &str,
+        second: RateHitSpec,
+        max_entries: usize,
+    ) -> Result<DualRateHitOutcome, AppError> {
+        let first_outcome = self
+            .record_rate_hit(
+                first_key,
+                first.window,
+                first.max_attempts,
+                first.cooldown,
+                max_entries,
+            )
+            .await?;
+        if !matches!(first_outcome, RateHitOutcome::Admitted { .. }) {
+            return Ok(DualRateHitOutcome::FirstRejected(RateHitRejection::from(
+                first_outcome,
+            )));
+        }
+        let second_outcome = self
+            .record_rate_hit(
+                second_key,
+                second.window,
+                second.max_attempts,
+                second.cooldown,
+                max_entries,
+            )
+            .await?;
+        if matches!(second_outcome, RateHitOutcome::Admitted { .. }) {
+            return Ok(DualRateHitOutcome::Admitted);
+        }
+        let first_newly_inserted = matches!(
+            first_outcome,
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        let rollback = if first_newly_inserted {
+            self.reset_rate_key(first_key).await
+        } else {
+            self.pop_rate_attempt(first_key, first.window).await
+        };
+        let _ = rollback;
+        Ok(DualRateHitOutcome::SecondRejected(RateHitRejection::from(
+            second_outcome,
+        )))
+    }
+
+    /// Remove the most recent recorded attempt under `key`, if any.
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError>;
     /// Delete any rate-limit row under `key`.
     async fn reset_rate_key(&self, key: &str) -> Result<(), AppError>;
-    /// Remaining lockout seconds for `key` at `now` (minimum 1), if locked out.
-    async fn remaining_cooldown(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<u64>, AppError>;
+    /// Remaining lockout seconds for `key` (minimum 1), if locked out.
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError>;
     /// Delete expired rate-limit and consumed-state rows; returns rows deleted.
-    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, AppError>;
+    async fn prune_expired(&self) -> Result<u64, AppError>;
     /// Claim a single-use OAuth state hash; `true` only for the claiming call.
     async fn claim_oauth_state(
         &self,
@@ -484,14 +608,13 @@ impl SharedStateStore for InMemorySharedStateStore {
     async fn record_rate_hit(
         &self,
         key: &str,
-        now: DateTime<Utc>,
         window: Duration,
         max_attempts: u32,
         cooldown: Option<Duration>,
         max_entries: usize,
     ) -> Result<RateHitOutcome, AppError> {
         self.check_error()?;
-        let now_us = now_micros(now);
+        let now_us = now_micros(Utc::now());
         let mut state = self.lock()?;
 
         let newly_inserted = !state.windows.contains_key(key);
@@ -551,18 +674,17 @@ impl SharedStateStore for InMemorySharedStateStore {
         Ok(outcome)
     }
 
-    async fn pop_rate_attempt(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-        window: Duration,
-    ) -> Result<(), AppError> {
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
         self.check_error()?;
         let mut state = self.lock()?;
         if let Some(row) = state.windows.get_mut(key) {
             row.attempts.pop();
-            row.expires_at =
-                rate_row_expires_at(&row.attempts, row.locked_until, now_micros(now), window);
+            row.expires_at = rate_row_expires_at(
+                &row.attempts,
+                row.locked_until,
+                now_micros(Utc::now()),
+                window,
+            );
         }
         Ok(())
     }
@@ -573,21 +695,18 @@ impl SharedStateStore for InMemorySharedStateStore {
         Ok(())
     }
 
-    async fn remaining_cooldown(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<u64>, AppError> {
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
         self.check_error()?;
         let state = self.lock()?;
         Ok(match state.windows.get(key) {
-            Some(row) => remaining_cooldown_secs(row.locked_until, now_micros(now)),
+            Some(row) => remaining_cooldown_secs(row.locked_until, now_micros(Utc::now())),
             None => None,
         })
     }
 
-    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
+    async fn prune_expired(&self) -> Result<u64, AppError> {
         self.check_error()?;
+        let now = Utc::now();
         let now_us = now_micros(now);
         let mut state = self.lock()?;
         let windows_before = state.windows.len();

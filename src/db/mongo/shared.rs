@@ -158,16 +158,16 @@ async fn delete_expired_windows(db: &Database, now: DateTime<Utc>) -> Result<u64
 pub async fn record_rate_hit(
     db: &Database,
     key: &str,
-    now: DateTime<Utc>,
     window: Duration,
     max_attempts: u32,
     cooldown: Option<Duration>,
     max_entries: usize,
 ) -> Result<RateHitOutcome, AppError> {
-    let now_us = now_micros(now);
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
 
     for _ in 0..MAX_WRITE_ATTEMPTS {
+        let now = Utc::now();
+        let now_us = now_micros(now);
         match find_window(db, key).await? {
             Some(existing) => {
                 let stored_attempts = decode_attempts(&existing.attempts);
@@ -277,12 +277,7 @@ pub async fn record_rate_hit(
     Err(contention_error())
 }
 
-pub async fn pop_rate_attempt(
-    db: &Database,
-    key: &str,
-    now: DateTime<Utc>,
-    window: Duration,
-) -> Result<(), AppError> {
+pub async fn pop_rate_attempt(db: &Database, key: &str, window: Duration) -> Result<(), AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
 
     for _ in 0..MAX_WRITE_ATTEMPTS {
@@ -292,7 +287,8 @@ pub async fn pop_rate_attempt(
         let mut attempts = decode_attempts(&existing.attempts);
         attempts.pop();
         let locked_until = existing.locked_until.map(bson_to_micros);
-        let expires_at = rate_row_expires_at(&attempts, locked_until, now_micros(now), window);
+        let expires_at =
+            rate_row_expires_at(&attempts, locked_until, now_micros(Utc::now()), window);
         let update = doc! {
             "$set": {
                 "attempts": encode_attempts(&attempts)?,
@@ -322,19 +318,19 @@ pub async fn reset_rate_key(db: &Database, key: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub async fn remaining_cooldown(
-    db: &Database,
-    key: &str,
-    now: DateTime<Utc>,
-) -> Result<Option<u64>, AppError> {
+pub async fn remaining_cooldown(db: &Database, key: &str) -> Result<Option<u64>, AppError> {
     let Some(existing) = find_window(db, key).await? else {
         return Ok(None);
     };
     let locked_until = existing.locked_until.map(bson_to_micros);
-    Ok(remaining_cooldown_secs(locked_until, now_micros(now)))
+    Ok(remaining_cooldown_secs(
+        locked_until,
+        now_micros(Utc::now()),
+    ))
 }
 
-pub async fn prune_expired(db: &Database, now: DateTime<Utc>) -> Result<u64, AppError> {
+pub async fn prune_expired(db: &Database) -> Result<u64, AppError> {
+    let now = Utc::now();
     let windows = delete_expired_windows(db, now).await?;
     let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
     let res = coll

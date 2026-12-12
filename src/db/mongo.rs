@@ -663,7 +663,6 @@ impl SharedStateStore for MongoStore {
     async fn record_rate_hit(
         &self,
         key: &str,
-        now: DateTime<Utc>,
         window: Duration,
         max_attempts: u32,
         cooldown: Option<Duration>,
@@ -672,21 +671,15 @@ impl SharedStateStore for MongoStore {
         let db = self.db.clone();
         let key = key.to_owned();
         bounded(async move {
-            shared::record_rate_hit(&db, &key, now, window, max_attempts, cooldown, max_entries)
-                .await
+            shared::record_rate_hit(&db, &key, window, max_attempts, cooldown, max_entries).await
         })
         .await
     }
 
-    async fn pop_rate_attempt(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-        window: Duration,
-    ) -> Result<(), AppError> {
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
         let db = self.db.clone();
         let key = key.to_owned();
-        bounded(async move { shared::pop_rate_attempt(&db, &key, now, window).await }).await
+        bounded(async move { shared::pop_rate_attempt(&db, &key, window).await }).await
     }
 
     async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
@@ -695,19 +688,15 @@ impl SharedStateStore for MongoStore {
         bounded(async move { shared::reset_rate_key(&db, &key).await }).await
     }
 
-    async fn remaining_cooldown(
-        &self,
-        key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<u64>, AppError> {
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
         let db = self.db.clone();
         let key = key.to_owned();
-        bounded(async move { shared::remaining_cooldown(&db, &key, now).await }).await
+        bounded(async move { shared::remaining_cooldown(&db, &key).await }).await
     }
 
-    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
+    async fn prune_expired(&self) -> Result<u64, AppError> {
         let db = self.db.clone();
-        bounded(async move { shared::prune_expired(&db, now).await }).await
+        bounded(async move { shared::prune_expired(&db).await }).await
     }
 
     async fn claim_oauth_state(

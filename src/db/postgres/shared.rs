@@ -171,12 +171,12 @@ where
 pub async fn record_rate_hit(
     pool: &PgPool,
     key: &str,
-    now: DateTime<Utc>,
     window: Duration,
     max_attempts: u32,
     cooldown: Option<Duration>,
     max_entries: usize,
 ) -> Result<RateHitOutcome, AppError> {
+    let now = Utc::now();
     let now_us = now_micros(now);
     let mut tx = pool.begin().await.map_err(AppError::from)?;
 
@@ -256,12 +256,8 @@ pub async fn record_rate_hit(
     })
 }
 
-pub async fn pop_rate_attempt(
-    pool: &PgPool,
-    key: &str,
-    now: DateTime<Utc>,
-    window: Duration,
-) -> Result<(), AppError> {
+pub async fn pop_rate_attempt(pool: &PgPool, key: &str, window: Duration) -> Result<(), AppError> {
+    let now = Utc::now();
     let mut tx = pool.begin().await.map_err(AppError::from)?;
     let Some((attempts_json, locked_until_dt)) = select_for_update(&mut *tx, key).await? else {
         tx.rollback().await.map_err(AppError::from)?;
@@ -294,11 +290,8 @@ pub async fn reset_rate_key(pool: &PgPool, key: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub async fn remaining_cooldown(
-    pool: &PgPool,
-    key: &str,
-    now: DateTime<Utc>,
-) -> Result<Option<u64>, AppError> {
+pub async fn remaining_cooldown(pool: &PgPool, key: &str) -> Result<Option<u64>, AppError> {
+    let now = Utc::now();
     let locked_until: Option<Option<DateTime<Utc>>> =
         sqlx::query_scalar("SELECT locked_until FROM rate_limit_windows WHERE key = $1")
             .bind(key)
@@ -311,7 +304,8 @@ pub async fn remaining_cooldown(
     })
 }
 
-pub async fn prune_expired(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, AppError> {
+pub async fn prune_expired(pool: &PgPool) -> Result<u64, AppError> {
+    let now = Utc::now();
     let mut tx = pool.begin().await.map_err(AppError::from)?;
     let windows = delete_expired_windows(&mut *tx, now, None).await?;
     let consumed = delete_expired_consumed(&mut *tx, now).await?;

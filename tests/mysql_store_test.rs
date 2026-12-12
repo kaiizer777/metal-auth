@@ -1221,10 +1221,10 @@ async fn test_mysql_rival_reads_committed_value_after_lock_release() {
 }
 
 #[tokio::test]
-async fn test_mysql_failed_manual_commit_propagates_and_lock_frees() {
+async fn test_mysql_failed_manual_commit_propagates_error_and_lock_reacquirable_after_settle() {
     let Some(pool) = get_test_mysql_pool().await else {
         eprintln!(
-            "skipping test_mysql_failed_manual_commit_propagates_and_lock_frees: MYSQL_URL not set"
+            "skipping test_mysql_failed_manual_commit_propagates_error_and_lock_reacquirable_after_settle: MYSQL_URL not set"
         );
         return;
     };
@@ -1238,9 +1238,16 @@ async fn test_mysql_failed_manual_commit_propagates_and_lock_frees() {
     let mut tx = Box::new(metal_auth::db::mysql::MySqlTx::new(raw_tx));
     let user_id = Uuid::new_v4();
     tx.lock_totp_user(user_id).await.expect("take TOTP lock");
-    // Kill the tx's own connection from a second connection so the manual
-    // COMMIT on the tx connection fails while the tx still holds its
-    // recorded lock name.
+    // Kill the tx's own connection from a second connection. This proves
+    // only: (a) a manual COMMIT failing on a dead connection propagates
+    // as Err(AppError::Database); (b) after the failed commit settles/
+    // drops, the lock is acquirable within 10s — no leaked lock wedges
+    // the pool. KILL destroys the session, and session-scoped GET_LOCKs
+    // die with it, possibly before commit() runs. This test does NOT
+    // prove the lock is held between failed COMMIT and release; that
+    // ordering rests on the code trace in src/db/mysql.rs (COMMIT with
+    // `?` precedes the release loop; names cleared only after release)
+    // plus the rival-visibility loop directly above.
     let mut holder = pool.acquire().await.expect("acquire holder");
     sqlx::query(sqlx::AssertSqlSafe(format!("KILL {conn_id}")))
         .execute(&mut *holder)
@@ -1251,8 +1258,8 @@ async fn test_mysql_failed_manual_commit_propagates_and_lock_frees() {
         matches!(result, Err(metal_auth::AppError::Database(_))),
         "manual COMMIT failure must propagate as Database error, got {result:?}"
     );
-    // Drop-release (or the dead session) must leave the lock acquirable:
-    // a fresh tx acquires it promptly instead of hanging to the 30s bound.
+    // After the failed commit settles/drops, a fresh tx acquires the
+    // lock within 10s instead of hanging to the 30s bound.
     let mut tx2 = store.begin().await.expect("begin rival");
     let acquired = tokio::time::timeout(Duration::from_secs(10), tx2.lock_totp_user(user_id)).await;
     assert!(

@@ -86,7 +86,10 @@ fn create_test_oauth_service(
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg);
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
 
     OAuthService::with_providers(
         app.pool.clone(),
@@ -962,7 +965,10 @@ async fn test_oauth_link_intent_in_callback_attaches_identity_without_session() 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
     // 1. Initiate link flow with authenticated user_id
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1058,7 +1064,10 @@ async fn link_callback_succeeds_without_500_after_commit() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1200,7 +1209,10 @@ async fn link_callback_revoked_session_rejected_before_commit() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1284,7 +1296,10 @@ async fn link_callback_rejects_when_revoke_commits_before_link_check() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1380,7 +1395,10 @@ async fn link_callback_rejects_deleted_initiating_user() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1465,7 +1483,10 @@ async fn link_callback_race_with_revoke_stays_legal() {
 
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_id, "cookie", None, None)
         .await
@@ -2016,7 +2037,10 @@ async fn link_callback_rival_identity_race_conflicts() {
     ));
     let svc = create_test_oauth_service(&app, google_mock, None);
 
-    let session_svc = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (session, _raw) = session_svc
         .create_session(user_a, "cookie", None, None)
         .await

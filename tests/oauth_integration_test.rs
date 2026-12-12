@@ -80,7 +80,10 @@ async fn setup_oauth_test_app(
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg.clone());
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
     let oauth_service = Arc::new(OAuthService::with_providers(
         app.pool.clone(),
         cfg_arc,
@@ -1250,7 +1253,10 @@ async fn test_oauth_link_initiate_and_callback_flow() {
     .await
     .unwrap();
 
-    let session_service = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (_session, session_token) = session_service
         .create_session(user_id, "cookie", None, None)
         .await
@@ -1400,7 +1406,10 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
     .await
     .unwrap();
 
-    let session_service = SessionService::new(app.pool.clone(), Arc::new(app.state.config.clone()));
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
     let (_session, session_token) = session_service
         .create_session(user_id, "cookie", None, None)
         .await

@@ -2658,9 +2658,12 @@ mod tests {
             argon2_p_cost: 1,
             ..Default::default()
         });
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(ctx.pool.clone()));
         let auth_service = Arc::new(
             AuthServiceImpl::new(
                 ctx.pool.clone(),
+                Arc::clone(&store),
                 auth_config,
                 // Worker-free: a detached dispatcher spawns the production outbox worker on
                 // this real pool, whose 1 s cleanup tick can delete rows a concurrent test
@@ -2674,10 +2677,7 @@ mod tests {
         );
         AuthHandlerState {
             service: auth_service,
-            session_service: Some(Arc::new(SessionService::new(
-                ctx.pool.clone(),
-                Arc::clone(config),
-            ))),
+            session_service: Some(Arc::new(SessionService::new(store, Arc::clone(config)))),
             rate_limiter: None,
             config: Some(Arc::clone(config)),
             totp_service: Arc::new(TotpService::new(

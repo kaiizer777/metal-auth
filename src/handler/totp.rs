@@ -535,7 +535,7 @@ async fn redeem_challenge(
 
     let (session, raw_id) = match state
         .session_service
-        .create_session_in(
+        .create_session_in_pg(
             &mut transaction,
             user_id,
             Some(&credential_snapshot),

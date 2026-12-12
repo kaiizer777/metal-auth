@@ -91,7 +91,10 @@ async fn setup_app_with_providers(providers: HashMap<String, Arc<dyn OAuthProvid
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg.clone());
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
     let oauth_service = Arc::new(OAuthService::with_providers(
         app.pool.clone(),
         cfg_arc,

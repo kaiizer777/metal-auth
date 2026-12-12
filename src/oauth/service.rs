@@ -676,7 +676,7 @@ impl OAuthService {
 
         let (session, raw_token) = match self
             .session_service
-            .create_session_in(&mut transaction, user.id, None, ctx.session_type)
+            .create_session_in_pg(&mut transaction, user.id, None, ctx.session_type)
             .await
         {
             Ok(created) => created,
@@ -1376,7 +1376,9 @@ mod tests {
         let pool = PgPoolOptions::new()
             .connect_lazy(&cfg_arc.database_url)
             .expect("lazy pool");
-        let session_service = Arc::new(SessionService::new(pool.clone(), Arc::clone(&cfg_arc)));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let session_service = Arc::new(SessionService::new(store, Arc::clone(&cfg_arc)));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
             pool.clone(),
             Arc::clone(&cfg_arc),
@@ -2016,7 +2018,9 @@ mod tests {
         config: Arc<Config>,
         user_info: UserInfo,
     ) -> OAuthService {
-        let session_service = Arc::new(SessionService::new(pool.clone(), Arc::clone(&config)));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let session_service = Arc::new(SessionService::new(store, Arc::clone(&config)));
         let totp_service = Arc::new(crate::totp::service::TotpService::new(
             pool.clone(),
             Arc::clone(&config),

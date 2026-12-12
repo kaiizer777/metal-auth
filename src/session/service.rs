@@ -1,30 +1,40 @@
-//! Stateful session service and PostgreSQL lifecycle management.
+//! Stateful session service and lifecycle management.
 
 use chrono::Utc;
 use rand_core::{OsRng, RngCore};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::{config::Config, db::models::Session, error::AppError};
+use crate::{
+    config::Config,
+    db::{DatabaseStore, StoreTx, models::Session},
+    error::AppError,
+};
 
 /// Service managing persistent session lifecycle, dual-timeout expiry, and revocation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionService {
-    db: PgPool,
+    store: Arc<dyn DatabaseStore>,
     config: Arc<Config>,
 }
 
+impl std::fmt::Debug for SessionService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionService")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SessionService {
-    /// Construct a new session service with the provided database connection pool and configuration.
-    pub fn new(db: PgPool, config: Arc<Config>) -> Self {
-        Self { db, config }
+    pub fn new(store: Arc<dyn DatabaseStore>, config: Arc<Config>) -> Self {
+        Self { store, config }
     }
 
-    /// Returns a reference to the underlying database connection pool.
-    pub fn db(&self) -> &PgPool {
-        &self.db
+    pub(crate) fn store(&self) -> &Arc<dyn DatabaseStore> {
+        &self.store
     }
 
     /// Returns a reference to the application configuration.
@@ -71,11 +81,11 @@ impl SessionService {
     /// A missing row and a failed lookup both surface as `SessionInvalid`, so this path
     /// gains no user-enumerating error variant.
     pub async fn current_credential_hash(&self, user_id: Uuid) -> Result<String, AppError> {
-        sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(AppError::from)?
+        self.store
+            .users()
+            .get_user_by_id(user_id)
+            .await?
+            .map(|user| user.password_hash)
             .ok_or(AppError::SessionInvalid)
     }
 
@@ -112,13 +122,13 @@ impl SessionService {
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<(Session, String), AppError> {
-        let mut tx = self.db.begin().await.map_err(|e| {
+        let mut tx = self.store.begin().await.map_err(|e| {
             tracing::error!(error = %e, "Failed to begin transaction for create_session");
-            AppError::from(e)
+            e
         })?;
 
         let result = self
-            .create_session_in(&mut tx, user_id, expected_credential_hash, session_type)
+            .create_session_in(&mut *tx, user_id, expected_credential_hash, session_type)
             .await;
         let (session, raw_id) = match result {
             Ok(result) => result,
@@ -130,7 +140,7 @@ impl SessionService {
 
         tx.commit().await.map_err(|e| {
             tracing::error!(error = %e, "Failed to commit session creation transaction");
-            AppError::from(e)
+            e
         })?;
 
         tracing::info!(
@@ -144,12 +154,110 @@ impl SessionService {
         Ok((session, raw_id))
     }
 
-    /// Insert the session row on the caller's transaction.
+    /// Insert the session row on the caller's store transaction.
     ///
     /// Callers that must atomically couple session issuance with another state change
-    /// (the TOTP redemption path) own the transaction; the standalone paths wrap this in
-    /// [`Self::create_session_inner`].
+    /// own the transaction; the standalone paths wrap this in
+    /// [`Self::create_session_inner`]. Takes the user lock via the locked
+    /// credential read, constant-time compares the snapshot when one is
+    /// given, enforces the per-user session cap (oldest `last_active_at`
+    /// evicted first), then inserts.
     pub(crate) async fn create_session_in(
+        &self,
+        tx: &mut dyn StoreTx,
+        user_id: Uuid,
+        expected_credential_hash: Option<&str>,
+        session_type: &str,
+    ) -> Result<(Session, String), AppError> {
+        let raw_id = Self::generate_raw_id();
+        let token_hash = Self::hash_raw_id(&raw_id);
+
+        let now = Utc::now();
+        let absolute_expires_at = now + self.config.session.absolute_lifetime();
+
+        let csrf_token = if session_type == "cookie" {
+            let mut csrf_bytes = [0u8; 32];
+            OsRng.fill_bytes(&mut csrf_bytes);
+            Some(hex::encode(csrf_bytes))
+        } else {
+            None
+        };
+
+        // Locked read: serializes concurrent creations for this user and
+        // yields the live credential for the freshness compare below.
+        let current = tx
+            .users()
+            .get_password_hash_locked(user_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to lock user row for session capacity check");
+                e
+            })?;
+
+        // Missing user rejects with no user-enumerating variant; a present
+        // snapshot must match the live credential constant-time.
+        let fresh = match (current.as_deref(), expected_credential_hash) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(stored), Some(expected)) => {
+                stored.len() == expected.len()
+                    && bool::from(stored.as_bytes().ct_eq(expected.as_bytes()))
+            }
+        };
+        if !fresh {
+            return Err(AppError::SessionInvalid);
+        }
+
+        // Enforce maximum concurrent active sessions limit per user.
+        if self.config.session.max_active_sessions_per_user > 0 {
+            let mut active: Vec<Session> = tx
+                .sessions()
+                .list_user_sessions(user_id)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to check active sessions for capacity limit");
+                    e
+                })?
+                .into_iter()
+                .filter(|s| s.absolute_expires_at > now)
+                .collect();
+            active.sort_by_key(|s| s.last_active_at);
+
+            let max = self.config.session.max_active_sessions_per_user;
+            if active.len() >= max {
+                let to_evict = active.len() - max + 1;
+                for oldest in &active[..to_evict] {
+                    tx.sessions().delete_session(oldest.id).await.map_err(|e| {
+                        tracing::error!(error = %e, "Failed to evict oldest active sessions");
+                        e
+                    })?;
+                }
+            }
+        }
+
+        let csrf_ref = csrf_token.as_deref();
+        let session = tx
+            .sessions()
+            .create_session(
+                user_id,
+                &token_hash,
+                session_type,
+                csrf_ref,
+                absolute_expires_at,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to insert session");
+                e
+            })?;
+
+        Ok((session, raw_id))
+    }
+
+    /// Postgres-transaction variant of [`Self::create_session_in`] for the
+    /// still pool-typed TOTP redemption and OAuth paths, which own a raw
+    /// `PgConnection` transaction until their own retype lands.
+    pub(crate) async fn create_session_in_pg(
         &self,
         tx: &mut PgConnection,
         user_id: Uuid,
@@ -287,24 +395,16 @@ impl SessionService {
         let token_hash = Self::hash_raw_id(raw_id);
         let now = Utc::now();
 
-        let session = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, user_id, token_hash, created_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
-            FROM sessions
-            WHERE token_hash = $1
-            "#,
-        )
-        .bind(&token_hash)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Database error fetching session");
-            AppError::from(e)
-        })?
-        .ok_or(AppError::SessionNotFound)?;
+        let session = self
+            .store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Database error fetching session");
+                e
+            })?
+            .ok_or(AppError::SessionNotFound)?;
 
         // Defence-in-depth: check absolute timeout first.
         if now > session.absolute_expires_at {
@@ -328,14 +428,13 @@ impl SessionService {
         }
 
         // Update sliding activity window.
-        sqlx::query("UPDATE sessions SET last_active_at = $1 WHERE token_hash = $2")
-            .bind(now)
-            .bind(&token_hash)
-            .execute(&self.db)
+        self.store
+            .sessions()
+            .touch_session(session.id, now)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Failed to update session last_active_at");
-                AppError::from(e)
+                e
             })?;
 
         let mut session = session;
@@ -351,24 +450,16 @@ impl SessionService {
     /// Touch session activity timestamp by token hash after verifying timeouts.
     pub async fn touch_session(&self, token_hash: &str) -> Result<(), AppError> {
         let now = Utc::now();
-        let session = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, user_id, token_hash, created_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
-            FROM sessions
-            WHERE token_hash = $1
-            "#,
-        )
-        .bind(token_hash)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Database error fetching session to touch");
-            AppError::from(e)
-        })?
-        .ok_or(AppError::SessionNotFound)?;
+        let session = self
+            .store
+            .sessions()
+            .get_session_by_token_hash(token_hash)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Database error fetching session to touch");
+                e
+            })?
+            .ok_or(AppError::SessionNotFound)?;
 
         // Defence-in-depth: check absolute timeout first.
         if now > session.absolute_expires_at {
@@ -391,14 +482,13 @@ impl SessionService {
             return Err(AppError::SessionExpired);
         }
 
-        sqlx::query("UPDATE sessions SET last_active_at = $1 WHERE token_hash = $2")
-            .bind(now)
-            .bind(token_hash)
-            .execute(&self.db)
+        self.store
+            .sessions()
+            .touch_session(session.id, now)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Failed to touch session");
-                AppError::from(e)
+                e
             })?;
         Ok(())
     }
@@ -416,48 +506,48 @@ impl SessionService {
 
     /// Invalidate a session by its stored SHA-256 hash. Idempotent.
     pub async fn invalidate_by_hash(&self, token_hash: &str) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-            .bind(token_hash)
-            .execute(&self.db)
+        self.store
+            .sessions()
+            .delete_by_token_hash(token_hash)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Failed to delete session by hash");
-                AppError::from(e)
+                e
             })?;
         Ok(())
     }
 
     /// Invalidate all active and inactive sessions belonging to `user_id`.
     pub async fn invalidate_all_user_sessions(&self, user_id: Uuid) -> Result<(), AppError> {
-        let mut tx = self.db.begin().await.map_err(|e| {
+        let mut tx = self.store.begin().await.map_err(|e| {
             tracing::error!(error = %e, user_id = %user_id, "Failed to begin transaction for revoke-all");
-            AppError::from(e)
+            e
         })?;
 
         // Serialize with rotate_session, which locks this row before
         // deleting/inserting sessions: whichever tx locks first wins, so no
-        // rotate can mint a session this DELETE never sees.
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .execute(&mut *tx)
+        // rotate can mint a session this DELETE never sees. The locked read
+        // is the lock; a missing user still revokes (zero rows) as before.
+        let _ = tx
+            .users()
+            .get_password_hash_locked(user_id)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, user_id = %user_id, "Failed to lock user row for revoke-all");
-                AppError::from(e)
+                e
             })?;
 
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
+        tx.sessions()
+            .delete_user_sessions(user_id)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, user_id = %user_id, "Failed to delete all user sessions");
-                AppError::from(e)
+                e
             })?;
 
         tx.commit().await.map_err(|e| {
             tracing::error!(error = %e, user_id = %user_id, "Failed to commit revoke-all sessions transaction");
-            AppError::from(e)
+            e
         })?;
 
         tracing::info!(
@@ -486,41 +576,51 @@ impl SessionService {
         let old_session = self.get_session(old_raw_id).await?;
         let old_hash = Self::hash_raw_id(old_raw_id);
 
-        let mut tx = self.db.begin().await.map_err(|e| {
+        let mut tx = self.store.begin().await.map_err(|e| {
             tracing::error!(error = %e, "Failed to begin transaction for rotate_session");
-            AppError::from(e)
+            e
         })?;
 
-        // Serialize with reset_password's purge: the reset tx locks this row via
-        // `UPDATE users ... WHERE id` (src/auth/service.rs:437) before deleting
-        // sessions, so whichever tx locks first wins. Reset-first leaves zero
-        // rows for the DELETE below.
-        sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(old_session.user_id)
-            .execute(&mut *tx)
+        // Serialize with reset_password's purge: the reset tx locks the user
+        // row before deleting sessions, so whichever tx locks first wins.
+        // Reset-first leaves no locked session row below.
+        if tx
+            .users()
+            .get_password_hash_locked(old_session.user_id)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Failed to lock user row for session rotation");
-                AppError::from(e)
-            })?;
+                e
+            })?
+            .is_none()
+        {
+            let _ = tx.rollback().await;
+            return Err(AppError::SessionInvalid);
+        }
 
-        // Atomically delete old session; must affect exactly 1 row to prevent replay/duplicate rotation
-        let delete_res = sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-            .bind(&old_hash)
-            .execute(&mut *tx)
+        // Locked re-read: exactly one concurrent rotation sees the row and
+        // deletes it; the loser blocks, then finds it gone — no replay.
+        let locked = tx
+            .sessions()
+            .get_session_locked(&old_hash, old_session.user_id)
             .await
             .map_err(|e| {
-                tracing::error!(error = %e, "Failed to delete old session during rotation");
-                AppError::from(e)
+                tracing::error!(error = %e, "Failed to lock old session during rotation");
+                e
             })?;
-
-        if delete_res.rows_affected() == 0 {
+        let Some(locked) = locked else {
+            let _ = tx.rollback().await;
             return Err(AppError::SessionNotFound);
+        };
+
+        if let Err(e) = tx.sessions().delete_session(locked.id).await {
+            tracing::error!(error = %e, "Failed to delete old session during rotation");
+            let _ = tx.rollback().await;
+            return Err(e);
         }
 
         let raw_id = Self::generate_raw_id();
         let token_hash = Self::hash_raw_id(&raw_id);
-        let now = Utc::now();
         // Preserve old absolute deadline to prevent infinite session extension (ASVS L1)
         let absolute_expires_at = old_session.absolute_expires_at;
 
@@ -532,38 +632,28 @@ impl SessionService {
             None
         };
 
-        let session = sqlx::query_as::<_, Session>(
-            r#"
-            INSERT INTO sessions (
-                id, user_id, token_hash, session_type, csrf_token,
-                created_at, last_active_at, absolute_expires_at
+        let session = match tx
+            .sessions()
+            .create_session(
+                old_session.user_id,
+                &token_hash,
+                &old_session.session_type,
+                csrf_token.as_deref(),
+                absolute_expires_at,
             )
-            VALUES (
-                gen_random_uuid(), $1, $2, $3, $4,
-                $5, $5, $6
-            )
-            RETURNING
-                id, user_id, token_hash, created_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
-            "#,
-        )
-        .bind(old_session.user_id)
-        .bind(&token_hash)
-        .bind(&old_session.session_type)
-        .bind(csrf_token)
-        .bind(now)
-        .bind(absolute_expires_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to insert rotated session");
-            AppError::from(e)
-        })?;
+            .await
+        {
+            Ok(session) => session,
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to insert rotated session");
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
 
         tx.commit().await.map_err(|e| {
             tracing::error!(error = %e, "Failed to commit session rotation transaction");
-            AppError::from(e)
+            e
         })?;
 
         // Token hashes are stable session correlators — never log them.
@@ -584,29 +674,21 @@ impl SessionService {
     /// session those paths would reject.
     pub async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<Session>, AppError> {
         let now = Utc::now();
-        let idle_secs = self.config.session.idle_timeout_secs as f64;
-        let sessions = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, user_id, token_hash, created_at,
-                last_active_at, absolute_expires_at,
-                session_type, csrf_token
-            FROM sessions
-            WHERE user_id = $1
-              AND absolute_expires_at > $2
-              AND last_active_at + make_interval(secs => $3) > $2
-            ORDER BY last_active_at DESC
-            "#,
-        )
-        .bind(user_id)
-        .bind(now)
-        .bind(idle_secs)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to list sessions for user");
-            AppError::from(e)
-        })?;
+        let idle = chrono::Duration::from_std(self.config.session.idle_timeout())
+            .map_err(|_| AppError::Internal)?;
+        let mut sessions: Vec<Session> = self
+            .store
+            .sessions()
+            .list_user_sessions(user_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to list sessions for user");
+                e
+            })?
+            .into_iter()
+            .filter(|s| s.absolute_expires_at > now && s.last_active_at + idle > now)
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_at));
 
         Ok(sessions)
     }
@@ -616,6 +698,7 @@ impl SessionService {
 mod tests {
     use super::*;
     use chrono::Duration;
+    use sqlx::PgPool;
     use std::collections::HashSet;
 
     #[test]
@@ -732,7 +815,9 @@ mod tests {
             database_url: String::new(),
             ..Default::default()
         });
-        let service = SessionService::new(pool.clone(), config.clone());
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let service = SessionService::new(store, config.clone());
         let idle_margin = i64::try_from(config.session.idle_timeout_secs).unwrap_or(1800) + 120;
 
         let user_id = Uuid::new_v4();

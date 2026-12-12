@@ -382,7 +382,6 @@ pub async fn login(
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
     let outcome = match issue_session_after_gate(
-        &state,
         session_service,
         user_id,
         &proof.credential_hash,
@@ -492,22 +491,17 @@ enum PasswordLoginOutcome {
 /// Lock order is factor row, then user row — the same order [`crate::handler::totp`]
 /// redemption takes, so the two cannot deadlock.
 async fn issue_session_after_gate(
-    state: &AuthHandlerState,
     session_service: &SessionService,
     user_id: Uuid,
     credential_hash: &str,
     session_type: &str,
 ) -> Result<PasswordLoginOutcome, AppError> {
-    let mut transaction = session_service.db().begin().await.map_err(|error| {
+    let mut transaction = session_service.store().begin().await.map_err(|error| {
         tracing::error!(error = %error, "failed to begin the login gate transaction");
-        AppError::from(error)
+        error
     })?;
 
-    let enabled = match state
-        .totp_service
-        .is_totp_enabled_locked(&mut transaction, user_id)
-        .await
-    {
+    let enabled = match transaction.totp().is_totp_enabled_locked(user_id).await {
         Ok(enabled) => enabled,
         Err(error) => {
             let _ = transaction.rollback().await;
@@ -521,7 +515,7 @@ async fn issue_session_after_gate(
 
     match session_service
         .create_session_in(
-            &mut transaction,
+            &mut *transaction,
             user_id,
             Some(credential_hash),
             session_type,
@@ -531,7 +525,7 @@ async fn issue_session_after_gate(
         Ok((session, raw_id)) => {
             transaction.commit().await.map_err(|error| {
                 tracing::error!(error = %error, "failed to commit the login gate transaction");
-                AppError::from(error)
+                error
             })?;
             Ok(PasswordLoginOutcome::Session(session, raw_id))
         }
@@ -797,8 +791,10 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let service = Arc::new(
-            AuthServiceImpl::new(pool.clone(), Arc::clone(&config), dispatcher)
+            AuthServiceImpl::new(pool.clone(), store, Arc::clone(&config), dispatcher)
                 .expect("test service"),
         );
         let totp_service = Arc::new(TotpService::new(pool, Arc::new(Config::default()), config));
@@ -954,7 +950,9 @@ mod tests {
             .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
             .expect("lazy pool");
-        let session_svc = Arc::new(SessionService::new(pool, Arc::new(Config::default())));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+        let session_svc = Arc::new(SessionService::new(store, Arc::new(Config::default())));
         state.session_service = Some(session_svc);
 
         let mut headers = HeaderMap::new();

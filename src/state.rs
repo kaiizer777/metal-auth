@@ -212,6 +212,7 @@ impl AppState {
 
         let auth_service = Arc::new(AuthServiceImpl::new(
             pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&auth_config),
             dispatcher,
         )?);
@@ -223,7 +224,7 @@ impl AppState {
             Arc::clone(&auth_config),
         ));
         let session_service = Arc::new(SessionService::new(
-            pool.clone(),
+            Arc::clone(&store),
             Arc::clone(&shared_config),
         ));
         let oauth_service = Arc::new(OAuthService::new(

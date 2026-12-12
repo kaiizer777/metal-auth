@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
         argon2::{generate_dummy_hash, hash_password, verify_password},
         token::{generate_token, hash_token},
     },
-    db::models::is_unusable_password_hash,
+    db::{DatabaseStore, models::is_unusable_password_hash},
     email::{EmailDispatcher, PasswordResetEmailPayload, VerificationEmailPayload},
     error::{AppError, AppResult},
 };
@@ -61,7 +61,10 @@ impl std::fmt::Debug for AuthenticatedLogin {
 }
 
 pub struct AuthServiceImpl {
+    // Retained only for `pool()`: `handler::auth::routes` still builds the
+    // pool-typed `TotpService` from it until the TOTP retype lands.
     pool: PgPool,
+    store: Arc<dyn DatabaseStore>,
     pub config: Arc<AppConfig>,
     /// Pre-computed dummy PHC string used on login when no user row is found.
     /// Hashed at construction with the SAME Argon2 params as `config` — a param
@@ -84,6 +87,7 @@ impl AuthServiceImpl {
     /// Fails fast if config params are invalid or Argon2 construction fails.
     pub fn new(
         pool: PgPool,
+        store: Arc<dyn DatabaseStore>,
         config: Arc<AppConfig>,
         dispatcher: Arc<EmailDispatcher>,
     ) -> Result<Self, AppError> {
@@ -92,6 +96,7 @@ impl AuthServiceImpl {
         dispatcher.ensure_worker_started();
         Ok(Self {
             pool,
+            store,
             config,
             dummy_hash,
             dispatcher,
@@ -121,46 +126,40 @@ impl AuthServiceImpl {
 
         let normalized_email = email.trim().to_lowercase();
 
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
-        // Attempt insert; detect duplicate via UNIQUE constraint violation
-        let result =
-            sqlx::query("INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id")
-                .bind(&normalized_email)
-                .bind(&password_hash)
-                .fetch_one(&mut *tx)
-                .await;
-
-        let user_id: Uuid = match result {
-            Ok(row) => row.get("id"),
-            Err(sqlx::Error::Database(ref db_err)) if db_err.code().as_deref() == Some("23505") => {
+        // Attempt insert; detect duplicate via the store's typed error.
+        let user = match tx
+            .users()
+            .create_user(&normalized_email, &password_hash)
+            .await
+        {
+            Ok(user) => user,
+            Err(AppError::EmailAlreadyExists) => {
                 let _ = tx.rollback().await;
                 tracing::info!(email = %normalized_email, "signup attempt on existing account");
                 return Ok(());
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(AppError::from(e));
+                return Err(e);
             }
         };
+        let user_id = user.id;
 
         // Generate and store verification token inside same transaction
         let (raw_token, token_hash) = generate_token();
         let ttl = self.config.verification_token_ttl_secs as i64;
         let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
 
-        let insert_res = sqlx::query(
-            "INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
-        )
-        .bind(&token_hash[..])
-        .bind(user_id)
-        .bind(expires_at)
-        .execute(&mut *tx)
-        .await;
+        let insert_res = tx
+            .tokens()
+            .create_verification_token(user_id, &token_hash, expires_at)
+            .await;
 
         if let Err(e) = insert_res {
             let _ = tx.rollback().await;
-            return Err(AppError::from(e));
+            return Err(e);
         }
 
         let url = EmailDispatcher::build_verification_url(
@@ -179,20 +178,21 @@ impl AuthServiceImpl {
             AppError::Internal
         })?;
 
-        let outbox_res = crate::db::outbox::insert_outbox(
-            &mut *tx,
-            &normalized_email,
-            crate::db::models::EMAIL_TYPE_VERIFICATION,
-            payload_json,
-        )
-        .await;
+        let outbox_res = tx
+            .outbox()
+            .insert_outbox(
+                &normalized_email,
+                crate::db::models::EMAIL_TYPE_VERIFICATION,
+                payload_json,
+            )
+            .await;
 
         if let Err(e) = outbox_res {
             let _ = tx.rollback().await;
-            return Err(AppError::from(e));
+            return Err(e);
         }
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
 
         self.dispatcher.on_outbox_committed().await;
 
@@ -236,13 +236,11 @@ impl AuthServiceImpl {
     ) -> AppResult<AuthenticatedLogin> {
         let normalized_email = email.trim().to_lowercase();
 
-        let maybe_user = sqlx::query(
-            "SELECT id, password_hash, email_verified FROM users WHERE LOWER(email) = LOWER($1)",
-        )
-        .bind(&normalized_email)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        let maybe_user = self
+            .store
+            .users()
+            .get_user_by_email(&normalized_email)
+            .await?;
 
         match maybe_user {
             None => {
@@ -252,10 +250,10 @@ impl AuthServiceImpl {
                 self.verify_dummy_password(password).await;
                 Err(AppError::InvalidCredentials)
             }
-            Some(row) => {
-                let user_id: Uuid = row.get("id");
-                let hash: String = row.get("password_hash");
-                let email_verified: bool = row.get("email_verified");
+            Some(user) => {
+                let user_id = user.id;
+                let hash = user.password_hash.clone();
+                let email_verified = user.email_verified;
 
                 // Accounts created via OAuth have an empty or unusable password sentinel.
                 // Execute dummy Argon2id verification to eliminate timing differences.
@@ -309,45 +307,43 @@ impl AuthServiceImpl {
     pub async fn verify_email(&self, token: &str) -> AppResult<()> {
         let token_hash = hash_token(token)?;
 
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
-        let maybe_row = sqlx::query(
-            "DELETE FROM verification_tokens WHERE token_hash = $1 RETURNING user_id, expires_at",
-        )
-        .bind(&token_hash[..])
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(AppError::from)?;
+        let consumed = tx.tokens().consume_verification_token(&token_hash).await?;
 
-        let row = match maybe_row {
+        let consumed = match consumed {
             None => {
                 let _ = tx.rollback().await;
                 return Err(AppError::InvalidToken);
             }
-            Some(r) => r,
+            Some(token) => token,
         };
 
-        let expires_at: chrono::DateTime<Utc> = row.get("expires_at");
-        let user_id: Uuid = row.get("user_id");
+        let user_id = consumed.user_id;
 
-        if expires_at < Utc::now() {
-            tx.commit().await.map_err(AppError::from)?;
+        if consumed.expires_at < Utc::now() {
+            tx.commit().await?;
             return Err(AppError::TokenExpired);
         }
 
-        let update_res =
-            sqlx::query("UPDATE users SET email_verified = true, updated_at = NOW() WHERE id = $1")
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
-
-        if update_res.rows_affected() != 1 {
+        // Existence-check under the user lock; a missing user rolls back,
+        // which restores the just-consumed token.
+        if tx
+            .users()
+            .get_password_hash_locked(user_id)
+            .await?
+            .is_none()
+        {
             let _ = tx.rollback().await;
             return Err(AppError::InvalidToken);
         }
 
-        tx.commit().await.map_err(AppError::from)?;
+        if let Err(e) = tx.users().set_email_verified(user_id, true).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -362,14 +358,14 @@ impl AuthServiceImpl {
         let normalized_email = email.trim().to_lowercase();
 
         // Always run the same SELECT — round-trip cost is structurally identical
-        let maybe_user = sqlx::query("SELECT id, email FROM users WHERE LOWER(email) = LOWER($1)")
-            .bind(&normalized_email)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(AppError::from)?;
+        let maybe_user = self
+            .store
+            .users()
+            .get_user_by_email(&normalized_email)
+            .await?;
 
         if let Some(user) = maybe_user {
-            let user_id: Uuid = user.get("id");
+            let user_id = user.id;
             let (raw_token, token_hash) = generate_token();
             let ttl = self.config.reset_token_ttl_secs as i64;
             let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
@@ -390,17 +386,17 @@ impl AuthServiceImpl {
                 AppError::Internal
             })?;
 
-            let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+            let mut tx = self.store.begin().await?;
 
             // Serialize concurrent issuance for this user: the row lock orders
             // racing requests so the second DELETE observes the first INSERT,
             // preserving the single-live-token policy. Held through commit.
-            let locked = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
-            if locked.is_none() {
+            if tx
+                .users()
+                .get_password_hash_locked(user_id)
+                .await?
+                .is_none()
+            {
                 let _ = tx.rollback().await;
                 return Ok(());
             }
@@ -408,43 +404,36 @@ impl AuthServiceImpl {
             // Single-live-token policy: revoke all prior tokens for this user
             // before issuing a fresh one, so N rapid requests leave exactly one
             // valid token instead of N simultaneously valid live tokens.
-            if let Err(e) = sqlx::query("DELETE FROM password_reset_tokens WHERE user_id = $1")
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-            {
+            if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
                 let _ = tx.rollback().await;
-                return Err(AppError::from(e));
+                return Err(e);
             }
 
-            let insert_res = sqlx::query(
-                "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
-            )
-            .bind(&token_hash[..])
-            .bind(user_id)
-            .bind(expires_at)
-            .execute(&mut *tx)
-            .await;
+            let insert_res = tx
+                .tokens()
+                .create_password_reset_token(user_id, &token_hash, expires_at)
+                .await;
 
             if let Err(e) = insert_res {
                 let _ = tx.rollback().await;
-                return Err(AppError::from(e));
+                return Err(e);
             }
 
-            let outbox_res = crate::db::outbox::insert_outbox(
-                &mut *tx,
-                &normalized_email,
-                crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
-                payload_json,
-            )
-            .await;
+            let outbox_res = tx
+                .outbox()
+                .insert_outbox(
+                    &normalized_email,
+                    crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                    payload_json,
+                )
+                .await;
 
             if let Err(e) = outbox_res {
                 let _ = tx.rollback().await;
-                return Err(AppError::from(e));
+                return Err(e);
             }
 
-            tx.commit().await.map_err(AppError::from)?;
+            tx.commit().await?;
 
             self.dispatcher.on_outbox_committed().await;
         }
@@ -464,23 +453,20 @@ impl AuthServiceImpl {
         validate_password(new_password, &self.config)?;
         let token_hash = hash_token(token)?;
 
-        let maybe_row = sqlx::query(
-            "DELETE FROM password_reset_tokens WHERE token_hash = $1 RETURNING user_id, expires_at",
-        )
-        .bind(&token_hash[..])
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        let consumed = self
+            .store
+            .tokens()
+            .consume_password_reset_token(&token_hash)
+            .await?;
 
-        let row = match maybe_row {
+        let consumed = match consumed {
             None => return Err(AppError::InvalidToken),
-            Some(r) => r,
+            Some(token) => token,
         };
 
-        let expires_at: chrono::DateTime<Utc> = row.get("expires_at");
-        let user_id: Uuid = row.get("user_id");
+        let user_id = consumed.user_id;
 
-        if expires_at < Utc::now() {
+        if consumed.expires_at < Utc::now() {
             return Err(AppError::TokenExpired);
         }
 
@@ -491,56 +477,46 @@ impl AuthServiceImpl {
             .await
             .map_err(|_| AppError::Internal)??;
 
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
         // Before the `users` lock: redemption takes the challenge row first and the
         // `users` row second, so this order keeps reset and an in-flight verify from
         // deadlocking on the same two resources.
-        sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+        if let Err(e) = tx.totp().delete_two_factor_tokens_for_user(user_id).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
 
         // Serialize concurrent resets for this user: the lock orders two
         // simultaneously consumed tokens deterministically instead of racing
         // the final `UPDATE users` (last-writer-wins on identical cost).
-        let locked = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
-        if locked.is_none() {
+        // The locked read also proves the user still exists.
+        if tx
+            .users()
+            .get_password_hash_locked(user_id)
+            .await?
+            .is_none()
+        {
             let _ = tx.rollback().await;
             return Err(AppError::InvalidToken);
         }
 
-        let update_res =
-            sqlx::query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2")
-                .bind(&new_hash)
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
-
-        if update_res.rows_affected() != 1 {
+        if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
             let _ = tx.rollback().await;
-            return Err(AppError::InvalidToken);
+            return Err(e);
         }
 
         // Invalidate ALL remaining reset tokens for this user
-        sqlx::query("DELETE FROM password_reset_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+        if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
 
         // Invalidate ALL sessions for this user upon password change
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+        if let Err(e) = tx.sessions().delete_user_sessions(user_id).await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
 
         tracing::info!(
             event = "all_sessions_invalidated",
@@ -548,7 +524,7 @@ impl AuthServiceImpl {
             triggered_by = "password_change",
         );
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -583,10 +559,13 @@ impl AuthService for AuthServiceImpl {
 mod tests {
     use super::*;
     use crate::email::EmailSender;
+    use sqlx::Row;
     use std::sync::Mutex;
 
     fn create_test_service() -> AuthServiceImpl {
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let config = Arc::new(AppConfig {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
@@ -599,12 +578,14 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        AuthServiceImpl::new(pool, config, dispatcher).expect("test service")
+        AuthServiceImpl::new(pool, store, config, dispatcher).expect("test service")
     }
 
     #[tokio::test]
     async fn test_auth_service_new_rejects_invalid_config() {
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let invalid_config = Arc::new(AppConfig {
             argon2_m_cost: 1000,
             ..Default::default()
@@ -613,7 +594,7 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        let res = AuthServiceImpl::new(pool, invalid_config, dispatcher);
+        let res = AuthServiceImpl::new(pool, store, invalid_config, dispatcher);
         assert!(matches!(res, Err(AppError::Config(_))));
     }
 
@@ -765,9 +746,10 @@ mod tests {
                 Some(Arc::new(sender.clone())),
                 std::time::Duration::from_secs(10),
             )
-            .with_store(store),
+            .with_store(Arc::clone(&store)),
         );
-        let service = AuthServiceImpl::new(pool.clone(), config, dispatcher).ok()?;
+        let service =
+            AuthServiceImpl::new(pool.clone(), Arc::clone(&store), config, dispatcher).ok()?;
         Some(DbTestContext {
             service,
             pool,
@@ -1544,10 +1526,11 @@ mod tests {
                 Some(Arc::new(sender.clone())),
                 std::time::Duration::from_secs(10),
             )
-            .with_store(store),
+            .with_store(Arc::clone(&store)),
         );
         AuthServiceImpl::new(
             ctx.pool.clone(),
+            store,
             Arc::clone(&ctx.service.config),
             dispatcher,
         )

@@ -4,7 +4,7 @@
 //! All success responses use `{"message":"..."}` or domain fields.
 //! Never raw strings, never internal details.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -21,7 +21,7 @@ use crate::{
         PasswordResetRequest, SignupRequest, VerifyEmailRequest,
     },
     auth::service::AuthServiceImpl,
-    config::Config,
+    config::{Config, RateLimitConfig},
     db::models::Session,
     error::{AppError, ErrorCode, ErrorResponse},
     handler::{PeerAddr, client_ip, require_totp_key},
@@ -44,6 +44,8 @@ use crate::{
 pub struct AuthHandlerState {
     pub service: Arc<AuthServiceImpl>,
     pub session_service: Option<Arc<SessionService>>,
+    /// Kept optional so embedders that build this state directly keep compiling;
+    /// every router builder installs one and every handler enforces one.
     pub rate_limiter: Option<Arc<RateLimiter>>,
     pub config: Option<Arc<Config>>,
     /// Non-optional: a missing service must never degrade the login gate to a bypass.
@@ -55,6 +57,40 @@ impl AuthHandlerState {
     fn trust_proxy_hops(&self) -> u8 {
         self.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops)
     }
+
+    /// The limiter every handler enforces.
+    ///
+    /// Router builders install one on the state. A state assembled by hand still
+    /// gets one bound to the same shared store, so no execution path is unbounded.
+    fn limiter(&self) -> Arc<RateLimiter> {
+        match &self.rate_limiter {
+            Some(limiter) => Arc::clone(limiter),
+            None => {
+                let config = self
+                    .config
+                    .as_ref()
+                    .map_or_else(RateLimitConfig::default, |cfg| cfg.rate_limit.clone());
+                Arc::new(RateLimiter::with_config(
+                    config,
+                    self.service.store().shared_state_store(),
+                ))
+            }
+        }
+    }
+}
+
+/// Build the limiter shared by every auth-router shape.
+///
+/// The cleanup task is runtime-guarded internally and exits once this limiter is
+/// dropped, so a short-lived router leaves nothing running.
+fn build_rate_limiter(config: &Config, service: &AuthServiceImpl) -> Arc<RateLimiter> {
+    let limiter = Arc::new(RateLimiter::with_config(
+        config.rate_limit.clone(),
+        service.store().shared_state_store(),
+    ));
+    Arc::clone(&limiter)
+        .start_cleanup_task(config.rate_limit.window().max(Duration::from_secs(60)));
+    limiter
 }
 
 /// Axum attaches the route's derived `Allow` header to this response. Setting it here
@@ -84,10 +120,11 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         Arc::clone(&config),
         Arc::clone(&service.config),
     ));
+    let rate_limiter = build_rate_limiter(&config, &service);
     routes_with_state(AuthHandlerState {
         service,
         session_service: None,
-        rate_limiter: None,
+        rate_limiter: Some(rate_limiter),
         config: Some(config),
         totp_service,
     })
@@ -148,8 +185,13 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
 /// Fails at startup when the state carries no config or its TOTP encryption key is absent or
 /// unusable: this router mounts `/login`, so a keyless config would mint challenges it cannot
 /// verify.
-pub fn routes_with_state(state: AuthHandlerState) -> Result<Router, AppError> {
+pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError> {
     require_totp_key(state.config.as_deref())?;
+
+    if state.rate_limiter.is_none() {
+        let config = state.config.as_deref().cloned().unwrap_or_default();
+        state.rate_limiter = Some(build_rate_limiter(&config, &state.service));
+    }
 
     Ok(Router::new()
         .route(
@@ -257,17 +299,16 @@ pub async fn signup(
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_dual(&client_ip, &normalized_email).await {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "signup",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = state.limiter();
+    match limiter.check_dual(&client_ip, &normalized_email).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "signup",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -320,17 +361,16 @@ pub async fn login(
     // reaches Argon2. The account key is deliberately not charged here:
     // charging it pre-auth would let anyone lock out a named victim from
     // rotating IPs. It is charged after a failed credential check below.
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip).await {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "login",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = state.limiter();
+    match limiter.check_ip(&client_ip).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "login",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -345,7 +385,6 @@ pub async fn login(
             // response, which stays the original error for existent and
             // nonexistent accounts alike (no oracle).
             if matches!(e, AppError::InvalidCredentials)
-                && let Some(limiter) = &state.rate_limiter
                 && let Err(rejection) = limiter
                     .record_failed_account_attempt(&normalized_email)
                     .await
@@ -368,9 +407,7 @@ pub async fn login(
     let user_id = proof.user_id;
 
     // Reset rate limit attempts upon successful authentication for account only
-    if let Some(limiter) = &state.rate_limiter
-        && let Err(e) = limiter.reset_account(&normalized_email).await
-    {
+    if let Err(e) = limiter.reset_account(&normalized_email).await {
         tracing::warn!(event = "rate_limiter_reset_failed", error = %e);
     }
 
@@ -641,17 +678,16 @@ pub async fn verify_email(
     body: Result<Json<VerifyEmailRequest>, JsonRejection>,
 ) -> Response {
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip).await {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "verify",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = state.limiter();
+    match limiter.check_ip(&client_ip).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "verify",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -691,20 +727,19 @@ pub async fn request_password_reset(
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter
-            .check_password_reset(&client_ip, &normalized_email)
-            .await
-        {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "password_reset_request",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = state.limiter();
+    match limiter
+        .check_password_reset(&client_ip, &normalized_email)
+        .await
+    {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "password_reset_request",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -742,17 +777,16 @@ pub async fn reset_password(
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip).await {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "password_reset",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = state.limiter();
+    match limiter.check_ip(&client_ip).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "password_reset",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -840,7 +874,10 @@ mod tests {
         AuthHandlerState {
             service,
             session_service: None,
-            rate_limiter: None,
+            rate_limiter: Some(Arc::new(RateLimiter::with_config(
+                RateLimitConfig::default(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            ))),
             config: None,
             totp_service,
         }
@@ -856,6 +893,10 @@ mod tests {
     async fn create_test_state_succeeds_without_database_url() {
         let state = create_test_state_with_url(None);
         assert!(state.session_service.is_none());
+        assert!(
+            state.rate_limiter.is_some(),
+            "a handler state must never omit its limiter"
+        );
     }
 
     #[tokio::test]

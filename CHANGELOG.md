@@ -95,8 +95,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client
   disconnect.
+- **Breaking:** `AppState.pool`, `pool()`, and `db()` are removed, and
+  `with_configs_dispatcher_and_store` no longer takes a pool. Auth, session, TOTP, and OAuth
+  services are constructed with the `Arc<dyn DatabaseStore>` held by `AppState`, and MySQL and
+  MongoDB are now fully wired alongside PostgreSQL on all three backends. The Postgres
+  `new(pool, ...)` convenience constructors remain.
+- **Breaking:** `RateLimiter::with_config`/`with_config_and_capacity`, `OAuthStateManager::new`,
+  and `OAuthService::new`/`with_providers` now require an `Arc<dyn SharedStateStore>`, and their
+  check/record/reset/validate operations are async and return `Result`. `RateLimiter::new()`,
+  `remaining_window`, `entry_count`, the dual-cooldown helpers, and
+  `OAuthStateManager::is_consumed`/`mark_consumed` are removed. Rate limits and OAuth state are
+  now stored in the database on PostgreSQL, MySQL, and MongoDB, so single-use and budgets hold
+  across replicas; there is no in-memory production fallback, and a store error fails closed.
+  Upgrades must run the new shared-state migrations
+  (`migrations/20240101000009_create_shared_state.sql` on PostgreSQL,
+  `migrations/mysql/20240101000006_create_shared_state.sql` on MySQL; MongoDB uses
+  collections/indexes). The login account budget is now charged only after a failed credential
+  check.
 
 ### Fixed
+
+- The bare `routes()` router and hand-built handler state now enforce `RateLimitConfig` over the
+  shared store, and an invalid zero-window config is rejected at router build. Logout now
+  revokes the server-side session through the service and the HTTP handler on every mount; it is
+  idempotent for absent sessions, and store errors propagate.
 
 - A link callback whose initiating user no longer exists now returns 403 instead of a 500.
 - OAuth state that would render a cookie above the browser size budget is rejected with 400 instead

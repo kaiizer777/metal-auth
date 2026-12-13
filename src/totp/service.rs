@@ -1713,7 +1713,7 @@ mod tests {
         // Confirm burned the current step, so the live proof uses the next one; the
         // reference is the last second its window still covers.
         let live = format!("{:06}", generate_totp(&raw, counter + 1).expect("generate"));
-        let live_reference = code_window_end(counter).expect("bound") - Duration::seconds(1);
+        let live_reference = code_window_end(counter + 1).expect("bound") - Duration::seconds(1);
         ctx.service
             .verify_totp_at_reference(user_id, &live, live_reference)
             .await

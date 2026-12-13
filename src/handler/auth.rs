@@ -834,17 +834,7 @@ mod tests {
     }
 
     #[cfg(feature = "postgres")]
-    fn create_test_state_with_url(db_url: Option<&str>) -> AuthHandlerState {
-        let db_url = db_url.unwrap_or("postgres://localhost/test");
-        // Unit tests in `handler::auth::tests` only test HTTP request validation,
-        // status codes, and early returns without executing DB queries.
-        // `connect_lazy` creates an unestablished pool that only attempts connection
-        // on query execution, making the fallback safe for offline unit tests while
-        // fail-fast behavior is preserved if any handler unexpectedly queries the DB.
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_lazy(db_url)
-            .expect("failed to create test pool");
+    fn create_test_state_with_pool(pool: PgPool) -> AuthHandlerState {
         let config = Arc::new(AppConfig {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
@@ -862,7 +852,7 @@ mod tests {
             std::time::Duration::from_secs(10),
         ));
         let store: Arc<dyn crate::db::DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
         let service = Arc::new(
             AuthServiceImpl::new(store, Arc::clone(&config), dispatcher).expect("test service"),
         );
@@ -881,6 +871,21 @@ mod tests {
             config: None,
             totp_service,
         }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn create_test_state_with_url(db_url: Option<&str>) -> AuthHandlerState {
+        let db_url = db_url.unwrap_or("postgres://localhost/test");
+        // Unit tests in `handler::auth::tests` only test HTTP request validation,
+        // status codes, and early returns without executing DB queries.
+        // `connect_lazy` creates an unestablished pool that only attempts connection
+        // on query execution, making the fallback safe for offline unit tests while
+        // fail-fast behavior is preserved if any handler unexpectedly queries the DB.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy(db_url)
+            .expect("failed to create test pool");
+        create_test_state_with_pool(pool)
     }
 
     #[cfg(feature = "postgres")]
@@ -1417,7 +1422,11 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "postgres")]
     async fn logout_clears_session_and_csrf_cookies() {
-        let mut state = create_test_state();
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool);
         let config = Config::default();
         state.config = Some(Arc::new(config));
 

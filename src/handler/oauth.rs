@@ -243,15 +243,17 @@ fn wants_oauth_json(headers: &HeaderMap, query_type: Option<&str>) -> bool {
     if wants_oauth_bearer(headers, query_type) {
         return true;
     }
-    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    accept.split(',').any(|media_range| {
-        media_range
-            .split(';')
-            .next()
-            .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
-    })
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|accept| {
+            accept.split(',').any(|media_range| {
+                media_range.split(';').next().is_some_and(|media_type| {
+                    media_type.trim().eq_ignore_ascii_case("application/json")
+                })
+            })
+        })
 }
 
 /// Shared tail for both initiation handlers: JSON clients get the authorize
@@ -1031,6 +1033,29 @@ mod tests {
         assert!(!wants_oauth_json(&HeaderMap::new(), None));
         assert!(wants_oauth_json(&HeaderMap::new(), Some("bearer")));
 
+        // Split Accept fields form one list; a match in any field counts.
+        let mut split = HeaderMap::new();
+        split.append(
+            header::ACCEPT,
+            header::HeaderValue::from_static("text/html"),
+        );
+        split.append(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/json; q=0.9"),
+        );
+        assert!(wants_oauth_json(&split, None));
+
+        let mut split_html = HeaderMap::new();
+        split_html.append(
+            header::ACCEPT,
+            header::HeaderValue::from_static("text/html"),
+        );
+        split_html.append(
+            header::ACCEPT,
+            header::HeaderValue::from_static("text/plain"),
+        );
+        assert!(!wants_oauth_json(&split_html, None));
+
         let mut bearer_headers = HeaderMap::new();
         bearer_headers.insert("x-auth-type", header::HeaderValue::from_static("bearer"));
         assert!(wants_oauth_json(&bearer_headers, None));
@@ -1056,6 +1081,24 @@ mod tests {
             .filter_map(|v| v.to_str().ok())
             .collect::<Vec<_>>();
         assert_eq!(attached, [cookie]);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["authorize_url"], url);
+
+        // text/html in the first Accept field must not mask application/json
+        // in a second field.
+        let mut split_headers = HeaderMap::new();
+        split_headers.append(
+            header::ACCEPT,
+            header::HeaderValue::from_static("text/html"),
+        );
+        split_headers.append(
+            header::ACCEPT,
+            header::HeaderValue::from_static("application/json"),
+        );
+        let resp = initiate_response(&split_headers, url.to_string(), cookie);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::LOCATION).is_none());
         let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["authorize_url"], url);

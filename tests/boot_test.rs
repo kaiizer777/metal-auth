@@ -517,6 +517,43 @@ async fn test_oauth_initiate_json_on_both_mounts() {
 
 #[tokio::test]
 #[cfg(feature = "postgres")]
+async fn test_oauth_initiate_split_accept_fields_return_json() {
+    let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
+        .expect("lazy pool creation");
+    let state = AppState::new(pool, oauth_enabled_test_config()).unwrap();
+    let mut auth = Auth::from_state(state).unwrap();
+
+    // Two Accept fields: text/html first must not mask application/json second.
+    let req = Request::builder()
+        .uri("/auth/oauth/google")
+        .method(Method::POST)
+        .header(header::ACCEPT, "text/html")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = auth.router.call(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(header::LOCATION).is_none());
+    assert!(
+        resp.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|v| v.to_str().unwrap_or("").starts_with("oauth_state=")),
+        "split Accept JSON initiate must set the state cookie"
+    );
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let authorize_url = parsed["authorize_url"]
+        .as_str()
+        .expect("authorize_url in JSON body");
+    assert!(
+        authorize_url.starts_with("https://accounts.google.com/"),
+        "{authorize_url}"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_initiate_non_json_accepts_redirect() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");

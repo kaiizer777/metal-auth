@@ -1647,6 +1647,241 @@ mod tests {
         )
     }
 
+    /// A rate-limit config with one trusted proxy hop so each test can isolate its IP key.
+    #[cfg(feature = "postgres")]
+    fn limited_config(max_attempts: u32) -> Config {
+        Config {
+            totp: crate::config::TotpConfig {
+                encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
+                ..crate::config::TotpConfig::default()
+            },
+            rate_limit: RateLimitConfig {
+                enabled: true,
+                max_attempts,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            trust_proxy_hops: 1,
+            ..Config::default()
+        }
+    }
+
+    /// A forwarded IP unique to this call keeps one test's budget out of another's.
+    #[cfg(feature = "postgres")]
+    fn unique_peer_ip() -> String {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        format!("10.{}.{}.{}", bytes[0], bytes[1], bytes[2])
+    }
+
+    #[cfg(feature = "postgres")]
+    fn post_json(
+        uri: &str,
+        ip: &str,
+        body: serde_json::Value,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", ip)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Drives the bare router past a one-shot budget and asserts the 429 envelope.
+    #[cfg(feature = "postgres")]
+    async fn assert_bare_route_is_rate_limited(uri: &str, body: serde_json::Value) {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool);
+        let app = routes(state.service, Arc::new(limited_config(1))).expect("bare routes");
+        let ip = unique_peer_ip();
+
+        let first = app
+            .clone()
+            .oneshot(post_json(uri, &ip, body.clone()))
+            .await
+            .unwrap();
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{uri}: first attempt must be admitted"
+        );
+
+        let second = app.oneshot(post_json(uri, &ip, body)).await.unwrap();
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{uri}: second attempt must be limited on the bare router"
+        );
+        assert!(
+            second.headers().contains_key(header::RETRY_AFTER),
+            "{uri}: a lockout rejection must advertise Retry-After"
+        );
+        let err: ErrorResponse =
+            serde_json::from_slice(&to_bytes(second.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::RateLimitExceeded);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_login_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/login",
+            serde_json::json!({
+                "email": format!("bare_login_{}@example.com", uuid::Uuid::new_v4()),
+                "password": "wrong-password",
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_signup_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/signup",
+            serde_json::json!({
+                "email": format!("bare_signup_{}@example.com", uuid::Uuid::new_v4()),
+                "password": format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_password_reset_request_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/password/reset-request",
+            serde_json::json!({
+                "email": format!("bare_reset_{}@example.com", uuid::Uuid::new_v4()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_password_reset_is_rate_limited() {
+        let token = format!(
+            "{:032x}{:032x}",
+            uuid::Uuid::new_v4().as_u128(),
+            uuid::Uuid::new_v4().as_u128()
+        );
+        assert_bare_route_is_rate_limited(
+            "/password/reset",
+            serde_json::json!({
+                "token": token,
+                "new_password": format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_and_hardened_routers_share_one_limiter_budget() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let config = limited_config(1);
+        let state = create_test_state_with_pool(pool.clone());
+        let bare = routes(state.service, Arc::new(config.clone())).expect("bare routes");
+        let app_state = AppState::with_configs_and_dispatcher(
+            pool,
+            config,
+            Some(Arc::new(EmailDispatcher::new_blocking(
+                None,
+                std::time::Duration::from_secs(10),
+            ))),
+        )
+        .expect("valid test AppState");
+        let hardened = routes_with_app_state(app_state).expect("hardened routes");
+
+        let ip = unique_peer_ip();
+        let body = serde_json::json!({
+            "email": format!("shared_{}@example.com", uuid::Uuid::new_v4()),
+            "password": "wrong-password",
+        });
+
+        let first = bare
+            .oneshot(post_json("/login", &ip, body.clone()))
+            .await
+            .unwrap();
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let second = hardened
+            .oneshot(post_json("/login", &ip, body))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the hardened builder must see the budget the bare builder spent"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_revokes_the_session() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool.clone());
+        let email = format!("bare_logout_{}@example.com", uuid::Uuid::new_v4());
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let token_hash = SessionService::hash_raw_id(&raw_id);
+
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={raw_id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(
+            remaining, 0,
+            "bare-router logout must delete the session row"
+        );
+    }
+
     /// A state built for handler tests must not run the production outbox worker: that worker
     /// rewrites `email_outbox` on startup and on every poll tick, off-lock, so it can reset or
     /// delete a row the owning test is asserting on.

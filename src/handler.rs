@@ -335,6 +335,39 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn routes_with_state_rejects_an_invalid_rate_limit_config() {
+        let state = state_with_config(valid_config());
+        let handler = crate::handler::auth::AuthHandlerState {
+            service: Arc::clone(&state.auth_service),
+            session_service: Some(Arc::clone(&state.session_service)),
+            rate_limiter: None,
+            config: Some(Arc::new(Config {
+                rate_limit: crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 10,
+                    window_secs: 0,
+                    login_cooldown_secs: 300,
+                },
+                ..valid_config()
+            })),
+            totp_service: Arc::clone(&state.totp_service),
+        };
+
+        let result = crate::handler::auth::routes_with_state(handler);
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Config(ConfigError::InvalidValue {
+                    field: "window_secs",
+                    ..
+                }))
+            ),
+            "an enabled rate-limit config with a zero window must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_with_state_serves_a_keyed_config() {
         let mut router =
             crate::handler::auth::routes_with_state(handler_state_with_config(valid_config()))

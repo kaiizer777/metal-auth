@@ -139,6 +139,49 @@ async fn enroll_rejects_an_oauth_only_account_as_invalid_credentials() {
 }
 
 #[tokio::test]
+async fn enroll_rejects_a_totp_code_proof_without_spending_the_budget() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_verified_user(&app).await;
+    let session = login(&app, &email, &password).await;
+    let ip = dynamic_ip();
+
+    // More code proofs than the enrollment budget: if the rejection ran after the limiter,
+    // one of these would come back 429 instead of the validation error.
+    let attempts = app.state.config.totp.rate_limit_user_max_attempts + 1;
+    for _ in 0..attempts {
+        let resp = app
+            .dispatch(session_request(
+                &app,
+                Method::POST,
+                "/auth/totp/enroll",
+                json!({ "totp_code": "123456" }),
+                &session,
+                &ip,
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.error_code(), Some(ErrorCode::ValidationError));
+    }
+
+    // The untouched budget still admits a password-authorised enrollment.
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/totp/enroll",
+            json!({ "password": password }),
+            &session,
+            &ip,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK, "body: {}", resp.body_str);
+}
+
+#[tokio::test]
 async fn enroll_rejects_unverified_email() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

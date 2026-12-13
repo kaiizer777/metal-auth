@@ -1166,6 +1166,74 @@ async fn test_oauth_unlink_with_a_fresh_proof_removes_the_link() {
 }
 
 #[tokio::test]
+async fn test_oauth_unlink_rejects_a_password_superseded_while_the_proof_ran() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
+        return;
+    };
+    let (user_id, password, session) = unlink_fixture(&app).await;
+
+    // Stage a password reset that holds the users row lock: the proof verifies against the
+    // old committed hash, then the handler must wait here and reject the superseded one.
+    let mut reset = app.pool().begin().await.expect("begin the staged reset");
+    let _: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_one(&mut *reset)
+        .await
+        .expect("lock the user row");
+    let new_hash = metal_auth::crypto::hash_password(&dynamic_password(), &app.state.config.auth)
+        .expect("hash the replacement password");
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        .bind(&new_hash)
+        .bind(user_id)
+        .execute(&mut *reset)
+        .await
+        .expect("stage the replacement hash");
+
+    let unlink = app.dispatch(session_request(
+        &app,
+        Method::POST,
+        "/auth/oauth/google/unlink",
+        serde_json::json!({ "password": password }),
+        &session,
+        &dynamic_ip(),
+    ));
+    let commit_reset = async {
+        // Release the row only once the unlink request is queued behind it, so the handler
+        // cannot slip between the proof and the mutation.
+        for _ in 0..600 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&mut *reset)
+            .await
+            .expect("inspect lock waits");
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        reset.commit().await.expect("commit the staged reset");
+    };
+
+    let (resp, ()) = tokio::join!(unlink, commit_reset);
+
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "body: {}",
+        resp.body_str
+    );
+    assert_eq!(resp.json()["code"], "INVALID_CREDENTIALS");
+    assert_eq!(
+        count_oauth_links(&app, user_id).await,
+        1,
+        "a superseded proof must not unlink"
+    );
+}
+
+#[tokio::test]
 async fn test_oauth_unlink_is_rate_limited_by_the_totp_budgets() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
@@ -1200,6 +1268,117 @@ async fn test_oauth_unlink_is_rate_limited_by_the_totp_budgets() {
         "a 429 must advertise Retry-After"
     );
     assert_eq!(count_oauth_links(&app, user_id).await, 1);
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_is_rate_limited_by_the_ip_budget() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
+        return;
+    };
+    let (user_id, password, session) = unlink_fixture(&app).await;
+
+    let ip = dynamic_ip();
+    let totp = &app.state.config.totp;
+    for _ in 0..totp.rate_limit_ip_max_attempts {
+        app.state
+            .rate_limiter
+            .check_totp_ip_limit(&ip, totp)
+            .await
+            .expect("the IP budget admits its configured attempts");
+    }
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "password": password }),
+            &session,
+            &ip,
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.json()["code"], "TOTP_RATE_LIMIT_EXCEEDED");
+    assert!(
+        resp.header("retry-after").is_some(),
+        "a 429 must advertise Retry-After"
+    );
+    assert_eq!(count_oauth_links(&app, user_id).await, 1);
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_by_totp_code_burns_the_code() {
+    let _guard = DB_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let test_email = dynamic_email();
+
+    let Some((app, user_id, secret)) = setup_totp_oauth_app(&server, &test_email).await else {
+        return;
+    };
+
+    // A usable password keeps the last-factor guard satisfied once the provider is gone.
+    let password = dynamic_password();
+    let password_hash = metal_auth::crypto::hash_password(&password, &app.state.config.auth)
+        .expect("hash the fixture password");
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        .bind(&password_hash)
+        .bind(user_id)
+        .execute(app.pool())
+        .await
+        .expect("seed a usable password");
+    sqlx::query(
+        "INSERT INTO oauth_accounts (user_id, provider_id, provider_user_id, email) \
+         VALUES ($1, 'google', $2, $3)",
+    )
+    .bind(user_id)
+    .bind(format!("google-totp-unlink-{}", Uuid::new_v4()))
+    .bind(&test_email)
+    .execute(app.pool())
+    .await
+    .expect("link a google identity");
+
+    let (session_row, raw) = app
+        .state
+        .session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .expect("create a cookie session");
+    let session = Session {
+        sid: raw,
+        csrf: session_row.csrf_token.expect("csrf token"),
+    };
+
+    let code = totp_code(&secret);
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "totp_code": code }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::OK, "body: {}", resp.body_str);
+    assert_eq!(count_oauth_links(&app, user_id).await, 0);
+
+    // The code is single-use: a replay cannot remove anything else.
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "totp_code": code }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.json()["code"], "TOTP_CODE_REPLAYED");
 }
 
 #[tokio::test]

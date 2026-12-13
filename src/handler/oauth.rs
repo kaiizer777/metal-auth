@@ -18,7 +18,10 @@ use crate::{
         PeerAddr,
         auth::{json_rejection_response, service_error_response},
         client_ip, resolve_client_ip,
-        totp::{FreshProofRequest, charge_totp_proof_budgets, verify_fresh_proof},
+        totp::{
+            FreshProofRequest, VerifiedProof, charge_totp_proof_budgets,
+            ensure_password_proof_current, verify_fresh_proof,
+        },
     },
     middleware::{AuthUser, csrf_middleware, require_auth},
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
@@ -586,7 +589,11 @@ pub async fn link_account(
 /// Unlinks an external identity, preventing lockout if no password remains. Requires a
 /// fresh-auth proof (the current password or a live TOTP code) and charges the shared
 /// `totp:ip`/`totp:user` budgets, so a stolen session cookie alone cannot remove a sign-in
-/// method. The proof is checked before the service's last-factor guard runs.
+/// method. The proof is checked before the service's last-factor guard runs, and a password
+/// proof is re-checked against the live credential under the `users` row lock so a reset
+/// that committed while Argon2 ran cannot authorise the unlink. The residual window is the
+/// gap between that check and the service's own row lock: closing it needs the verified PHC
+/// threaded into `OAuthService::unlink_account`, which is outside this handler boundary.
 pub async fn unlink_account(
     State(state): State<AppState>,
     AuthUser { user_id, .. }: AuthUser,
@@ -612,7 +619,13 @@ pub async fn unlink_account(
     if let Err(response) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
         return *response;
     }
-    if let Err(error) = verify_fresh_proof(&state, user_id, &proof, &client_ip).await {
+    let verified = match verify_fresh_proof(&state, user_id, &proof, &client_ip).await {
+        Ok(verified) => verified,
+        Err(error) => return service_error_response(error),
+    };
+    if let VerifiedProof::Password(verified_hash) = &verified
+        && let Err(error) = ensure_password_proof_current(&state, user_id, verified_hash).await
+    {
         return service_error_response(error);
     }
 

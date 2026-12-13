@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
+    config::AppConfig,
     db::{StoreTx, models::is_unusable_password_hash},
     error::AppError,
     handler::{
@@ -154,6 +155,15 @@ pub(crate) async fn charge_totp_proof_budgets(
     Ok(())
 }
 
+/// A fresh proof that verified, carrying the PHC string Argon2 accepted for a password.
+///
+/// The PHC string is a credential snapshot: it stays inside the proof plumbing, is never
+/// logged, and is compared constant-time against the row a mutation later locks.
+pub(crate) enum VerifiedProof {
+    Password(String),
+    TotpCode,
+}
+
 /// Verify a fresh proof: the current password or a live TOTP code.
 ///
 /// The code branch burns the code through [`crate::totp::service::TotpService::verify_totp`],
@@ -165,44 +175,71 @@ pub(crate) async fn verify_fresh_proof(
     user_id: Uuid,
     proof: &FreshAuthProof,
     client_ip: &str,
-) -> Result<(), AppError> {
+) -> Result<VerifiedProof, AppError> {
     match proof {
-        FreshAuthProof::Password(password) => verify_password_proof(state, user_id, password).await,
+        FreshAuthProof::Password(password) => verify_password_proof(state, user_id, password)
+            .await
+            .map(VerifiedProof::Password),
         FreshAuthProof::TotpCode(code) => {
             state
                 .totp_service
                 .verify_totp(user_id, code, client_ip)
-                .await
+                .await?;
+            Ok(VerifiedProof::TotpCode)
         }
     }
 }
 
+/// A parseable PHC string carrying the configured Argon2id cost.
+///
+/// Spent when the stored hash is absent or an `$unusable$` sentinel, so such a failure pays
+/// the same Argon2 work as a wrong password instead of returning early on a timing oracle
+/// for "this account has a usable password". The salt and tag are fixed filler: the result
+/// is discarded, only the cost matters.
+fn dummy_password_hash(config: &AppConfig) -> String {
+    format!(
+        "$argon2id$v=19$m={},t={},p={}$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        config.argon2_m_cost, config.argon2_t_cost, config.argon2_p_cost
+    )
+}
+
+/// Verify the password and return the PHC string that was accepted.
 async fn verify_password_proof(
     state: &AppState,
     user_id: Uuid,
     password: &str,
-) -> Result<(), AppError> {
-    let password_hash = state
+) -> Result<String, AppError> {
+    let stored = state
         .store()
         .users()
         .get_user_by_id(user_id)
         .await?
-        .map(|user| user.password_hash)
-        .filter(|hash| !is_unusable_password_hash(hash))
-        .ok_or(AppError::InvalidCredentials)?;
+        .map(|user| user.password_hash);
+
+    let (password_hash, usable) = match stored {
+        Some(hash) if !is_unusable_password_hash(&hash) => (hash, true),
+        _ => (dummy_password_hash(&state.config.auth), false),
+    };
 
     let password = password.to_owned();
-    let verified = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         crate::crypto::verify_password(&password, &password_hash)
+            .map(|verified| (verified, password_hash))
     })
     .await
     .map_err(|err| {
         tracing::error!(error = %err, "password verification task failed");
         AppError::Internal
-    })??;
+    })?;
 
-    if verified {
-        Ok(())
+    let (verified, verified_hash) = match outcome {
+        Ok(pair) => pair,
+        Err(err) if usable => return Err(err),
+        Err(_) => return Err(AppError::InvalidCredentials),
+    };
+
+    if usable && verified {
+        Ok(verified_hash)
     } else {
         Err(AppError::InvalidCredentials)
     }
@@ -211,10 +248,12 @@ async fn verify_password_proof(
 /// `POST /auth/totp/enroll`
 ///
 /// Rotates the pending secret and returns the QR URI plus the backup codes once.
-/// Requires a fresh-auth proof: the current password or a live TOTP code. A missing,
-/// blank, or ambiguous proof is a 400 `VALIDATION_ERROR` before any budget is spent.
-/// Refuses unverified emails and an already enabled secret. Rate-limited like every other
-/// TOTP route: enrollment spends ten Argon2id hashes on the shared blocking pool, so an
+/// Requires the current account password. A TOTP code cannot authorise enrolment: with no
+/// enabled factor there is none to verify, and an enabled one refuses re-enrolment, so the
+/// code branch is rejected as a 400 `VALIDATION_ERROR` before any budget is spent rather
+/// than burning a code on a dead path. A missing, blank, or ambiguous proof is rejected the
+/// same way. Refuses unverified emails and an already enabled secret. Rate-limited like every
+/// other TOTP route: enrollment spends ten Argon2id hashes on the shared blocking pool, so an
 /// unthrottled reroll loop is a CPU-exhaustion vector for the whole instance. Its own
 /// `totp:enroll:*` keys keep that throttle off the budget code verification needs.
 pub async fn totp_enroll(
@@ -233,6 +272,11 @@ pub async fn totp_enroll(
         Ok(proof) => proof,
         Err(error) => return service_error_response(error),
     };
+    if matches!(&proof, FreshAuthProof::TotpCode(_)) {
+        return service_error_response(AppError::ValidationError(
+            "totp_code cannot authorise enrolment; provide the account password".into(),
+        ));
+    }
 
     let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     let user_agent = user_agent(&headers);
@@ -752,17 +796,59 @@ async fn ensure_credential_matches(
         .users()
         .get_password_hash_locked(user_id)
         .await?;
-    let matches = match current {
-        Some(ref stored) if stored.len() == snapshot.len() => {
-            stored.as_bytes().ct_eq(snapshot.as_bytes()).into()
-        }
-        _ => false,
-    };
-    if matches {
+    if credential_matches(current.as_deref(), snapshot) {
         Ok(())
     } else {
         Err(AppError::TwoFactorTokenInvalid)
     }
+}
+
+/// Constant-time comparison of a stored PHC string with the one Argon2 accepted.
+///
+/// The length guard keeps the constant-time compare from being the only distinction: a
+/// different-length value is rejected without reaching `ct_eq`, exactly as
+/// `create_session_in` does it.
+fn credential_matches(stored: Option<&str>, expected: &str) -> bool {
+    match stored {
+        Some(stored) if stored.len() == expected.len() => {
+            stored.as_bytes().ct_eq(expected.as_bytes()).into()
+        }
+        _ => false,
+    }
+}
+
+/// Re-check a verified password proof under the `users` row lock before a mutation.
+///
+/// The parity target is `disable_totp`, which compares the verified PHC inside the very
+/// transaction that mutates. `OAuthService::unlink_account` owns that transaction and its
+/// signature is fixed by direct callers, so the handler cannot hand it the PHC. This is the
+/// strongest check the handler boundary allows: taking the lock waits out an in-flight
+/// reset and rejects a credential superseded while Argon2 ran. The residual window is the
+/// gap between this commit and unlink acquiring the row lock.
+pub(crate) async fn ensure_password_proof_current(
+    state: &AppState,
+    user_id: Uuid,
+    verified_hash: &str,
+) -> Result<(), AppError> {
+    let store = state.store().clone();
+    let verified_hash = verified_hash.to_owned();
+    crate::db::with_write_conflict_retry(|| {
+        let store = store.clone();
+        let verified_hash = verified_hash.clone();
+        async move {
+            let mut transaction = store.begin().await?;
+            let current = transaction
+                .users()
+                .get_password_hash_locked(user_id)
+                .await?;
+            if !credential_matches(current.as_deref(), &verified_hash) {
+                let _ = transaction.rollback().await;
+                return Err(AppError::InvalidCredentials);
+            }
+            transaction.commit().await
+        }
+    })
+    .await
 }
 
 /// Which factor redeemed the challenge, and therefore which audit event fires.

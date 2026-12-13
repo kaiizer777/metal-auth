@@ -144,6 +144,9 @@ impl TotpService {
         _ip: &str,
     ) -> Result<(), AppError> {
         let mut transaction = self.store.begin().await?;
+        // Same order as a login check: the per-user lock first, then one database clock
+        // read, so the code check and the tombstone insert sit in one serialized section.
+        transaction.lock_totp_user(user_id).await?;
         let reference = transaction.now().await?;
         if let Err(error) = self
             .confirm_enrollment_at(&mut *transaction, user_id, code, reference)
@@ -180,7 +183,23 @@ impl TotpService {
 
         let encrypted_secret = record.encrypted_secret;
         let secret = self.decrypt_totp_secret(&encrypted_secret)?;
-        verify_totp_code_at(secret.as_ref(), code, totp_counter_at(reference))?;
+        let step = verify_totp_code_at(secret.as_ref(), code, totp_counter_at(reference))?;
+
+        // Burn the enrolment code in the same transaction as the activation: it is a
+        // second-factor proof, and without a tombstone it still passes at login inside its
+        // ±1-step window. `Ok(false)` means the accepted step's window already passed.
+        let replay_hash = compute_code_replay_hash(code);
+        let window_end = code_window_end(step).ok_or(AppError::TotpCodeInvalid)?;
+        let prune_age_secs = i64::try_from(self.config.totp.used_code_prune_age_secs)
+            .map_err(|_| AppError::Internal)?;
+        let prune_cutoff = reference - Duration::seconds(prune_age_secs);
+        let inserted = transaction
+            .totp()
+            .record_used_code_guarded(user_id, &replay_hash, reference, window_end, prune_cutoff)
+            .await?;
+        if !inserted {
+            return Err(AppError::TotpCodeInvalid);
+        }
 
         self.activate_pending_secret(transaction, user_id, &encrypted_secret)
             .await
@@ -1219,6 +1238,27 @@ mod tests {
                 .confirm_enrollment(user_id, &code, "127.0.0.1")
                 .await,
             Err(AppError::TotpAlreadyEnabled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirm_burns_the_enrolment_code() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let user_id = create_user(&ctx, true, &fixture_password()).await;
+        let response = ctx.service.enroll_totp(user_id).await.expect("enroll");
+        let code = current_code(&response.secret_base32);
+
+        ctx.service
+            .confirm_enrollment(user_id, &code, "127.0.0.1")
+            .await
+            .expect("confirm");
+
+        assert_eq!(count_used_code(&ctx.pool, user_id, &code).await, 1);
+        assert!(matches!(
+            ctx.service.verify_totp(user_id, &code, "ip").await,
+            Err(AppError::TotpCodeReplayed)
         ));
     }
 

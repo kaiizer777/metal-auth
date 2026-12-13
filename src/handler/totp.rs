@@ -76,26 +76,26 @@ impl std::fmt::Debug for TwoFactorChallengeRequest {
     }
 }
 
-/// `DELETE /auth/totp` body: exactly one fresh-auth proof.
+/// Body of every identity-changing TOTP or OAuth route: exactly one fresh-auth proof.
 #[derive(Deserialize)]
-pub struct DisableTotpRequest {
+pub struct FreshProofRequest {
     pub password: Option<String>,
     pub totp_code: Option<String>,
 }
 
 // Manual `Debug`: both fields carry a live credential.
-impl std::fmt::Debug for DisableTotpRequest {
+impl std::fmt::Debug for FreshProofRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DisableTotpRequest")
+        f.debug_struct("FreshProofRequest")
             .field("password", &self.password.as_ref().map(|_| "[redacted]"))
             .field("totp_code", &self.totp_code.as_ref().map(|_| "[redacted]"))
             .finish()
     }
 }
 
-impl DisableTotpRequest {
+impl FreshProofRequest {
     /// Reject an absent, blank, or ambiguous proof before any rate-limit budget is spent.
-    fn into_proof(self) -> Result<FreshAuthProof, AppError> {
+    pub(crate) fn into_proof(self) -> Result<FreshAuthProof, AppError> {
         match (self.password, self.totp_code) {
             (Some(password), None) if !password.is_empty() => {
                 Ok(FreshAuthProof::Password(password))
@@ -106,6 +106,50 @@ impl DisableTotpRequest {
             )),
         }
     }
+}
+
+/// Audit label for the factor that authorised a fresh proof.
+fn proof_method(proof: &FreshAuthProof) -> &'static str {
+    match proof {
+        FreshAuthProof::Password(_) => "password",
+        FreshAuthProof::TotpCode(_) => "totp_code",
+    }
+}
+
+/// Charge `totp:ip` then `totp:user` for a fresh proof.
+///
+/// Shared by the routes that act on the whole account (disable, OAuth unlink); enrollment
+/// keeps its own `totp:enroll:*` budgets. Returns the ready 429 response on rejection.
+pub(crate) async fn charge_totp_proof_budgets(
+    state: &AppState,
+    user_id: Uuid,
+    client_ip: &str,
+) -> Result<(), Box<Response>> {
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_ip_limit(client_ip, &state.config.totp)
+        .await
+    {
+        return Err(Box::new(totp_rate_limit_exceeded(
+            client_ip,
+            TOTP_KEY_PREFIX,
+            "ip",
+            rejection,
+        )));
+    }
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_user_limit(user_id, &state.config.totp)
+        .await
+    {
+        return Err(Box::new(totp_rate_limit_exceeded(
+            client_ip,
+            TOTP_KEY_PREFIX,
+            "user",
+            rejection,
+        )));
+    }
+    Ok(())
 }
 
 /// `POST /auth/totp/enroll`
@@ -262,7 +306,7 @@ pub async fn totp_disable(
     auth_user: AuthUser,
     headers: HeaderMap,
     peer: PeerAddr,
-    body: Result<Json<DisableTotpRequest>, JsonRejection>,
+    body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
         Ok(body) => body,
@@ -273,26 +317,12 @@ pub async fn totp_disable(
         Ok(proof) => proof,
         Err(error) => return service_error_response(error),
     };
-    let proof_method = match &proof {
-        FreshAuthProof::Password(_) => "password",
-        FreshAuthProof::TotpCode(_) => "totp_code",
-    };
+    let proof_method = proof_method(&proof);
 
     let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
 
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_ip_limit(&client_ip, &state.config.totp)
-        .await
-    {
-        return totp_rate_limit_exceeded(&client_ip, TOTP_KEY_PREFIX, "ip", rejection);
-    }
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_user_limit(auth_user.user_id, &state.config.totp)
-        .await
-    {
-        return totp_rate_limit_exceeded(&client_ip, TOTP_KEY_PREFIX, "user", rejection);
+    if let Err(response) = charge_totp_proof_budgets(&state, auth_user.user_id, &client_ip).await {
+        return *response;
     }
 
     match state

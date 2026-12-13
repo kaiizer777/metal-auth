@@ -67,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transaction state inconsistent for the next request on the same client. The budget therefore
   bounds the caller's wait, not the server's execution: any write that trips it, commit included,
   is reported as unavailable even though the server may already have applied it.
+- **Breaking:** OAuth initiation is POST-only. `GET /oauth/{provider}` and
+  `GET /oauth/{provider}/link` are removed; login initiation is `POST /oauth/{provider}`
+  (public, session-bound CSRF), link initiation is `POST /oauth/{provider}/link/initiate`
+  (authenticated, session-bound CSRF), and `POST /oauth/{provider}/link` still completes
+  linking.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

@@ -1181,6 +1181,12 @@ async fn test_oauth_unlink_rejects_a_password_superseded_while_the_proof_ran() {
         .fetch_one(&mut *reset)
         .await
         .expect("lock the user row");
+    // The reset connection holds the row lock, so its pid is the blocker the unlink
+    // request must wait on.
+    let reset_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reset)
+        .await
+        .expect("reset backend pid readable");
     let new_hash = metal_auth::crypto::hash_password(&dynamic_password(), &app.state.config.auth)
         .expect("hash the replacement password");
     sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
@@ -1200,19 +1206,38 @@ async fn test_oauth_unlink_rejects_a_password_superseded_while_the_proof_ran() {
     ));
     let commit_reset = async {
         // Release the row only once the unlink request is queued behind it, so the handler
-        // cannot slip between the proof and the mutation.
-        for _ in 0..600 {
+        // cannot slip between the proof and the mutation. Fail if the waiter never appears
+        // instead of committing and passing by accident.
+        //
+        // The waiter is identified by its lock footprint, not by pg_stat_activity.query:
+        // while the locked credential read waits for the reset transaction it holds a tuple
+        // lock on users and waits on that transaction's xid, but Postgres does not expose the
+        // in-flight statement text for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
             let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                "SELECT COUNT(*) FROM pg_locks blocked \
+                 JOIN pg_stat_activity activity ON activity.pid = blocked.pid \
+                 WHERE NOT blocked.granted AND blocked.locktype = 'transactionid' \
+                 AND activity.wait_event_type = 'Lock' \
+                 AND $1 = ANY (pg_blocking_pids(blocked.pid)) \
+                 AND EXISTS ( \
+                     SELECT 1 FROM pg_locks held \
+                     WHERE held.pid = blocked.pid AND held.granted \
+                     AND held.locktype = 'tuple' AND held.relation = 'users'::regclass \
+                 )",
             )
+            .bind(reset_pid)
             .fetch_one(&mut *reset)
             .await
             .expect("inspect lock waits");
             if waiting > 0 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if std::time::Instant::now() > deadline {
+                panic!("unlink never waited on the user-row lock before the proof recheck");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         reset.commit().await.expect("commit the staged reset");
     };

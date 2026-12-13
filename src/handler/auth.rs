@@ -1038,9 +1038,8 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "postgres")]
     async fn logout_handler_propagates_revocation_error() {
-        let state = create_test_state_with_url(Some(
-            "postgres://postgres:postgres@127.0.0.1:1/postgres",
-        ));
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
 
         let mut headers = HeaderMap::new();
         headers.insert(

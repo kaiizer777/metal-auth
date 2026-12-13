@@ -600,7 +600,20 @@ async fn charge_key_locked(
                 }
                 match insert_new_window(db, key, &eval).await? {
                     NewWindowInsert::Inserted(generation) => {
-                        increment_capacity(db).await?;
+                        if let Err(err) = increment_capacity(db).await {
+                            // Do not leave a row the counter does not know
+                            // about; best-effort fenced cleanup.
+                            if let Err(cleanup) = coll
+                                .delete_one(doc! { "_id": key, "version": generation })
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %cleanup,
+                                    "failed to remove an uncounted rate window after a counter error"
+                                );
+                            }
+                            return Err(err);
+                        }
                         return Ok(DualCharge::Admitted(DualChargeReceipt {
                             pre_charge: None,
                             post_version: generation,
@@ -673,6 +686,15 @@ async fn persist_rejection_lockout(
     Ok(())
 }
 
+async fn rollback_first_charge_logged(db: &Database, key: &str, receipt: &DualChargeReceipt) {
+    if let Err(err) = rollback_charge(db, key, receipt).await {
+        tracing::warn!(
+            error = %err,
+            "dual admission rollback failed; the rejected charge may persist until expiry"
+        );
+    }
+}
+
 pub async fn record_rate_hits_dual(
     db: &Database,
     clock: &SharedTestClock,
@@ -719,10 +741,8 @@ pub async fn record_rate_hits_dual(
             let count = capacity_count(db).await?;
             let to_evict = (count + needed - cap).max(0);
             if to_evict > 0 {
-                let available = i64::try_from(
-                    count_evictable_windows(db, &excluded_keys).await?,
-                )
-                .unwrap_or(i64::MAX);
+                let available = i64::try_from(count_evictable_windows(db, &excluded_keys).await?)
+                    .unwrap_or(i64::MAX);
                 if available < to_evict {
                     // Attribute the refusal exactly like the old claim order:
                     // the second key loses only when the first alone would fit.
@@ -757,9 +777,9 @@ pub async fn record_rate_hits_dual(
             evict_to_capacity(db, max_entries, &excluded_keys).await?;
             return Ok(DualRateHitOutcome::Admitted);
         }
-        match charge_key_locked(db, clock, second_key, second).await? {
-            DualCharge::Admitted(_) => {}
-            DualCharge::Rejected(rejection) => {
+        match charge_key_locked(db, clock, second_key, second).await {
+            Ok(DualCharge::Admitted(_)) => {}
+            Ok(DualCharge::Rejected(rejection)) => {
                 // Version-fenced rollback: a concurrent writer that already
                 // bumped the row keeps its charge, so this never erases
                 // another replica's hit or lockout. If the rollback itself
@@ -768,13 +788,14 @@ pub async fn record_rate_hits_dual(
                 // residual is accepted (closing it needs a transaction or a
                 // pending-state protocol, both ruled out). Log it, never
                 // discard it silently.
-                if let Err(err) = rollback_charge(db, first_key, &first_receipt).await {
-                    tracing::warn!(
-                        error = %err,
-                        "dual admission rollback failed; the rejected charge may persist until expiry"
-                    );
-                }
+                rollback_first_charge_logged(db, first_key, &first_receipt).await;
                 return Ok(DualRateHitOutcome::SecondRejected(rejection));
+            }
+            Err(err) => {
+                // The second charge failed at the store level: compensate the
+                // first charge exactly as for a rejection, then surface it.
+                rollback_first_charge_logged(db, first_key, &first_receipt).await;
+                return Err(err);
             }
         }
         evict_to_capacity(db, max_entries, &excluded_keys).await?;
@@ -914,11 +935,11 @@ async fn admit_new_key_locked(
             return Ok(RateHitOutcome::CapacityExhausted);
         }
         let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
-        loop {
-            if capacity_count(db).await? < cap {
-                break;
-            }
-            if !evict_one_window(db, &[key]).await? {
+        let count = capacity_count(db).await?;
+        if count + 1 > cap {
+            let available =
+                i64::try_from(count_evictable_windows(db, &[key]).await?).unwrap_or(i64::MAX);
+            if available < count + 1 - cap {
                 return Ok(RateHitOutcome::CapacityExhausted);
             }
         }
@@ -928,6 +949,9 @@ async fn admit_new_key_locked(
         match insert_new_window(db, key, &eval).await? {
             NewWindowInsert::Inserted(_) => {
                 increment_capacity(db).await?;
+                // Evict only after the replacement exists, so a failed insert
+                // can never leave an evicted victim with no replacement.
+                evict_to_capacity(db, max_entries, &[key]).await?;
                 return Ok(eval_outcome);
             }
             NewWindowInsert::Duplicate => {}

@@ -738,10 +738,28 @@ impl TotpService {
             .map_err(|_| AppError::Internal)?;
         let expires_at = Utc::now() + Duration::seconds(ttl_seconds);
 
-        self.store
-            .totp()
-            .create_two_factor_token(user_id, &token_hash, credential_hash, expires_at)
-            .await?;
+        // One live challenge per user: a re-mint revokes the prior one, or an old token
+        // stays redeemable after a newer login. The per-user lock serializes mints, and
+        // the delete and insert share one transaction so a failure leaves the prior token
+        // intact. Mongo replica-set conflicts retry the whole body.
+        let store = self.store.clone();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                transaction.lock_totp_user(user_id).await?;
+                transaction
+                    .totp()
+                    .delete_two_factor_tokens_for_user(user_id)
+                    .await?;
+                transaction
+                    .totp()
+                    .create_two_factor_token(user_id, &token_hash, credential_hash, expires_at)
+                    .await?;
+                transaction.commit().await
+            }
+        })
+        .await?;
 
         Ok(raw_token)
     }
@@ -2285,6 +2303,39 @@ mod tests {
             ctx.service.validate_two_factor_token(&token).await,
             Err(AppError::TwoFactorTokenInvalid)
         ));
+    }
+
+    #[tokio::test]
+    async fn minting_a_challenge_revokes_the_previous_one() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let user_id = create_user(&ctx, true, &fixture_password()).await;
+        let credential = credential_hash(&ctx, user_id).await;
+
+        let first = ctx
+            .service
+            .generate_two_factor_token(user_id, &credential)
+            .await
+            .expect("first mint");
+        let second = ctx
+            .service
+            .generate_two_factor_token(user_id, &credential)
+            .await
+            .expect("second mint");
+
+        assert_eq!(count_rows(&ctx.pool, "two_factor_tokens", user_id).await, 1);
+        assert!(matches!(
+            ctx.service.validate_two_factor_token(&first).await,
+            Err(AppError::TwoFactorTokenInvalid)
+        ));
+        assert_eq!(
+            ctx.service
+                .validate_two_factor_token(&second)
+                .await
+                .expect("the latest challenge validates"),
+            user_id
+        );
     }
 
     #[tokio::test]

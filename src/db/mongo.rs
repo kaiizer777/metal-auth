@@ -2295,14 +2295,31 @@ impl StoreTx for MongoTx {
         self
     }
 
-    async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
+    async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
-        // No Mongo equivalent of an advisory lock: replica-set transaction
-        // conflicts surface at commit and the caller retries. The
-        // standalone opt-in has no serialization.
-        Ok(())
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            let coll = db.collection::<bson::Document>(indexes::USERS_COLLECTION);
+            let filter = doc! { "_id": bson::Uuid::from(user_id) };
+            // Bump the user fence: concurrent mints write this document, so one
+            // aborts with a retryable write conflict instead of both committing.
+            let update = doc! { "$inc": { "version": 1 } };
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    coll.update_one(filter, update).session(&mut *guard).await
+                }
+                // Standalone pseudo-transaction: the bump is atomic but not held,
+                // so it cannot serialize the rest of the body.
+                None => coll.update_one(filter, update).await,
+            }
+            .map_err(AppError::from)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn now(&mut self) -> Result<DateTime<Utc>, AppError> {
@@ -2442,6 +2459,35 @@ mod tests {
                 err.message
             ),
             other => panic!("expected the transaction budget to elapse, got {other:?}"),
+        }
+
+        drop(listener);
+    }
+
+    // The lock must reach the database: a no-op would return Ok before the budget.
+    #[tokio::test]
+    async fn lock_totp_user_issues_a_fenced_write() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("silent listener");
+        let url = format!(
+            "mongodb://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let client = Client::with_uri_str(&url).await.expect("lazy client");
+        let driver_session = client.start_session().await.expect("lazy session");
+        let mut tx = MongoTx {
+            db: client.database("test_db"),
+            session: Some(Arc::new(Mutex::new(driver_session))),
+            active: Arc::new(AtomicBool::new(true)),
+            operation_budget: Duration::from_millis(5),
+        };
+
+        match tx.lock_totp_user(Uuid::new_v4()).await {
+            Err(AppError::DatabaseUnavailable(err)) => assert!(
+                err.message.contains("5ms budget"),
+                "lock must use the transaction budget, got: {}",
+                err.message
+            ),
+            other => panic!("expected the lock write to reach the driver, got {other:?}"),
         }
 
         drop(listener);

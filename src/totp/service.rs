@@ -758,9 +758,11 @@ impl TotpService {
         let expires_at = Utc::now() + Duration::seconds(ttl_seconds);
 
         // One live challenge per user: a re-mint revokes the prior one, or an old token
-        // stays redeemable after a newer login. The per-user lock serializes mints, and
-        // the delete and insert share one transaction so a failure leaves the prior token
-        // intact. Mongo replica-set conflicts retry the whole body.
+        // stays redeemable after a newer login. The per-user lock serializes mints on
+        // every transactional backend (SQL advisory lock; a fence bump on the Mongo user
+        // document), and the delete and insert share one transaction so a failure leaves
+        // the prior token intact. Retry covers transient write conflicts, not the
+        // non-transactional standalone opt-in.
         let store = self.store.clone();
         crate::db::with_write_conflict_retry(|| {
             let store = store.clone();

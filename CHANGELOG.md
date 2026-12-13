@@ -58,7 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   challenges in the same transaction, so a later login invalidates an earlier pending challenge
   (multi-tab and multi-device logins supersede each other, matching the reset flow). The
   enrolment-confirmation code is also burned on success, so it cannot be replayed at login inside
-  its acceptance window.
+  its acceptance window. On standalone (non-replica-set) MongoDB, minting fails closed with
+  `TransactionNotSupported` because the single-live revoke-and-mint needs one transaction; a
+  replica set is required for transactional TOTP flows on MongoDB.
 - **Breaking:** `TotpService::generate_two_factor_token` takes the credential that authorized the
   challenge, and each challenge is bound to a snapshot of it and rejected once that no longer
   matches. The accompanying migration deletes every existing challenge row before adding
@@ -90,13 +92,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /oauth/{provider}/link` are removed; login initiation is `POST /oauth/{provider}`
   (public, session-bound CSRF), link initiation is `POST /oauth/{provider}/link/initiate`
   (authenticated, session-bound CSRF), and `POST /oauth/{provider}/link` still completes
-  linking.
+  linking. For a login that completes in the callback (no second factor), the callback
+  refuses a login that would replace a different user's live
+  session (403, existing session untouched) and fails closed on session-lookup errors;
+  same-user, absent, and expired sessions are unchanged. A login that requires TOTP
+  returns a challenge first, and this guard does not run when the challenge is redeemed.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client
   disconnect.
+- **Breaking:** `AppState.pool`, `pool()`, and `db()` are removed, and
+  `with_configs_dispatcher_and_store` no longer takes a pool. Auth, session, TOTP, and OAuth
+  services are constructed with the `Arc<dyn DatabaseStore>` held by `AppState`, and MySQL and
+  MongoDB are now fully wired alongside PostgreSQL on all three backends. The Postgres
+  `new(pool, ...)` convenience constructors remain.
+- **Breaking:** `RateLimiter::with_config`/`with_config_and_capacity`, `OAuthStateManager::new`,
+  and `OAuthService::new`/`with_providers` now require an `Arc<dyn SharedStateStore>`, and their
+  check/record/reset/validate operations are async and return `Result`. `RateLimiter::new()`,
+  `remaining_window`, `entry_count`, the dual-cooldown helpers, and
+  `OAuthStateManager::is_consumed`/`mark_consumed` are removed. Rate limits and OAuth state are
+  now stored in the database on PostgreSQL, MySQL, and MongoDB, so single-use and budgets hold
+  across replicas; there is no in-memory production fallback, and a store error fails closed.
+  Upgrades must run the new shared-state migrations
+  (`migrations/20240101000009_create_shared_state.sql` on PostgreSQL,
+  `migrations/mysql/20240101000006_create_shared_state.sql` on MySQL; MongoDB uses
+  collections/indexes). The login account budget is now charged only after a failed credential
+  check.
 
 ### Fixed
+
+- The bare `routes()` router and hand-built handler state now enforce `RateLimitConfig` over the
+  shared store, and an invalid zero-window config is rejected at router build. Logout now
+  revokes the server-side session through the service and the HTTP handler on every mount; it is
+  idempotent for absent sessions, and store errors propagate.
 
 - A link callback whose initiating user no longer exists now returns 403 instead of a 500.
 - OAuth state that would render a cookie above the browser size budget is rejected with 400 instead

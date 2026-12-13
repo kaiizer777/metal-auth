@@ -109,6 +109,10 @@ pub(crate) async fn method_not_allowed() -> impl IntoResponse {
 
 /// Build the auth router for callers that hold only the auth service.
 ///
+/// Builds a rate limiter from `RateLimitConfig` over the shared store, so
+/// this bare router enforces the same limits as the hardened mount; an
+/// invalid (zero-window) enabled config is rejected at build.
+///
 /// Fails at startup when `config` has no usable TOTP key. This router has no session
 /// service and mounts no `/totp/verify` or `/totp/backup` route, so it cannot redeem a
 /// challenge: a TOTP-enabled login is refused here instead of answered with a token that
@@ -626,6 +630,10 @@ async fn issue_session_after_gate(
 ///
 /// Revokes the session server-side through the auth service and clears the
 /// session cookie. Unauthenticated requests stay 204 with no `Set-Cookie`.
+///
+/// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
+/// no CSRF middleware, so a cross-site POST can force a logout. The hardened
+/// mount wraps it in `csrf_middleware`; prefer that mount.
 pub async fn logout(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,

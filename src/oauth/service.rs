@@ -56,6 +56,8 @@ pub enum OAuthCallbackOutcome {
     Login(OAuthCallbackResult),
     /// Second factor outstanding: no session was issued. The challenge token is the same
     /// intermediate token the password path mints and `/auth/totp/*` redeems.
+    /// Never place `challenge_token` in a URL (Location, query, or fragment):
+    /// browser delivery uses a short-lived `HttpOnly` cookie instead.
     TwoFactorRequired {
         challenge_token: String,
         redirect_url: String,
@@ -164,6 +166,9 @@ impl OAuthService {
     /// second factor, so a service built without it could not enforce that gate.
     /// Callers upgrading from a three-argument form must pass one built from the same
     /// store and [`Config`].
+    ///
+    /// `shared_state_store` backs OAuth state validation (async, single-use)
+    /// across replicas; there is no in-memory fallback.
     pub fn new(
         store: Arc<dyn DatabaseStore>,
         config: Arc<Config>,
@@ -209,7 +214,8 @@ impl OAuthService {
 
     /// Constructs a service with custom/mock providers for testing.
     ///
-    /// Takes the same required `totp_service` as [`Self::new`].
+    /// Takes the same required `totp_service` as [`Self::new`], and the same
+    /// required `shared_state_store` backing OAuth state validation.
     pub fn with_providers(
         store: Arc<dyn DatabaseStore>,
         config: Arc<Config>,

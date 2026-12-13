@@ -298,6 +298,10 @@ pub fn extract_state_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Op
 }
 
 /// State manager bundling OAuth state configuration and helper methods.
+///
+/// Validation runs against the shared state store: it is async and claims
+/// the state row single-use, so a state value cannot be replayed across
+/// replicas sharing that store.
 #[derive(Clone)]
 pub struct OAuthStateManager {
     pub cookie_name: String,
@@ -321,6 +325,8 @@ impl std::fmt::Debug for OAuthStateManager {
 }
 
 impl OAuthStateManager {
+    /// Build a manager over `store`; validation claims state rows from it
+    /// single-use and fails closed when the claim cannot be confirmed.
     #[must_use]
     pub fn new(
         cfg: &crate::config::OAuthConfig,

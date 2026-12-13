@@ -267,14 +267,16 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
         .await
         .map_err(AppError::from)?;
 
-    // 10. rate_limit_windows: TTL index on expires_at (keyed by _id)
+    // 10. rate_limit_windows: plain expires_at index for eviction ordering.
+    // Deliberately NOT a TTL index: the capacity counter is only correct if
+    // every window deletion is performed by code that also decrements it, so
+    // expired rows are removed by admission/pruning, never by the TTL reaper.
     let window_indexes = vec![
         IndexModel::builder()
             .keys(doc! { "expires_at": 1 })
             .options(
                 IndexOptions::builder()
-                    .name("idx_rate_limit_windows_ttl".to_string())
-                    .expire_after(Duration::ZERO)
+                    .name("idx_rate_limit_windows_expires_at".to_string())
                     .build(),
             )
             .build(),

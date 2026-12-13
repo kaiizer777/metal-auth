@@ -2671,4 +2671,210 @@ mod mongo_contract_tests {
 
         fixture.teardown().await;
     }
+
+    // T3: admission is serialized through the capacity document, so a
+    // concurrent resync (prune) can never erase an in-flight claim and push
+    // the physical row count above the cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_concurrent_admission_and_resync_stays_exact() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!(
+                "skipping mongo_concurrent_admission_and_resync_stays_exact: MONGODB_URI not set"
+            );
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let window = Duration::from_secs(60);
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+
+        let seeds: Vec<String> = (0..4).map(|i| format!("resync_{suffix}_seed{i}")).collect();
+        for seed in &seeds {
+            shared.set_test_now(Some(at(0)));
+            let _ = shared
+                .record_rate_hit(seed, window, 5, None, 10)
+                .await
+                .expect("seed row");
+        }
+
+        let cap = 3_usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut pruners = Vec::new();
+        for _ in 0..2 {
+            let shared = shared.clone();
+            let stop = stop.clone();
+            pruners.push(tokio::spawn(async move {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    shared.prune_expired().await.expect("concurrent prune");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }));
+        }
+
+        let keys: Vec<String> = (0..16).map(|i| format!("resync_{suffix}_hit{i}")).collect();
+        shared.set_test_now(Some(at(0)));
+        let outcomes =
+            barrier_first_time_hits(shared.clone(), keys.clone(), window, 5, None, cap).await;
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for pruner in pruners {
+            pruner.await.expect("join pruner");
+        }
+
+        let physical = physical_window_count(&fixture.store).await;
+        assert!(
+            physical <= cap as u64,
+            "cap overshoot under concurrent resync: {physical} > {cap}"
+        );
+        assert_eq!(
+            capacity_counter_count(&fixture.store).await,
+            Some(physical as i64),
+            "counter must equal the physical count after the dust settles"
+        );
+        // Admission count is not bounded here: eviction-on-success can admit a
+        // new key by replacing an evicted one many times while the physical
+        // count stays at the cap. The cap and counter invariants above are the
+        // T3 proof.
+        assert!(
+            outcomes.iter().all(|o| matches!(
+                o,
+                RateHitOutcome::Admitted { .. } | RateHitOutcome::CapacityExhausted
+            )),
+            "first-time contenders only admit or hit capacity: {outcomes:?}"
+        );
+
+        for seed in &seeds {
+            shared.reset_rate_key(seed).await.expect("clear seed");
+        }
+        for key in &keys {
+            shared.reset_rate_key(key).await.expect("clear hit");
+        }
+        fixture.teardown().await;
+    }
+
+    // T4: the windows collection has no TTL index, and admission itself
+    // deletes an expired row and decrements the counter, so a new key is
+    // admitted at capacity instead of being falsely rejected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_expired_window_frees_slot_for_new_key() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_expired_window_frees_slot_for_new_key: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("expired_{suffix}_{name}");
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+
+        // No TTL index may exist on rate_limit_windows any more.
+        let windows = fixture.store.db().collection::<mongodb::bson::Document>(
+            metal_auth::db::mongo::indexes::RATE_LIMIT_WINDOWS_COLLECTION,
+        );
+        let mut cursor = windows.list_indexes().await.expect("list indexes");
+        while cursor.advance().await.expect("advance cursor") {
+            let model = cursor.deserialize_current().expect("deserialize index");
+            assert!(
+                model.options.and_then(|o| o.expire_after).is_none(),
+                "rate_limit_windows must not carry a TTL index"
+            );
+        }
+
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("short"), Duration::from_secs(10), 5, None, 10)
+                .await
+                .expect("seed short window"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        // Past expiry, at cap 1: the expired row is deleted and counted down
+        // by admission itself, so the new key fits.
+        shared.set_test_now(Some(at(11)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("new"), Duration::from_secs(60), 5, None, 1)
+                .await
+                .expect("new key at cap after expiry"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        shared.reset_rate_key(&key("new")).await.expect("clear new");
+        fixture.teardown().await;
+    }
+
+    // T6: a dual that cannot fit must not evict a victim on its way to the
+    // rejection. Eviction happens only after both charges admit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_failed_dual_preserves_victim_window() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_failed_dual_preserves_victim_window: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("victim_{suffix}_{name}");
+        let window = Duration::from_secs(60);
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let spec = RateHitSpec {
+            window,
+            max_attempts: 5,
+            cooldown: None,
+        };
+
+        // max_attempts 1: a second hit on the victim yields Exceeded only if
+        // its recorded attempt survived; an evicted key would insert anew.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("v"), window, 1, None, 10)
+                .await
+                .expect("seed victim"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        // Cap 1, one evictable victim, two new keys: only one slot can ever
+        // exist, so the dual must refuse without evicting the victim.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hits_dual(&key("a"), spec, &key("b"), spec, 1)
+                .await
+                .expect("dual cannot fit"),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        shared.set_test_now(Some(at(0)));
+        assert!(
+            matches!(
+                shared
+                    .record_rate_hit(&key("v"), window, 1, None, 10)
+                    .await
+                    .expect("victim after failed dual"),
+                RateHitOutcome::Exceeded { .. }
+            ),
+            "the victim must keep its budget after a rejected dual"
+        );
+
+        shared
+            .reset_rate_key(&key("v"))
+            .await
+            .expect("clear victim");
+        fixture.teardown().await;
+    }
 }

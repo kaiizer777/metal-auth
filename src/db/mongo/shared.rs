@@ -51,14 +51,21 @@ impl std::fmt::Debug for RateLimitWindowDoc {
     }
 }
 
-/// Atomic slot counter for `rate_limit_windows` admission; rows plus
-/// in-flight claims cannot exceed the cap a claim was granted against.
+/// Capacity document for `rate_limit_windows` admission. It is both the
+/// authoritative row count and the admission mutex: a caller owns admission
+/// while `owner` is set and `locked_until` is in the future. Serializing
+/// admission here makes the cap exact: no caller can claim a slot that a
+/// concurrent prune is about to erase, and no eviction can race a claim.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityCounterDoc {
     #[serde(rename = "_id")]
     pub id: String,
     pub count: i64,
     pub version: i64,
+    #[serde(default)]
+    pub locked_until: Option<BsonDateTime>,
+    #[serde(default)]
+    pub owner: Option<i64>,
 }
 
 /// Single-use OAuth state claim document.
@@ -82,6 +89,11 @@ impl std::fmt::Debug for ConsumedOAuthStateDoc {
 
 const MAX_WRITE_ATTEMPTS: u32 = 5;
 const CAPACITY_COUNTER_ID: &str = "capacity";
+// Admission mutex on the capacity document. A crashed holder is recovered by
+// lease expiry; the count it left behind is repaired by the prune resync.
+const ADMISSION_LOCK_LEASE: Duration = Duration::from_secs(30);
+const ADMISSION_LOCK_RETRY: Duration = Duration::from_millis(5);
+const ADMISSION_LOCK_ATTEMPTS: u32 = 2_000;
 
 fn stored_state_error() -> AppError {
     AppError::Database(DbError::new("invalid stored shared state"))
@@ -188,6 +200,8 @@ async fn ensure_capacity_counter(db: &Database) -> Result<(), AppError> {
         id: CAPACITY_COUNTER_ID.to_owned(),
         count: i64::try_from(seed).unwrap_or(i64::MAX),
         version: 0,
+        locked_until: None,
+        owner: None,
     };
     match coll.insert_one(&counter).await {
         Ok(_) => Ok(()),
@@ -196,32 +210,77 @@ async fn ensure_capacity_counter(db: &Database) -> Result<(), AppError> {
     }
 }
 
-async fn claim_capacity_slot(db: &Database, max_entries: usize) -> Result<bool, AppError> {
-    if max_entries == 0 {
-        return Ok(false);
-    }
+async fn acquire_admission_lock(db: &Database) -> Result<i64, AppError> {
     ensure_capacity_counter(db).await?;
-    let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
     let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    let owner = new_generation();
     let options = FindOneAndUpdateOptions::builder()
         .return_document(ReturnDocument::After)
         .build();
-    let claimed = coll
-        .find_one_and_update(
-            doc! { "_id": CAPACITY_COUNTER_ID, "count": { "$lt": cap } },
-            doc! { "$inc": { "count": 1, "version": 1 } },
-        )
-        .with_options(options)
-        .await
-        .map_err(AppError::from)?;
-    Ok(claimed.is_some())
+    for _ in 0..ADMISSION_LOCK_ATTEMPTS {
+        // Real time, not the rate-window test clock: the lease must expire
+        // for a crashed holder even when a test freezes evaluation time.
+        let now = Utc::now();
+        let now_bson = BsonDateTime::from_chrono(now);
+        let lease = BsonDateTime::from_chrono(
+            now + chrono::Duration::seconds(
+                i64::try_from(ADMISSION_LOCK_LEASE.as_secs()).unwrap_or(i64::MAX),
+            ),
+        );
+        let acquired = coll
+            .find_one_and_update(
+                doc! {
+                    "_id": CAPACITY_COUNTER_ID,
+                    "$or": [
+                        { "locked_until": { "$eq": bson::Bson::Null } },
+                        { "locked_until": { "$lte": now_bson } },
+                    ],
+                },
+                doc! {
+                    "$set": { "locked_until": lease, "owner": owner },
+                    "$inc": { "version": 1 },
+                },
+            )
+            .with_options(options.clone())
+            .await
+            .map_err(AppError::from)?;
+        if acquired.is_some() {
+            return Ok(owner);
+        }
+        tokio::time::sleep(ADMISSION_LOCK_RETRY).await;
+    }
+    Err(contention_error())
 }
 
-async fn release_capacity_slot(db: &Database) -> Result<(), AppError> {
+async fn release_admission_lock(db: &Database, owner: i64) -> Result<(), AppError> {
     let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
     coll.update_one(
-        doc! { "_id": CAPACITY_COUNTER_ID, "count": { "$gt": 0 } },
-        doc! { "$inc": { "count": -1, "version": 1 } },
+        doc! { "_id": CAPACITY_COUNTER_ID, "owner": owner },
+        doc! {
+            "$set": { "locked_until": bson::Bson::Null, "owner": bson::Bson::Null },
+            "$inc": { "version": 1 },
+        },
+    )
+    .await
+    .map_err(AppError::from)?;
+    Ok(())
+}
+
+async fn capacity_count(db: &Database) -> Result<i64, AppError> {
+    ensure_capacity_counter(db).await?;
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    let counter = coll
+        .find_one(doc! { "_id": CAPACITY_COUNTER_ID })
+        .await
+        .map_err(AppError::from)?;
+    Ok(counter.map(|c| c.count).unwrap_or(0))
+}
+
+async fn increment_capacity(db: &Database) -> Result<(), AppError> {
+    let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
+    coll.update_one(
+        doc! { "_id": CAPACITY_COUNTER_ID },
+        doc! { "$inc": { "count": 1, "version": 1 } },
     )
     .await
     .map_err(AppError::from)?;
@@ -243,10 +302,11 @@ async fn decrement_capacity(db: &Database, deleted: u64) -> Result<(), AppError>
     Ok(())
 }
 
-// TTL reaper deletions bypass the counter, so drift is overcount-only until
-// this bounded downward resync to the physical count corrects it. A claim
-// granted between the count read and the CAS can be erased by the resync;
-// that in-flight window is the accepted residual (see prune caller).
+// Runs only under the admission lock, so no claim can be in flight while the
+// physical count is read: the resync is exact and corrects drift in either
+// direction (a crash between a row write and its counter update). With the
+// windows TTL index gone, the only deletions are code-driven, so this is the
+// sole repair path and it is a crash-gap repair, not a hot-path race.
 async fn resync_capacity_counter(db: &Database) -> Result<(), AppError> {
     ensure_capacity_counter(db).await?;
     let coll = db.collection::<CapacityCounterDoc>(RATE_LIMIT_CAPACITY_COLLECTION);
@@ -265,7 +325,7 @@ async fn resync_capacity_counter(db: &Database) -> Result<(), AppError> {
             .await
             .map_err(AppError::from)?;
         let physical_count = i64::try_from(physical).unwrap_or(i64::MAX);
-        if counter.count <= physical_count {
+        if counter.count == physical_count {
             return Ok(());
         }
         let res = coll
@@ -289,32 +349,42 @@ async fn resync_capacity_counter(db: &Database) -> Result<(), AppError> {
     Err(contention_error())
 }
 
-async fn claim_slot_with_eviction(
+async fn find_evictable_window(
     db: &Database,
-    max_entries: usize,
     excluded_keys: &[&str],
-) -> Result<bool, AppError> {
-    if max_entries == 0 {
-        return Ok(false);
-    }
+) -> Result<Option<RateLimitWindowDoc>, AppError> {
+    let windows = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    let options = FindOneOptions::builder()
+        .sort(doc! { "expires_at": 1, "_id": 1 })
+        .build();
+    windows
+        .find_one(doc! {
+            "locked_until": { "$eq": bson::Bson::Null },
+            "_id": { "$nin": excluded_keys },
+        })
+        .with_options(options)
+        .await
+        .map_err(AppError::from)
+}
+
+async fn count_evictable_windows(db: &Database, excluded_keys: &[&str]) -> Result<u64, AppError> {
+    let windows = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    windows
+        .count_documents(doc! {
+            "locked_until": { "$eq": bson::Bson::Null },
+            "_id": { "$nin": excluded_keys },
+        })
+        .await
+        .map_err(AppError::from)
+}
+
+// Evicts one unlocked window (soonest expiry first) while holding admission.
+// Returns false when nothing is evictable.
+async fn evict_one_window(db: &Database, excluded_keys: &[&str]) -> Result<bool, AppError> {
     let windows = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
     let mut fence_misses: u32 = 0;
     loop {
-        if claim_capacity_slot(db, max_entries).await? {
-            return Ok(true);
-        }
-        let options = FindOneOptions::builder()
-            .sort(doc! { "expires_at": 1, "_id": 1 })
-            .build();
-        let candidate = windows
-            .find_one(doc! {
-                "locked_until": { "$eq": bson::Bson::Null },
-                "_id": { "$nin": excluded_keys },
-            })
-            .with_options(options)
-            .await
-            .map_err(AppError::from)?;
-        let Some(candidate) = candidate else {
+        let Some(candidate) = find_evictable_window(db, excluded_keys).await? else {
             return Ok(false);
         };
         let res = windows
@@ -327,11 +397,37 @@ async fn claim_slot_with_eviction(
             .map_err(AppError::from)?;
         if res.deleted_count == 1 {
             decrement_capacity(db, 1).await?;
-            continue;
+            return Ok(true);
         }
         fence_misses += 1;
         if fence_misses >= MAX_WRITE_ATTEMPTS {
             return Err(contention_error());
+        }
+    }
+}
+
+// After a successful admission, evicts unlocked rows until the counter is back
+// at the cap. Capacity was pre-checked, so a miss here is only a concurrent
+// lock on a candidate; retry, and give up (logged) rather than spin forever.
+async fn evict_to_capacity(
+    db: &Database,
+    max_entries: usize,
+    excluded_keys: &[&str],
+) -> Result<(), AppError> {
+    let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
+    loop {
+        let count = capacity_count(db).await?;
+        if count <= cap {
+            return Ok(());
+        }
+        if !evict_one_window(db, excluded_keys).await? {
+            tracing::warn!(
+                count,
+                cap,
+                "admission succeeded but no unlocked window remained to evict; \
+                 the temporary overshoot clears when a window expires"
+            );
+            return Ok(());
         }
     }
 }
@@ -394,7 +490,7 @@ fn rejection_of(kind: RateHitKind) -> Option<RateHitRejection> {
 struct DualChargeReceipt {
     pre_charge: Option<RateLimitWindowDoc>,
     post_version: i64,
-    claimed_slot: bool,
+    inserted_slot: bool,
 }
 
 enum DualCharge {
@@ -414,8 +510,8 @@ async fn rollback_charge(
                 .delete_one(doc! { "_id": key, "version": receipt.post_version })
                 .await
                 .map_err(AppError::from)?;
-            if res.deleted_count == 1 && receipt.claimed_slot {
-                release_capacity_slot(db).await?;
+            if res.deleted_count == 1 && receipt.inserted_slot {
+                decrement_capacity(db, 1).await?;
             }
         }
         Some(pre_charge) => {
@@ -440,25 +536,19 @@ async fn rollback_charge(
     Ok(())
 }
 
-async fn charge_one(
+/// Charges one key while admission is held. A new key inserts its row and
+/// increments the counter; an existing key is CAS-updated. Capacity and
+/// eviction are the caller's concern, so this never evicts.
+async fn charge_key_locked(
     db: &Database,
     clock: &SharedTestClock,
     key: &str,
     spec: RateHitSpec,
-    max_entries: usize,
-    excluded_keys: [&str; 2],
-    claim_held: &mut bool,
 ) -> Result<DualCharge, AppError> {
     let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
     for _ in 0..MAX_WRITE_ATTEMPTS {
         match find_window(db, key).await? {
             Some(existing) => {
-                // The row already owns its slot; a claim taken while the
-                // key looked new belongs to no row and must be released.
-                if *claim_held {
-                    release_capacity_slot(db).await?;
-                    *claim_held = false;
-                }
                 let now_us = now_micros(sample_now(clock));
                 let stored_attempts = decode_attempts(&existing.attempts);
                 let stored_locked = existing.locked_until.map(bson_to_micros);
@@ -491,20 +581,12 @@ async fn charge_one(
                     return Ok(DualCharge::Admitted(DualChargeReceipt {
                         pre_charge: Some(existing),
                         post_version,
-                        claimed_slot: false,
+                        inserted_slot: false,
                     }));
                 }
             }
             None => {
-                let now = sample_now(clock);
-                let now_us = now_micros(now);
-                if !*claim_held {
-                    delete_expired_windows(db, now, &excluded_keys).await?;
-                    if !claim_slot_with_eviction(db, max_entries, &excluded_keys).await? {
-                        return Ok(DualCharge::Rejected(RateHitRejection::CapacityExhausted));
-                    }
-                    *claim_held = true;
-                }
+                let now_us = now_micros(sample_now(clock));
                 let eval = evaluate_rate_window(
                     &[],
                     None,
@@ -514,36 +596,23 @@ async fn charge_one(
                     spec.cooldown,
                 );
                 if let Some(rejection) = rejection_of(eval.kind) {
-                    release_capacity_slot(db).await?;
-                    *claim_held = false;
                     return Ok(DualCharge::Rejected(rejection));
                 }
-                match insert_new_window(db, key, &eval).await {
-                    Ok(NewWindowInsert::Inserted(generation)) => {
-                        *claim_held = false;
+                match insert_new_window(db, key, &eval).await? {
+                    NewWindowInsert::Inserted(generation) => {
+                        increment_capacity(db).await?;
                         return Ok(DualCharge::Admitted(DualChargeReceipt {
                             pre_charge: None,
                             post_version: generation,
-                            claimed_slot: true,
+                            inserted_slot: true,
                         }));
                     }
-                    Ok(NewWindowInsert::Duplicate) => {
-                        release_capacity_slot(db).await?;
-                        *claim_held = false;
-                        // Concurrent insert won; re-read and retry as existing.
-                    }
-                    Err(err) => {
-                        release_capacity_slot(db).await?;
-                        *claim_held = false;
-                        return Err(err);
-                    }
+                    // Another caller inserted between the read and the write;
+                    // re-read and charge it as existing.
+                    NewWindowInsert::Duplicate => {}
                 }
             }
         }
-    }
-    if *claim_held {
-        release_capacity_slot(db).await?;
-        *claim_held = false;
     }
     Err(contention_error())
 }
@@ -616,143 +685,106 @@ pub async fn record_rate_hits_dual(
     let excluded_keys = [first_key, second_key];
     let equal_keys = first_key == second_key;
 
-    // Preview-evaluate both keys before claiming, so rejection precedence
-    // matches the other backends (evaluation before capacity). Charge-time
-    // re-evaluation under race still rolls back conditionally.
-    let first_row = find_window(db, first_key).await?;
-    let second_row = if equal_keys {
-        None
-    } else {
-        find_window(db, second_key).await?
-    };
-    let preview_now_us = now_micros(sample_now(clock));
-    let eval_first = preview_evaluation(first_row.as_ref(), first, preview_now_us);
-    if let Some(rejection) = rejection_of(eval_first.kind) {
-        persist_rejection_lockout(db, first_key, first_row.as_ref(), &eval_first).await?;
-        return Ok(DualRateHitOutcome::FirstRejected(rejection));
-    }
-    if !equal_keys {
-        let eval_second = preview_evaluation(second_row.as_ref(), second, preview_now_us);
-        if let Some(rejection) = rejection_of(eval_second.kind) {
-            persist_rejection_lockout(db, second_key, second_row.as_ref(), &eval_second).await?;
-            return Ok(DualRateHitOutcome::SecondRejected(rejection));
-        }
-    }
-
-    // Determine both keys' existence and claim every new key's slot before
-    // either insert, so a capacity loser writes neither row.
-    let first_existing = first_row.is_some();
-    let second_existing = if equal_keys {
-        first_existing
-    } else {
-        second_row.is_some()
-    };
-    let first_new = !first_existing;
-    let second_new = !equal_keys && !second_existing;
-    let mut first_claim = false;
-    let mut second_claim = false;
-    if first_new || second_new {
+    let lock_owner = acquire_admission_lock(db).await?;
+    let result = async {
         let now = sample_now(clock);
+        let now_us = now_micros(now);
         delete_expired_windows(db, now, &excluded_keys).await?;
-        if first_new {
-            if claim_slot_with_eviction(db, max_entries, &excluded_keys).await? {
-                first_claim = true;
-            } else {
-                return Ok(DualRateHitOutcome::FirstRejected(
-                    RateHitRejection::CapacityExhausted,
-                ));
-            }
-        }
-        if second_new {
-            match claim_slot_with_eviction(db, max_entries, &excluded_keys).await {
-                Ok(true) => second_claim = true,
-                Ok(false) => {
-                    if first_claim {
-                        let _ = release_capacity_slot(db).await;
-                    }
-                    return Ok(DualRateHitOutcome::SecondRejected(
-                        RateHitRejection::CapacityExhausted,
-                    ));
-                }
-                Err(err) => {
-                    if first_claim {
-                        let _ = release_capacity_slot(db).await;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-    }
 
-    let receipt = match charge_one(
-        db,
-        clock,
-        first_key,
-        first,
-        max_entries,
-        excluded_keys,
-        &mut first_claim,
-    )
-    .await
-    {
-        Ok(DualCharge::Admitted(receipt)) => receipt,
-        Ok(DualCharge::Rejected(rejection)) => {
-            if second_claim {
-                let _ = release_capacity_slot(db).await;
-            }
-            if first_claim {
-                let _ = release_capacity_slot(db).await;
-            }
+        let first_row = find_window(db, first_key).await?;
+        let second_row = if equal_keys {
+            None
+        } else {
+            find_window(db, second_key).await?
+        };
+        let eval_first = preview_evaluation(first_row.as_ref(), first, now_us);
+        if let Some(rejection) = rejection_of(eval_first.kind) {
+            persist_rejection_lockout(db, first_key, first_row.as_ref(), &eval_first).await?;
             return Ok(DualRateHitOutcome::FirstRejected(rejection));
         }
-        Err(err) => {
-            if second_claim {
-                let _ = release_capacity_slot(db).await;
+        if !equal_keys {
+            let eval_second = preview_evaluation(second_row.as_ref(), second, now_us);
+            if let Some(rejection) = rejection_of(eval_second.kind) {
+                persist_rejection_lockout(db, second_key, second_row.as_ref(), &eval_second)
+                    .await?;
+                return Ok(DualRateHitOutcome::SecondRejected(rejection));
             }
-            if first_claim {
-                let _ = release_capacity_slot(db).await;
-            }
-            return Err(err);
         }
-    };
-    if equal_keys {
-        return Ok(DualRateHitOutcome::Admitted);
+
+        let first_new = first_row.is_none();
+        let second_new = !equal_keys && second_row.is_none();
+        let needed = (first_new as i64) + (second_new as i64);
+        let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
+        if needed > 0 {
+            let count = capacity_count(db).await?;
+            let to_evict = (count + needed - cap).max(0);
+            if to_evict > 0 {
+                let available = i64::try_from(
+                    count_evictable_windows(db, &excluded_keys).await?,
+                )
+                .unwrap_or(i64::MAX);
+                if available < to_evict {
+                    // Attribute the refusal exactly like the old claim order:
+                    // the second key loses only when the first alone would fit.
+                    let both_new = first_new && second_new;
+                    let first_to_evict = (count + 1 - cap).max(0);
+                    let first_fits = available >= first_to_evict;
+                    return Ok(if !both_new {
+                        if first_new {
+                            DualRateHitOutcome::FirstRejected(RateHitRejection::CapacityExhausted)
+                        } else {
+                            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+                        }
+                    } else if first_fits {
+                        DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+                    } else {
+                        DualRateHitOutcome::FirstRejected(RateHitRejection::CapacityExhausted)
+                    });
+                }
+            }
+        }
+
+        // Charge both before evicting anything: a rejected dual must leave
+        // every unrelated window untouched, so eviction happens only after
+        // both charges admit (eviction-on-success).
+        let first_receipt = match charge_key_locked(db, clock, first_key, first).await? {
+            DualCharge::Admitted(receipt) => receipt,
+            DualCharge::Rejected(rejection) => {
+                return Ok(DualRateHitOutcome::FirstRejected(rejection));
+            }
+        };
+        if equal_keys {
+            evict_to_capacity(db, max_entries, &excluded_keys).await?;
+            return Ok(DualRateHitOutcome::Admitted);
+        }
+        match charge_key_locked(db, clock, second_key, second).await? {
+            DualCharge::Admitted(_) => {}
+            DualCharge::Rejected(rejection) => {
+                // Version-fenced rollback: a concurrent writer that already
+                // bumped the row keeps its charge, so this never erases
+                // another replica's hit or lockout. If the rollback itself
+                // errors (store failure), the rejected dual's first charge
+                // can persist until its window expires; that crash-window
+                // residual is accepted (closing it needs a transaction or a
+                // pending-state protocol, both ruled out). Log it, never
+                // discard it silently.
+                if let Err(err) = rollback_charge(db, first_key, &first_receipt).await {
+                    tracing::warn!(
+                        error = %err,
+                        "dual admission rollback failed; the rejected charge may persist until expiry"
+                    );
+                }
+                return Ok(DualRateHitOutcome::SecondRejected(rejection));
+            }
+        }
+        evict_to_capacity(db, max_entries, &excluded_keys).await?;
+        Ok(DualRateHitOutcome::Admitted)
     }
-    match charge_one(
-        db,
-        clock,
-        second_key,
-        second,
-        max_entries,
-        excluded_keys,
-        &mut second_claim,
-    )
-    .await
-    {
-        Ok(DualCharge::Admitted(_)) => Ok(DualRateHitOutcome::Admitted),
-        Ok(DualCharge::Rejected(rejection)) => {
-            // Conditional rollback only: a version miss means a concurrent
-            // writer owns the row now, and its charge must survive.
-            let _ = rollback_charge(db, first_key, &receipt).await;
-            if second_claim {
-                let _ = release_capacity_slot(db).await;
-            }
-            if first_claim {
-                let _ = release_capacity_slot(db).await;
-            }
-            Ok(DualRateHitOutcome::SecondRejected(rejection))
-        }
-        Err(err) => {
-            let _ = rollback_charge(db, first_key, &receipt).await;
-            if second_claim {
-                let _ = release_capacity_slot(db).await;
-            }
-            if first_claim {
-                let _ = release_capacity_slot(db).await;
-            }
-            Err(err)
-        }
+    .await;
+    if let Err(err) = release_admission_lock(db, lock_owner).await {
+        tracing::warn!(error = %err, "admission lock release failed; lease will expire");
     }
+    result
 }
 
 pub async fn record_rate_hit(
@@ -800,37 +832,107 @@ pub async fn record_rate_hit(
                 // Version miss: another writer won; re-read and retry.
             }
             None => {
-                let now = sample_now(clock);
-                let now_us = now_micros(now);
-                // New key: prune expired rows, claim a slot atomically
-                // (evicting soonest-expiring unlocked rows on a full
-                // counter), then insert; every post-claim exit that does
-                // not insert releases the claim first.
-                delete_expired_windows(db, now, &[]).await?;
                 if max_entries == 0 {
                     return Ok(RateHitOutcome::CapacityExhausted);
                 }
-                if !claim_slot_with_eviction(db, max_entries, &[key]).await? {
-                    return Ok(RateHitOutcome::CapacityExhausted);
+                // Admission is serialized on the capacity document: the
+                // counter cannot move under this caller, so the cap check,
+                // eviction and insert are one exact step.
+                let lock_owner = acquire_admission_lock(db).await?;
+                let result = admit_new_key_locked(
+                    db,
+                    clock,
+                    key,
+                    window,
+                    max_attempts,
+                    cooldown,
+                    max_entries,
+                )
+                .await;
+                if let Err(err) = release_admission_lock(db, lock_owner).await {
+                    tracing::warn!(
+                        error = %err,
+                        "admission lock release failed; lease will expire"
+                    );
                 }
-
-                let eval = evaluate_rate_window(&[], None, now_us, window, max_attempts, cooldown);
-                let eval_outcome = outcome(eval.kind, true);
-                match insert_new_window(db, key, &eval).await {
-                    Ok(NewWindowInsert::Inserted(_)) => return Ok(eval_outcome),
-                    Ok(NewWindowInsert::Duplicate) => {
-                        release_capacity_slot(db).await?;
-                        // Concurrent insert won; re-read and retry.
-                    }
-                    Err(err) => {
-                        release_capacity_slot(db).await?;
-                        return Err(err);
-                    }
-                }
+                return result;
             }
         }
     }
 
+    Err(contention_error())
+}
+
+// Runs under the admission lock. Re-reads the key first because another
+// admission may have inserted it while this caller waited for the lock.
+async fn admit_new_key_locked(
+    db: &Database,
+    clock: &SharedTestClock,
+    key: &str,
+    window: Duration,
+    max_attempts: u32,
+    cooldown: Option<Duration>,
+    max_entries: usize,
+) -> Result<RateHitOutcome, AppError> {
+    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        if let Some(existing) = find_window(db, key).await? {
+            let now_us = now_micros(sample_now(clock));
+            let stored_attempts = decode_attempts(&existing.attempts);
+            let stored_locked = existing.locked_until.map(bson_to_micros);
+            let eval = evaluate_rate_window(
+                &stored_attempts,
+                stored_locked,
+                now_us,
+                window,
+                max_attempts,
+                cooldown,
+            );
+            let eval_outcome = outcome(eval.kind, false);
+            let update = doc! {
+                "$set": {
+                    "attempts": encode_attempts(&eval.attempts)?,
+                    "locked_until": encode_locked_until(eval.locked_until)?,
+                    "expires_at": micros_to_bson(eval.expires_at)?,
+                    "version": next_version(existing.version)?,
+                }
+            };
+            let res = coll
+                .update_one(doc! { "_id": key, "version": existing.version }, update)
+                .await
+                .map_err(AppError::from)?;
+            if res.matched_count == 1 {
+                return Ok(eval_outcome);
+            }
+            continue;
+        }
+
+        let now = sample_now(clock);
+        let now_us = now_micros(now);
+        delete_expired_windows(db, now, &[]).await?;
+        if max_entries == 0 {
+            return Ok(RateHitOutcome::CapacityExhausted);
+        }
+        let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
+        loop {
+            if capacity_count(db).await? < cap {
+                break;
+            }
+            if !evict_one_window(db, &[key]).await? {
+                return Ok(RateHitOutcome::CapacityExhausted);
+            }
+        }
+
+        let eval = evaluate_rate_window(&[], None, now_us, window, max_attempts, cooldown);
+        let eval_outcome = outcome(eval.kind, true);
+        match insert_new_window(db, key, &eval).await? {
+            NewWindowInsert::Inserted(_) => {
+                increment_capacity(db).await?;
+                return Ok(eval_outcome);
+            }
+            NewWindowInsert::Duplicate => {}
+        }
+    }
     Err(contention_error())
 }
 
@@ -877,21 +979,29 @@ pub async fn pop_rate_attempt(
 }
 
 pub async fn reset_rate_key(db: &Database, key: &str) -> Result<(), AppError> {
-    let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
-    // A timed-out caller keeps this running past its budget, so a blind delete
-    // could erase attempts recorded after the reset began. Fence on the version
-    // read here: a newer attempt bumps it and the delete misses.
-    let Some(existing) = find_window(db, key).await? else {
-        return Ok(());
-    };
-    let res = coll
-        .delete_one(doc! { "_id": key, "version": existing.version })
-        .await
-        .map_err(AppError::from)?;
-    if res.deleted_count == 1 {
-        decrement_capacity(db, 1).await?;
+    let lock_owner = acquire_admission_lock(db).await?;
+    let result = async {
+        let coll = db.collection::<RateLimitWindowDoc>(RATE_LIMIT_WINDOWS_COLLECTION);
+        // A timed-out caller keeps this running past its budget, so a blind
+        // delete could erase attempts recorded after the reset began. Fence on
+        // the version read here: a newer attempt bumps it and the delete misses.
+        let Some(existing) = find_window(db, key).await? else {
+            return Ok(());
+        };
+        let res = coll
+            .delete_one(doc! { "_id": key, "version": existing.version })
+            .await
+            .map_err(AppError::from)?;
+        if res.deleted_count == 1 {
+            decrement_capacity(db, 1).await?;
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    if let Err(err) = release_admission_lock(db, lock_owner).await {
+        tracing::warn!(error = %err, "admission lock release failed; lease will expire");
+    }
+    result
 }
 
 pub async fn remaining_cooldown(
@@ -910,16 +1020,25 @@ pub async fn remaining_cooldown(
 }
 
 pub async fn prune_expired(db: &Database, clock: &SharedTestClock) -> Result<u64, AppError> {
-    let now = sample_now(clock);
-    let windows = delete_expired_windows(db, now, &[]).await?;
-    let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
-    let res = coll
-        .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })
-        .await
-        .map_err(AppError::from)?;
-    // Correct TTL-reaper drift the deletes above cannot see.
-    resync_capacity_counter(db).await?;
-    Ok(windows + res.deleted_count)
+    let lock_owner = acquire_admission_lock(db).await?;
+    let result = async {
+        let now = sample_now(clock);
+        let windows = delete_expired_windows(db, now, &[]).await?;
+        let coll = db.collection::<ConsumedOAuthStateDoc>(CONSUMED_OAUTH_STATES_COLLECTION);
+        let res = coll
+            .delete_many(doc! { "expires_at": { "$lte": BsonDateTime::from_chrono(now) } })
+            .await
+            .map_err(AppError::from)?;
+        // Repair any counter drift left by a crash between a row write and
+        // its counter update; exact because admission is held here.
+        resync_capacity_counter(db).await?;
+        Ok(windows + res.deleted_count)
+    }
+    .await;
+    if let Err(err) = release_admission_lock(db, lock_owner).await {
+        tracing::warn!(error = %err, "admission lock release failed; lease will expire");
+    }
+    result
 }
 
 pub async fn claim_oauth_state(

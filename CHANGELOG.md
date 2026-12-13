@@ -58,7 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   challenges in the same transaction, so a later login invalidates an earlier pending challenge
   (multi-tab and multi-device logins supersede each other, matching the reset flow). The
   enrolment-confirmation code is also burned on success, so it cannot be replayed at login inside
-  its acceptance window.
+  its acceptance window. On standalone (non-replica-set) MongoDB, minting fails closed with
+  `TransactionNotSupported` because the single-live revoke-and-mint needs one transaction; a
+  replica set is required for transactional TOTP flows on MongoDB.
 - **Breaking:** `TotpService::generate_two_factor_token` takes the credential that authorized the
   challenge, and each challenge is bound to a snapshot of it and rejected once that no longer
   matches. The accompanying migration deletes every existing challenge row before adding
@@ -90,7 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /oauth/{provider}/link` are removed; login initiation is `POST /oauth/{provider}`
   (public, session-bound CSRF), link initiation is `POST /oauth/{provider}/link/initiate`
   (authenticated, session-bound CSRF), and `POST /oauth/{provider}/link` still completes
-  linking.
+  linking. The callback also refuses a login that would replace a different user's live
+  session (403, existing session untouched) and fails closed on session-lookup errors;
+  same-user, absent, and expired sessions are unchanged.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

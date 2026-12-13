@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::LoginResponse,
+    config::TOTP_CHALLENGE_COOKIE,
     db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
     handler::{
@@ -33,10 +34,6 @@ use crate::{
 /// Upper bound on `redirect_url`; the value is signed into the state cookie and
 /// re-emitted as `Location`, so an unbounded value blows past header limits.
 const MAX_REDIRECT_URL_LEN: usize = 2048;
-
-/// HttpOnly cookie carrying a pending second-factor challenge to the app after a
-/// browser OAuth callback. Bounded by the challenge TTL; never placed in a URL.
-const TOTP_CHALLENGE_COOKIE: &str = "totp_challenge";
 
 #[derive(Debug, Deserialize)]
 pub struct InitiateQuery {

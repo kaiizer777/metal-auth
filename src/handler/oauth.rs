@@ -1030,6 +1030,10 @@ mod tests {
         ));
         assert!(!wants_oauth_json(&HeaderMap::new(), None));
         assert!(wants_oauth_json(&HeaderMap::new(), Some("bearer")));
+
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert("x-auth-type", header::HeaderValue::from_static("bearer"));
+        assert!(wants_oauth_json(&bearer_headers, None));
     }
 
     #[tokio::test]

@@ -462,16 +462,26 @@ async fn test_oauth_initiate_json_on_both_mounts() {
             resp.headers().get(header::LOCATION).is_none(),
             "path {path} must not redirect on the JSON arm"
         );
-        assert!(
-            resp.headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .any(|v| v.to_str().unwrap_or("").starts_with("oauth_state=")),
-            "path {path} must set the state cookie"
-        );
+        let state_cookie = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with("oauth_state="))
+            .expect("state cookie set on initiate")
+            .trim_start_matches("oauth_state=")
+            .split(';')
+            .next()
+            .expect("oauth_state cookie value")
+            .to_owned();
 
         let body_bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(
+            parsed.as_object().expect("JSON object body").len(),
+            1,
+            "path {path} must return a single-key body"
+        );
         let authorize_url = parsed["authorize_url"]
             .as_str()
             .expect("authorize_url in JSON body");
@@ -487,6 +497,21 @@ async fn test_oauth_initiate_json_on_both_mounts() {
             .next()
             .expect("state value");
         assert!(!state_param.is_empty(), "path {path}: empty state");
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let payload_b64 = state_cookie
+            .split('.')
+            .next()
+            .expect("signed payload in oauth_state cookie");
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .expect("oauth_state payload is base64url");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&payload_bytes).expect("oauth_state payload is JSON");
+        assert_eq!(
+            payload["t"].as_str(),
+            Some(state_param),
+            "path {path}: cookie token must equal state param"
+        );
     }
 }
 

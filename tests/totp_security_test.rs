@@ -101,7 +101,7 @@ async fn expired_challenge_token_is_rejected() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -400,7 +400,7 @@ async fn unenrolled_user_verify_is_rejected() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -746,7 +746,7 @@ fn concurrent_replay_admits_exactly_one_request() {
         let user_id = user_id_for_email(app.pool(), &email).await;
         let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
         let token = challenge(&app, &email, &password).await;
-        let code = totp_code(&secret);
+        let code = next_totp_code(&secret);
 
         let barrier = Arc::new(tokio::sync::Barrier::new(5));
         let mut tasks = Vec::with_capacity(5);
@@ -1024,7 +1024,7 @@ async fn totp_audit_events_leak_no_secret_material() {
         .expect("backup code")
         .to_string();
 
-    let confirm_code = totp_code(&secret);
+    let confirm_code = next_totp_code(&secret);
     let confirmed = confirm(&app, &session, &secret, &ip).await;
     assert_eq!(
         confirmed.status(),
@@ -1286,7 +1286,7 @@ async fn password_reset_purges_the_pending_challenge() {
     let verify = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;

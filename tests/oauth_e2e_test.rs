@@ -332,7 +332,7 @@ async fn e2e_totp_two_factor_interception_and_verify() {
             "/auth/totp/verify",
             json!({
                 "challenge_token": challenge_token,
-                "code": totp_code(&secret),
+                "code": next_totp_code(&secret),
             }),
         )
         .await;

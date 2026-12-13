@@ -650,7 +650,7 @@ async fn verify_and_backup_ignore_an_ambient_session_cookie() {
     let req = json_request_with_headers(
         Method::POST,
         "/auth/totp/verify",
-        json!({ "challenge_token": token, "code": totp_code(&secret) }),
+        json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
         headers,
     );
     let verify = app.dispatch(req).await;
@@ -733,7 +733,7 @@ async fn verify_issues_a_working_session() {
     let resp = app
         .post_json(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
         )
         .await;
 
@@ -798,7 +798,7 @@ async fn verify_issues_a_bearer_token_without_cookies() {
     let req = json_request_with_headers(
         Method::POST,
         "/auth/totp/verify",
-        json!({ "challenge_token": token, "code": totp_code(&secret) }),
+        json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
         headers,
     );
     let resp = app.dispatch(req).await;
@@ -929,7 +929,7 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
         enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
     let token = challenge(&app, &email, &password).await;
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
 
     let injection = reject_session_inserts_for(app.pool(), user_id).await;
     let failed = app
@@ -1618,7 +1618,7 @@ async fn disable_with_totp_code() {
             &app,
             Method::DELETE,
             "/auth/totp",
-            json!({ "totp_code": totp_code(&secret) }),
+            json!({ "totp_code": next_totp_code(&secret) }),
             &session,
             &dynamic_ip(),
         ))
@@ -1645,7 +1645,7 @@ async fn disable_rejects_a_code_spent_on_the_login_leg() {
 
     let (email, password, secret, _backup_codes, session) = enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
 
     // A sniffed code buys one login; it must not also remove the second factor.
     let token = challenge(&app, &email, &password).await;
@@ -1696,7 +1696,7 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
     let (email, _password, secret, _backup_codes, session) =
         enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
 
     let injection = reject_factor_deletes_for(app.pool(), user_id).await;
     let failed = app

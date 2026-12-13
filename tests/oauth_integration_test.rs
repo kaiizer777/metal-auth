@@ -1535,7 +1535,7 @@ async fn test_oauth_unlink_by_totp_code_burns_the_code() {
         csrf: session_row.csrf_token.expect("csrf token"),
     };
 
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
     let resp = app
         .dispatch(session_request(
             &app,
@@ -1603,7 +1603,7 @@ async fn test_oauth_unlink_keeps_the_last_factor_guard_after_a_fresh_proof() {
             &app,
             Method::POST,
             "/auth/oauth/google/unlink",
-            serde_json::json!({ "totp_code": totp_code(&secret) }),
+            serde_json::json!({ "totp_code": next_totp_code(&secret) }),
             &session,
             &dynamic_ip(),
         ))

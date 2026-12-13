@@ -553,7 +553,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
             "/auth/totp/verify",
             serde_json::json!({
                 "challenge_token": challenge_token,
-                "code": totp_code(&enrollment.secret_base32),
+                "code": next_totp_code(&enrollment.secret_base32),
             }),
         )
         .await;

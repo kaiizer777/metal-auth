@@ -1166,7 +1166,7 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .confirm_enrollment(user_id, &confirm_code, "127.0.0.1")
         .await
         .expect("totp confirm");
-    let code = common::totp_code(&enrollment.secret_base32);
+    let code = common::next_totp_code(&enrollment.secret_base32);
     state
         .totp_service
         .verify_totp(user_id, &code, "127.0.0.1")
@@ -1495,7 +1495,7 @@ async fn mongo_gate_vs_activation_race_linearizes() {
             .enroll_totp(proof.user_id)
             .await
             .expect("enroll");
-        let code = common::totp_code(&enrolled.secret_base32);
+        let code = common::next_totp_code(&enrolled.secret_base32);
 
         let totp_service = app.state.totp_service.clone();
         let user_id = proof.user_id;

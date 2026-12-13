@@ -1095,7 +1095,7 @@ pub fn session_request(
 ///
 /// Confirm burns the current step, so a later proof must use a fresh one; +1 is still
 /// inside the server's ±1 acceptance window.
-pub fn totp_code(secret_base32: &str) -> String {
+pub fn next_totp_code(secret_base32: &str) -> String {
     code_at(
         secret_base32,
         metal_auth::totp::crypto::current_totp_counter() + 1,

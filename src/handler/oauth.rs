@@ -154,7 +154,9 @@ fn build_totp_challenge_cookie(
     let mut parts = vec![
         format!("{TOTP_CHALLENGE_COOKIE}={challenge_token}"),
         format!("Max-Age={ttl_secs}"),
-        format!("Path={}", session.cookie_path),
+        // The destination is arbitrary, so the session's `cookie_path` could hide this
+        // from it. Root scope keeps the short-lived, HttpOnly token reachable there.
+        "Path=/".to_string(),
         format!("SameSite={}", session.cookie_same_site),
         "HttpOnly".to_string(),
     ];
@@ -890,6 +892,22 @@ mod tests {
             .expect("ascii")
             .to_string();
         assert!(!cookie.contains("Secure"), "Secure follows the config");
+
+        // A scoped session cookie path must not hide the challenge from the destination.
+        let scoped = crate::config::SessionConfig {
+            cookie_path: "/auth".to_string(),
+            ..Default::default()
+        };
+        let cookie = build_totp_challenge_cookie(&scoped, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(
+            cookie.contains("Path=/;"),
+            "challenge cookie stays root-scoped"
+        );
+        assert!(!cookie.contains("Path=/auth"));
     }
 
     #[test]

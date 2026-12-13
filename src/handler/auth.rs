@@ -933,6 +933,44 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn limiter_rejects_an_invalid_rate_limit_config() {
+        let mut state = create_test_state();
+        state.rate_limiter = None;
+        state.config = Some(Arc::new(Config {
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 10,
+                window_secs: 0,
+                login_cooldown_secs: 300,
+            },
+            ..Config::default()
+        }));
+
+        assert!(
+            matches!(
+                state.limiter(),
+                Err(AppError::Config(crate::error::ConfigError::InvalidValue {
+                    field: "window_secs",
+                    ..
+                }))
+            ),
+            "an enabled rate-limit config with a zero window must be rejected"
+        );
+
+        state.config = Some(Arc::new(Config {
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: false,
+                max_attempts: 0,
+                window_secs: 0,
+                login_cooldown_secs: 0,
+            },
+            ..Config::default()
+        }));
+        assert!(state.limiter().is_ok(), "a disabled config may hold zeros");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_reject_a_config_without_a_totp_key() {
         let state = create_test_state();
         let result = routes(state.service, Arc::new(Config::default()));

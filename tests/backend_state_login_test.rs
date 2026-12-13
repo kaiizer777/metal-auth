@@ -1035,6 +1035,26 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .await
         .expect("minted session validates");
 
+    // Logout must work on every backend: revocation is store-only and must not
+    // build a default (Postgres) config on a mysql/mongodb build.
+    state
+        .auth_service
+        .logout(&raw)
+        .await
+        .expect("logout revokes the minted session");
+    assert!(
+        matches!(
+            state.session_service.get_session(&raw).await,
+            Err(AppError::SessionNotFound)
+        ),
+        "a logged-out session must no longer validate"
+    );
+    state
+        .auth_service
+        .logout(&raw)
+        .await
+        .expect("a second logout is idempotent");
+
     let wrong_password = format!("{password}X");
     let wrong = state
         .auth_service

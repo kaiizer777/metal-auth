@@ -32,14 +32,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return `Response` instead of `Result<_, AppError>`. They build their error responses internally so
   a failed call can also clear the provider-scoped `oauth_state` cookie; router registration is
   unchanged.
+- **Breaking:** `POST /auth/totp/enroll` now requires the account password, and
+  `POST /auth/oauth/{provider}/unlink` takes the same fresh-auth proof body as `DELETE /auth/totp`
+  (exactly one of `password` or `totp_code`), so a live session alone can no longer rotate a pending
+  TOTP secret or remove a linked provider. A `totp_code` sent to enrolment is a `VALIDATION_ERROR`
+  before any budget is spent: no factor exists to verify before enrolment, and an enabled factor
+  refuses re-enrolment. Unlink also charges the shared `totp:ip`/`totp:user` budgets, enforces
+  `OAUTH_BODY_LIMIT` like link, and re-checks a verified password against the live credential under
+  the users-row lock.
+- An OAuth-only account (no usable password, no TOTP factor) cannot satisfy that proof, so it can
+  neither enrol TOTP nor unlink a provider. This is a known capability regression of the
+  proof-only contract above.
 - **Breaking:** building a router without a TOTP encryption key now fails at startup. `create_router`,
   `routes_with_app_state`, `routes_with_state`, and `totp::routes`/`totp_routes` all reject a keyless
   configuration, and the three that previously returned a bare `Router` now return
   `Result<Router, AppError>`.
-- **Breaking:** `OAuthCallbackOutcome::TwoFactorRequired` now carries the saved destination. A browser
-  OAuth login that requires a second factor answers `302` to `<destination>#totp_challenge=<token>`
-  instead of `200` JSON; bearer and JSON clients are unchanged. The pending challenge reaches the
-  client through the URL fragment and never through a query parameter.
+- **Breaking:** `OAuthCallbackOutcome::TwoFactorRequired` still carries the saved destination. A
+  browser OAuth login that requires a second factor is now a `302` back to the sanitized
+  destination with the challenge in a short-lived `HttpOnly` `totp_challenge` cookie, instead of
+  the former `<destination>#totp_challenge=<token>` fragment; bearer and JSON clients keep the
+  `200` JSON challenge body and receive no cookie. The challenge never appears in a `Location`,
+  query, or fragment: a fragment leaked the half-authenticated token into browser history,
+  bookmarks, and destination-page JavaScript.
+- **Breaking:** a TOTP challenge is single-live. Minting a new one revokes the user's prior
+  challenges in the same transaction, so a later login invalidates an earlier pending challenge
+  (multi-tab and multi-device logins supersede each other, matching the reset flow). The
+  enrolment-confirmation code is also burned on success, so it cannot be replayed at login inside
+  its acceptance window.
 - **Breaking:** `TotpService::generate_two_factor_token` takes the credential that authorized the
   challenge, and each challenge is bound to a snapshot of it and rejected once that no longer
   matches. The accompanying migration deletes every existing challenge row before adding
@@ -67,6 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transaction state inconsistent for the next request on the same client. The budget therefore
   bounds the caller's wait, not the server's execution: any write that trips it, commit included,
   is reported as unavailable even though the server may already have applied it.
+- **Breaking:** OAuth initiation is POST-only. `GET /oauth/{provider}` and
+  `GET /oauth/{provider}/link` are removed; login initiation is `POST /oauth/{provider}`
+  (public, session-bound CSRF), link initiation is `POST /oauth/{provider}/link/initiate`
+  (authenticated, session-bound CSRF), and `POST /oauth/{provider}/link` still completes
+  linking.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

@@ -1,6 +1,6 @@
 //! Core auth service business logic.
 //!
-//! All six operations: signup, login, logout (stub), verify_email,
+//! All six operations: signup, login, logout, verify_email,
 //! request_password_reset, reset_password.
 //!
 //! Security invariants enforced here (non-exhaustive):
@@ -330,13 +330,30 @@ impl AuthServiceImpl {
         }
     }
 
-    // ─── Logout (Phase 3 stub) ────────────────────────────────────────────────
+    // ─── Logout ───────────────────────────────────────────────────────────────
 
     /// Invalidate the server-side session for `session_id`.
     ///
-    /// Phase 3 stub — session store is wired in Phase 4.
-    pub async fn logout(&self, _session_id: &str) -> AppResult<()> {
-        Ok(())
+    /// Reuses the session service's fenced, idempotent revocation primitive so
+    /// there is exactly one revocation implementation. An absent or already
+    /// revoked token is `Ok`; store failures propagate.
+    pub async fn logout(&self, session_id: &str) -> AppResult<()> {
+        self.revoke_session(session_id).await
+    }
+
+    /// Revocation is store-only: it needs no `Config`, so a non-Postgres build
+    /// cannot trip over a default config for a backend it does not have.
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+    async fn revoke_session(&self, session_id: &str) -> AppResult<()> {
+        let token_hash = crate::session::SessionService::hash_raw_id(session_id);
+        crate::session::SessionService::revoke_by_hash(&self.store, &token_hash).await
+    }
+
+    /// No session backend is compiled in, so the shared revocation primitive is
+    /// unavailable: fail closed instead of reporting a revocation that did not happen.
+    #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "mongodb")))]
+    async fn revoke_session(&self, _session_id: &str) -> AppResult<()> {
+        Err(AppError::Internal)
     }
 
     // ─── Verify email ─────────────────────────────────────────────────────────
@@ -643,7 +660,7 @@ mod tests {
     use super::*;
     use crate::email::EmailSender;
     #[cfg(feature = "postgres")]
-    use sqlx::{PgPool, Row};
+    use sqlx::{PgPool, Row, postgres::PgPoolOptions};
     #[cfg(feature = "postgres")]
     use std::sync::Mutex;
 
@@ -972,12 +989,79 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
-    async fn test_auth_service_trait_object_or_generic() {
-        let service = create_test_service();
-        async fn assert_trait<T: AuthService>(svc: &T) {
-            assert!(svc.logout("sess-123").await.is_ok());
+    async fn logout_revokes_the_session_and_is_idempotent() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("logout_{}@example.com", Uuid::new_v4());
+        ctx.service
+            .signup(&email, &fixture_password())
+            .await
+            .expect("signup");
+        let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("user row");
+
+        let sessions = crate::session::SessionService::new(
+            Arc::clone(ctx.service.store()),
+            Arc::new(crate::config::Config::default()),
+        );
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let token_hash = crate::session::SessionService::hash_raw_id(&raw_id);
+
+        async fn logout_through_trait<T: AuthService>(svc: &T, raw_id: &str) {
+            svc.logout(raw_id).await.expect("logout");
         }
-        assert_trait(&service).await;
+        logout_through_trait(&ctx.service, &raw_id).await;
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_one(&ctx.pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(remaining, 0, "logout must delete the session row");
+
+        ctx.service
+            .logout(&raw_id)
+            .await
+            .expect("second logout is idempotent");
+        ctx.service
+            .logout("")
+            .await
+            .expect("an empty token is an absent session");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_propagates_store_error() {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let service = AuthServiceImpl::new(
+            store,
+            Arc::new(AppConfig {
+                argon2_m_cost: 19456,
+                argon2_t_cost: 2,
+                argon2_p_cost: 1,
+                ..Default::default()
+            }),
+            Arc::new(EmailDispatcher::new_blocking(
+                None,
+                std::time::Duration::from_secs(10),
+            )),
+        )
+        .expect("test service");
+
+        assert!(service.logout("deadbeef").await.is_err());
     }
 
     #[tokio::test]

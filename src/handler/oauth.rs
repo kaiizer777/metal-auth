@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::{
     Form, Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -12,25 +12,28 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::LoginResponse,
-    db::models::OAuthAccount,
+    config::TOTP_CHALLENGE_COOKIE,
+    db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
-    handler::{PeerAddr, client_ip, resolve_client_ip},
+    handler::{
+        PeerAddr,
+        auth::{json_rejection_response, service_error_response},
+        client_ip, resolve_client_ip,
+        totp::{
+            FreshProofRequest, VerifiedProof, charge_totp_proof_budgets,
+            ensure_password_proof_current, verify_fresh_proof,
+        },
+    },
     middleware::{AuthUser, csrf_middleware, require_auth},
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
-    session::cookie::{set_csrf_cookie, set_session_cookie},
+    session::cookie::{read_session_cookie, set_csrf_cookie, set_session_cookie},
     state::AppState,
 };
 
 /// Upper bound on `redirect_url`; the value is signed into the state cookie and
 /// re-emitted as `Location`, so an unbounded value blows past header limits.
 const MAX_REDIRECT_URL_LEN: usize = 2048;
-
-/// Fragment key handing a pending second-factor challenge to the destination app.
-///
-/// A fragment is never sent to a server, so the half-authenticated token stays out of
-/// `Referer`, proxy logs, and this service's own request logging.
-const TOTP_CHALLENGE_FRAGMENT_KEY: &str = "totp_challenge";
 
 #[derive(Debug, Deserialize)]
 pub struct InitiateQuery {
@@ -97,17 +100,6 @@ pub fn safe_oauth_redirect(target: &str) -> &str {
     target
 }
 
-/// Builds the browser handoff for a pending second factor.
-///
-/// The destination is sanitized here rather than trusted from the service, exactly like the
-/// `Login` and `Linked` arms. A destination that already carries a fragment cannot also carry
-/// the challenge, so that fragment is dropped instead of emitting two `#`.
-fn totp_challenge_location(destination: &str, challenge_token: &str) -> String {
-    let destination = safe_oauth_redirect(destination);
-    let destination = destination.split('#').next().unwrap_or("/");
-    format!("{destination}#{TOTP_CHALLENGE_FRAGMENT_KEY}={challenge_token}")
-}
-
 /// Attaches a `Set-Cookie` header clearing the provider-scoped OAuth state cookie.
 fn oauth_error_response(state: &AppState, provider: &str, err: AppError) -> Response {
     let mut resp = err.into_response();
@@ -147,6 +139,34 @@ fn clear_state_cookie(resp: &mut Response, state: &AppState, provider: &str) {
             .oauth_service
             .clear_state_cookie_for_provider(provider),
     );
+}
+
+/// Builds the HttpOnly cookie that hands a pending 2FA challenge to the app on the
+/// browser path. Script-unreadable and expiring with the challenge.
+fn build_totp_challenge_cookie(
+    session: &crate::config::SessionConfig,
+    challenge_token: &str,
+    ttl_secs: u64,
+) -> Result<header::HeaderValue, AppError> {
+    let mut parts = vec![
+        format!("{TOTP_CHALLENGE_COOKIE}={challenge_token}"),
+        format!("Max-Age={ttl_secs}"),
+        // The destination is arbitrary, so the session's `cookie_path` could hide this
+        // from it. Root scope keeps the short-lived, HttpOnly token reachable there.
+        "Path=/".to_string(),
+        format!("SameSite={}", session.cookie_same_site),
+        "HttpOnly".to_string(),
+    ];
+    if session.cookie_secure {
+        parts.push("Secure".to_string());
+    }
+    if let Some(domain) = &session.cookie_domain {
+        parts.push(format!("Domain={domain}"));
+    }
+    header::HeaderValue::from_str(&parts.join("; ")).map_err(|_| {
+        tracing::error!(event = "cookie_build_failed", kind = "totp_challenge");
+        AppError::Internal
+    })
 }
 
 fn check_redirect_url(redirect_url: Option<String>) -> Result<Option<String>, AppError> {
@@ -229,10 +249,11 @@ fn wants_oauth_json(headers: &HeaderMap, query_type: Option<&str>) -> bool {
     })
 }
 
-/// GET /auth/oauth/{provider} (and /api/auth/oauth/{provider})
+/// POST /auth/oauth/{provider} (and /api/auth/oauth/{provider})
 ///
 /// Initiates the OAuth authorization flow, generating a signed state cookie and
-/// returning a 302 redirect to the provider's authorization endpoint.
+/// returning a 302 redirect to the provider's authorization endpoint. Sits behind
+/// `csrf_middleware`: a request carrying a session cookie must present the CSRF pair.
 pub async fn oauth_initiate(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -265,7 +286,7 @@ pub async fn oauth_initiate(
     resp
 }
 
-/// GET /auth/oauth/{provider}/link (and /api/auth/oauth/{provider}/link)
+/// POST /auth/oauth/{provider}/link/initiate (and /api/auth/oauth/{provider}/link/initiate)
 ///
 /// Initiates an authenticated account linking flow, embedding user_id in the signed state.
 pub async fn oauth_link_initiate(
@@ -329,9 +350,10 @@ pub async fn oauth_callback(
 
 /// POST /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
 ///
-/// Handles Apple `form_post` responses. The route is CSRF-exempt by construction:
-/// `public_oauth_routes` is never wrapped in `csrf_middleware`, and the signed
-/// `state` parameter supplies the cross-site request binding instead.
+/// Handles Apple `form_post` responses. Callbacks live in
+/// `public_oauth_callback_routes`, which is deliberately CSRF-exempt (unlike
+/// `public_oauth_routes`, the initiation router that `csrf_middleware` wraps):
+/// the signed `state` parameter supplies the cross-site request binding instead.
 pub async fn oauth_callback_post(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -372,6 +394,61 @@ fn log_callback_failure(
         ip = ?ip,
         user_agent = user_agent.map(truncate_for_log),
     );
+}
+
+/// True when a callback presents a live session belonging to a different user.
+///
+/// Swapping a live session for another user's is login CSRF. Only a resolved
+/// session can conflict: an absent, expired, or invalid cookie carries no live
+/// authority, so the normal login path must proceed unchanged.
+fn callback_session_conflict(presented: Option<&Session>, resolved_user_id: Uuid) -> bool {
+    presented.is_some_and(|session| session.user_id != resolved_user_id)
+}
+
+/// Classify a presented-session lookup for the callback conflict guard.
+///
+/// Only an explicit not-found or expired result means the cookie carries no
+/// live authority. Every other error surfaces so the caller fails closed
+/// instead of treating an uninspectable session as absent.
+fn classify_presented_session(
+    lookup: Result<Session, AppError>,
+) -> Result<Option<Session>, AppError> {
+    match lookup {
+        Ok(session) => Ok(Some(session)),
+        Err(AppError::SessionNotFound | AppError::SessionExpired) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve the session cookie presented to a callback, if it carries live authority.
+async fn resolve_presented_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<Session>, AppError> {
+    let Some(raw) = read_session_cookie(headers, &state.config.session.cookie_name) else {
+        return Ok(None);
+    };
+    classify_presented_session(state.session_service.get_session(&raw).await)
+}
+
+/// Best-effort discard of a session minted for a callback that is being rejected.
+///
+/// The raw token never reaches the client, so a surviving row is unusable, but
+/// one retry covers a transient store error before the final failure is logged.
+async fn discard_minted_session(state: &AppState, raw_token: &str) {
+    let mut last_error = None;
+    for _ in 0..2 {
+        match state.session_service.invalidate_session(raw_token).await {
+            Ok(()) => return,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        tracing::error!(
+            event = "oauth_callback_session_cleanup_failed",
+            error = %error,
+        );
+    }
 }
 
 async fn handle_callback_internal(
@@ -454,6 +531,39 @@ async fn handle_callback_internal(
                 return resp;
             }
 
+            // Never overwrite a different user's live session with the OAuth user's:
+            // that is login CSRF. Only a resolvable session for another user conflicts;
+            // an absent or expired cookie carries no live authority.
+            // Residual (accepted): Apple's cross-site `form_post` POST does not carry
+            // the `SameSite=Lax` session cookie, so a victim with a live session looks
+            // cookie-less here and the guard cannot see what it protects. Closing that
+            // needs an anonymous intent token bound to the callback, which is out of
+            // scope; the signed state still binds the request to the initiating browser.
+            let presented_session = match resolve_presented_session(state, headers).await {
+                Ok(session) => session,
+                Err(error) => {
+                    // A failed lookup is not evidence of no authority: reject rather
+                    // than overwrite a session that could not be inspected.
+                    tracing::error!(
+                        event = "oauth_callback_session_lookup_failed",
+                        error = %error,
+                    );
+                    discard_minted_session(state, &result.raw_token).await;
+                    return oauth_error_response(state, provider, AppError::Internal);
+                }
+            };
+            if callback_session_conflict(presented_session.as_ref(), result.user.id) {
+                // The service mints the session before this handler can see the
+                // conflict; drop it so the rejected callback leaves nothing usable.
+                // The victim's presented session is never touched.
+                discard_minted_session(state, &result.raw_token).await;
+                tracing::warn!(
+                    event = "oauth_callback_session_conflict",
+                    provider = provider,
+                );
+                return oauth_error_response(state, provider, AppError::OAuthStateInvalid);
+            }
+
             let sanitized_redirect = safe_oauth_redirect(&result.redirect_url);
 
             let mut resp = if wants_json {
@@ -496,6 +606,9 @@ async fn handle_callback_internal(
             redirect_url,
             clear_cookie_header,
         } => {
+            // A browser cannot read a JSON body on a navigation, so it gets the
+            // challenge in an HttpOnly cookie and a redirect back to the destination.
+            // API clients keep the body handoff. The token never enters a URL.
             let mut resp = if wants_json {
                 (
                     StatusCode::OK,
@@ -503,13 +616,21 @@ async fn handle_callback_internal(
                 )
                     .into_response()
             } else {
-                let location = totp_challenge_location(&redirect_url, &challenge_token);
-                match header::HeaderValue::from_str(&location) {
-                    Ok(value) => (StatusCode::FOUND, [(header::LOCATION, value)]).into_response(),
-                    // Unreachable: `safe_oauth_redirect` rejects control characters and the
-                    // minted challenge is hex. Fail loudly rather than emit a broken header.
-                    Err(_) => return oauth_error_response(state, provider, AppError::Internal),
-                }
+                let cookie = match build_totp_challenge_cookie(
+                    &state.config.session,
+                    &challenge_token,
+                    state.config.totp.challenge_token_ttl_secs,
+                ) {
+                    Ok(cookie) => cookie,
+                    Err(error) => return oauth_error_response(state, provider, error),
+                };
+                let mut resp = (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, safe_oauth_redirect(&redirect_url))],
+                )
+                    .into_response();
+                resp.headers_mut().append(header::SET_COOKIE, cookie);
+                resp
             };
             append_set_cookie(&mut resp, &clear_cookie_header);
             resp
@@ -578,15 +699,49 @@ pub async fn link_account(
 
 /// POST /auth/oauth/{provider}/unlink (and /api/auth/oauth/{provider}/unlink)
 ///
-/// Unlinks an external identity, preventing lockout if no password remains.
+/// Unlinks an external identity, preventing lockout if no password remains. Requires a
+/// fresh-auth proof (the current password or a live TOTP code) and charges the shared
+/// `totp:ip`/`totp:user` budgets, so a stolen session cookie alone cannot remove a sign-in
+/// method. The proof is checked before the service's last-factor guard runs, and a password
+/// proof is re-checked against the live credential under the `users` row lock so a reset
+/// that committed while Argon2 ran cannot authorise the unlink. The residual window is the
+/// gap between that check and the service's own row lock: closing it needs the verified PHC
+/// threaded into `OAuthService::unlink_account`, which is outside this handler boundary.
 pub async fn unlink_account(
     State(state): State<AppState>,
     AuthUser { user_id, .. }: AuthUser,
     Path(provider): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection_response(rejection),
+    };
+    let proof = match request.into_proof() {
+        Ok(proof) => proof,
+        Err(error) => return service_error_response(error),
+    };
+
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
+
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    if let Err(response) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
+        return *response;
+    }
+    let verified = match verify_fresh_proof(&state, user_id, &proof, &client_ip).await {
+        Ok(verified) => verified,
+        Err(error) => return service_error_response(error),
+    };
+    if let VerifiedProof::Password(verified_hash) = &verified
+        && let Err(error) = ensure_password_proof_current(&state, user_id, verified_hash).await
+    {
+        return service_error_response(error);
+    }
+
     if let Err(e) = state.oauth_service.unlink_account(user_id, &provider).await {
         return oauth_error_response(&state, &provider, e);
     }
@@ -600,13 +755,18 @@ pub async fn unlink_account(
 pub fn routes(state: AppState) -> Router {
     let authenticated_csrf_routes = Router::new()
         .route(
+            "/oauth/{provider}/link/initiate",
+            axum::routing::post(oauth_link_initiate),
+        )
+        .route(
             "/oauth/{provider}/link",
             axum::routing::post(link_account)
                 .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
         )
         .route(
             "/oauth/{provider}/unlink",
-            axum::routing::post(unlink_account),
+            axum::routing::post(unlink_account)
+                .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -619,25 +779,29 @@ pub fn routes(state: AppState) -> Router {
 
     let authenticated_read_routes = Router::new()
         .route("/oauth/accounts", axum::routing::get(list_accounts))
-        .route(
-            "/oauth/{provider}/link",
-            axum::routing::get(oauth_link_initiate),
-        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
         ));
 
+    // Login initiation is public but must not be a state-changing GET: CSRF only, no auth.
     let public_oauth_routes = Router::new()
-        .route("/oauth/{provider}", axum::routing::get(oauth_initiate))
-        .route(
-            "/oauth/{provider}/callback",
-            axum::routing::get(oauth_callback)
-                .post(oauth_callback_post)
-                .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
-        );
+        .route("/oauth/{provider}", axum::routing::post(oauth_initiate))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            csrf_middleware,
+        ));
+
+    // Callbacks stay CSRF-exempt: the signed state binds them (Apple `form_post` too).
+    let public_oauth_callback_routes = Router::new().route(
+        "/oauth/{provider}/callback",
+        axum::routing::get(oauth_callback)
+            .post(oauth_callback_post)
+            .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
+    );
 
     public_oauth_routes
+        .merge(public_oauth_callback_routes)
         .merge(authenticated_read_routes)
         .merge(authenticated_csrf_routes)
         .with_state(state)
@@ -687,31 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn test_totp_challenge_location_appends_fragment_to_a_sanitized_destination() {
-        let token = "a".repeat(64);
-        assert_eq!(
-            totp_challenge_location("/app/settings", &token),
-            format!("/app/settings#totp_challenge={token}")
-        );
-        // An existing query survives: the fragment separator is not a query separator.
-        assert_eq!(
-            totp_challenge_location("/app/home?tab=1", &token),
-            format!("/app/home?tab=1#totp_challenge={token}")
-        );
-        // A destination that already carries a fragment cannot carry the challenge too.
-        assert_eq!(
-            totp_challenge_location("/app/home#section", &token),
-            format!("/app/home#totp_challenge={token}")
-        );
-        for rejected in ["https://evil.com", "//evil.com", "/with\rnewline", ""] {
-            assert_eq!(
-                totp_challenge_location(rejected, &token),
-                format!("/#totp_challenge={token}")
-            );
-        }
-    }
-
-    #[test]
     fn test_header_value_rejects_unencodable_cookie_bytes() {
         // Probe result: `HeaderValue::from_str` rejects C0 controls and DEL
         // but accepts obs-text (>= 0x80), which `is_valid_cookie_path` also
@@ -721,6 +860,51 @@ mod tests {
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\n").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{7f}").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{80}").is_ok());
+    }
+
+    #[test]
+    fn test_totp_challenge_cookie_is_httponly_and_bounded() {
+        let session = crate::config::SessionConfig::default();
+        let cookie = build_totp_challenge_cookie(&session, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(cookie.starts_with("totp_challenge=abc123"));
+        assert!(cookie.contains("Max-Age=600"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("Path=/"));
+        assert!(
+            cookie.contains("Secure"),
+            "the default session config is Secure"
+        );
+
+        let insecure = crate::config::SessionConfig {
+            cookie_secure: false,
+            ..Default::default()
+        };
+        let cookie = build_totp_challenge_cookie(&insecure, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(!cookie.contains("Secure"), "Secure follows the config");
+
+        // A scoped session cookie path must not hide the challenge from the destination.
+        let scoped = crate::config::SessionConfig {
+            cookie_path: "/auth".to_string(),
+            ..Default::default()
+        };
+        let cookie = build_totp_challenge_cookie(&scoped, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(
+            cookie.contains("Path=/;"),
+            "challenge cookie stays root-scoped"
+        );
+        assert!(!cookie.contains("Path=/auth"));
     }
 
     #[test]
@@ -826,6 +1010,66 @@ mod tests {
         ));
         assert!(!wants_oauth_json(&HeaderMap::new(), None));
         assert!(wants_oauth_json(&HeaderMap::new(), Some("bearer")));
+    }
+
+    #[test]
+    fn test_callback_session_conflict_only_for_a_different_live_user() {
+        let resolved = Uuid::new_v4();
+        let session = |user_id: Uuid| {
+            let now = chrono::Utc::now();
+            Session {
+                id: Uuid::new_v4(),
+                user_id,
+                token_hash: "hash".to_string(),
+                created_at: now,
+                last_active_at: now,
+                absolute_expires_at: now + chrono::Duration::hours(1),
+                session_type: "cookie".to_string(),
+                csrf_token: Some("csrf".to_string()),
+            }
+        };
+
+        // Absent cookie: no live authority, never a conflict.
+        assert!(!callback_session_conflict(None, resolved));
+
+        // Same user: the callback may refresh its own session.
+        let same = session(resolved);
+        assert!(!callback_session_conflict(Some(&same), resolved));
+
+        // Different user: the callback must not overwrite the live session.
+        let other = session(Uuid::new_v4());
+        assert!(callback_session_conflict(Some(&other), resolved));
+    }
+
+    #[test]
+    fn test_presented_session_lookup_only_absence_means_no_authority() {
+        let now = chrono::Utc::now();
+        let live = Session {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            token_hash: "hash".to_string(),
+            created_at: now,
+            last_active_at: now,
+            absolute_expires_at: now + chrono::Duration::hours(1),
+            session_type: "cookie".to_string(),
+            csrf_token: Some("csrf".to_string()),
+        };
+
+        assert!(matches!(classify_presented_session(Ok(live)), Ok(Some(_))));
+        // Explicit absence is the only outcome that means "no live authority".
+        assert!(matches!(
+            classify_presented_session(Err(AppError::SessionNotFound)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            classify_presented_session(Err(AppError::SessionExpired)),
+            Ok(None)
+        ));
+        // Any other lookup failure must fail closed, never read as absent.
+        assert!(matches!(
+            classify_presented_session(Err(AppError::Internal)),
+            Err(AppError::Internal)
+        ));
     }
 
     #[tokio::test]

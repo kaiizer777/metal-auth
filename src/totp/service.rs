@@ -143,16 +143,28 @@ impl TotpService {
         code: &str,
         _ip: &str,
     ) -> Result<(), AppError> {
-        let mut transaction = self.store.begin().await?;
-        let reference = transaction.now().await?;
-        if let Err(error) = self
-            .confirm_enrollment_at(&mut *transaction, user_id, code, reference)
-            .await
-        {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-        transaction.commit().await
+        let store = self.store.clone();
+        // The per-user lock is a real write on Mongo, so a concurrent TOTP transaction for
+        // the same user can surface as a retryable write conflict; retry the whole body.
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                // Same order as a login check: the per-user lock first, then one database clock
+                // read, so the code check and the tombstone insert sit in one serialized section.
+                transaction.lock_totp_user(user_id).await?;
+                let reference = transaction.now().await?;
+                if let Err(error) = self
+                    .confirm_enrollment_at(&mut *transaction, user_id, code, reference)
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                transaction.commit().await
+            }
+        })
+        .await
     }
 
     /// Confirmation body against one explicit clock reference.
@@ -180,7 +192,23 @@ impl TotpService {
 
         let encrypted_secret = record.encrypted_secret;
         let secret = self.decrypt_totp_secret(&encrypted_secret)?;
-        verify_totp_code_at(secret.as_ref(), code, totp_counter_at(reference))?;
+        let step = verify_totp_code_at(secret.as_ref(), code, totp_counter_at(reference))?;
+
+        // Burn the enrolment code in the same transaction as the activation: it is a
+        // second-factor proof, and without a tombstone it still passes at login inside its
+        // ±1-step window. `Ok(false)` means the accepted step's window already passed.
+        let replay_hash = compute_code_replay_hash(code);
+        let window_end = code_window_end(step).ok_or(AppError::TotpCodeInvalid)?;
+        let prune_age_secs = i64::try_from(self.config.totp.used_code_prune_age_secs)
+            .map_err(|_| AppError::Internal)?;
+        let prune_cutoff = reference - Duration::seconds(prune_age_secs);
+        let inserted = transaction
+            .totp()
+            .record_used_code_guarded(user_id, &replay_hash, reference, window_end, prune_cutoff)
+            .await?;
+        if !inserted {
+            return Err(AppError::TotpCodeInvalid);
+        }
 
         self.activate_pending_secret(transaction, user_id, &encrypted_secret)
             .await
@@ -231,15 +259,24 @@ impl TotpService {
     ///
     /// `ip` is part of the Part 3 handler contract; rate limiting is handler-owned.
     pub async fn verify_totp(&self, user_id: Uuid, code: &str, _ip: &str) -> Result<(), AppError> {
-        let mut transaction = self.store.begin().await?;
-        if let Err(error) = self
-            .verify_and_record_totp(&mut *transaction, user_id, code)
-            .await
-        {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-        transaction.commit().await
+        let store = self.store.clone();
+        // The per-user lock is a real write on Mongo, so a concurrent TOTP transaction for
+        // the same user can surface as a retryable write conflict; retry the whole body.
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                if let Err(error) = self
+                    .verify_and_record_totp(&mut *transaction, user_id, code)
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                transaction.commit().await
+            }
+        })
+        .await
     }
 
     /// Verify `code` and record the use on the caller's transaction.
@@ -738,10 +775,34 @@ impl TotpService {
             .map_err(|_| AppError::Internal)?;
         let expires_at = Utc::now() + Duration::seconds(ttl_seconds);
 
-        self.store
-            .totp()
-            .create_two_factor_token(user_id, &token_hash, credential_hash, expires_at)
-            .await?;
+        // One live challenge per user: a re-mint revokes the prior one, or an old token
+        // stays redeemable after a newer login. The per-user lock serializes mints on
+        // every transactional backend (SQL advisory lock; a fence bump on the Mongo user
+        // document), and the delete and insert share one transaction so a failure leaves
+        // the prior token intact. The standalone pseudo-transaction commits each write
+        // immediately, so it is rejected before the delete could destroy the prior token.
+        // Retry covers transient write conflicts.
+        let store = self.store.clone();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                if !transaction.is_transactional() {
+                    return Err(AppError::TransactionNotSupported);
+                }
+                transaction.lock_totp_user(user_id).await?;
+                transaction
+                    .totp()
+                    .delete_two_factor_tokens_for_user(user_id)
+                    .await?;
+                transaction
+                    .totp()
+                    .create_two_factor_token(user_id, &token_hash, credential_hash, expires_at)
+                    .await?;
+                transaction.commit().await
+            }
+        })
+        .await?;
 
         Ok(raw_token)
     }
@@ -1030,13 +1091,17 @@ mod tests {
         let raw = decode_totp_secret(secret_base32).expect("decode");
         format!(
             "{:06}",
-            generate_totp(&raw, current_totp_counter()).expect("generate")
+            generate_totp(&raw, current_totp_counter() + 1).expect("generate")
         )
     }
 
     async fn enroll_and_confirm(ctx: &DbTestContext, user_id: Uuid) -> EnrollTotpResponse {
         let response = ctx.service.enroll_totp(user_id).await.expect("enroll");
-        let code = current_code(&response.secret_base32);
+        let raw = decode_totp_secret(&response.secret_base32).expect("decode");
+        // Confirm at the current step: deterministic across a step boundary and skew.
+        // Later assertions use the next step, which confirm leaves fresh.
+        let counter = current_totp_counter();
+        let code = format!("{:06}", generate_totp(&raw, counter).expect("generate"));
         ctx.service
             .confirm_enrollment(user_id, &code, "127.0.0.1")
             .await
@@ -1205,6 +1270,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirm_burns_the_enrolment_code() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let user_id = create_user(&ctx, true, &fixture_password()).await;
+        let response = ctx.service.enroll_totp(user_id).await.expect("enroll");
+        let code = current_code(&response.secret_base32);
+
+        ctx.service
+            .confirm_enrollment(user_id, &code, "127.0.0.1")
+            .await
+            .expect("confirm");
+
+        assert_eq!(count_used_code(&ctx.pool, user_id, &code).await, 1);
+        assert!(matches!(
+            ctx.service.verify_totp(user_id, &code, "ip").await,
+            Err(AppError::TotpCodeReplayed)
+        ));
+    }
+
+    #[tokio::test]
     async fn confirm_cannot_activate_a_replaced_pending_enrollment() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1246,7 +1332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmation_and_verification_verify_against_the_same_database_clock() {
+    async fn confirmation_burns_the_code_against_the_database_clock() {
         let Some(ctx) = setup_db_context().await else {
             return;
         };
@@ -1261,10 +1347,8 @@ mod tests {
             .await
             .expect("database clock");
         let reference = reference + Duration::seconds(90);
-        let code = format!(
-            "{:06}",
-            generate_totp(&raw, totp_counter_at(reference)).expect("generate")
-        );
+        let counter = totp_counter_at(reference);
+        let code = format!("{:06}", generate_totp(&raw, counter).expect("generate"));
 
         let mut transaction = ctx.store.begin().await.expect("transaction");
         ctx.service
@@ -1273,10 +1357,22 @@ mod tests {
             .expect("confirmation must verify against the database clock");
         transaction.commit().await.expect("commit");
 
+        assert!(
+            matches!(
+                ctx.service
+                    .verify_totp_at_reference(user_id, &code, reference)
+                    .await,
+                Err(AppError::TotpCodeReplayed)
+            ),
+            "the code spent at confirmation cannot be spent again at login"
+        );
+
+        // One step later is outside the burned hash and still inside the acceptance band.
+        let next = format!("{:06}", generate_totp(&raw, counter + 1).expect("generate"));
         ctx.service
-            .verify_totp_at_reference(user_id, &code, reference)
+            .verify_totp_at_reference(user_id, &next, reference)
             .await
-            .expect("a code accepted at confirmation must be accepted at verification");
+            .expect("the next step is accepted");
 
         // The public entry point is the only production caller of the pinned body; drive it
         // so the wrapper stays on the path the test exercises.
@@ -1329,7 +1425,7 @@ mod tests {
             ctx.service.verify_totp(user_id, &code, "ip").await,
             Err(AppError::TotpCodeReplayed)
         ));
-        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
+        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 2);
     }
 
     #[tokio::test]
@@ -1340,7 +1436,7 @@ mod tests {
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let response = enroll_and_confirm(&ctx, user_id).await;
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        let step = current_totp_counter();
+        let step = current_totp_counter() + 1;
         let code = format!("{:06}", generate_totp(&raw, step).expect("generate"));
 
         ctx.service
@@ -1356,7 +1452,7 @@ mod tests {
                 "same code was accepted at counter {counter}"
             );
         }
-        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
+        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 2);
     }
 
     #[tokio::test]
@@ -1367,7 +1463,8 @@ mod tests {
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let response = enroll_and_confirm(&ctx, user_id).await;
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        let step = current_totp_counter();
+        // Two steps ahead so T-1 is the fresh step confirm left unburned.
+        let step = current_totp_counter() + 2;
         let code = format!("{:06}", generate_totp(&raw, step).expect("generate"));
 
         ctx.service
@@ -1390,7 +1487,7 @@ mod tests {
             ctx.service.verify_totp_at(user_id, &code, step + 1).await,
             Err(AppError::TotpCodeReplayed)
         ));
-        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
+        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 2);
     }
 
     #[tokio::test]
@@ -1457,7 +1554,8 @@ mod tests {
         );
 
         // A verify 241s later outlives the minimum 120s prune age and removes the row.
-        let fresher = format!("{:06}", generate_totp(&raw, step + 8).expect("generate"));
+        // One step past the reference so the fresh code is not the confirm-burned step.
+        let fresher = format!("{:06}", generate_totp(&raw, step + 9).expect("generate"));
         ctx.service
             .verify_totp_at_reference(user_id, &fresher, used_at + Duration::seconds(241))
             .await
@@ -1612,11 +1710,12 @@ mod tests {
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
         let counter = totp_counter_at(database_now(&ctx).await);
 
-        // The matched step is the current one, so the write is a full step inside the bound.
-        let live_end = code_window_end(counter).expect("bound");
-        let live = format!("{:06}", generate_totp(&raw, counter).expect("generate"));
+        // Confirm burned the current step, so the live proof uses the next one; the
+        // reference is the last second its window still covers.
+        let live = format!("{:06}", generate_totp(&raw, counter + 1).expect("generate"));
+        let live_reference = code_window_end(counter + 1).expect("bound") - Duration::seconds(1);
         ctx.service
-            .verify_totp_at_reference(user_id, &live, live_end - Duration::seconds(1))
+            .verify_totp_at_reference(user_id, &live, live_reference)
             .await
             .expect("the last accepted second must still verify");
         assert_eq!(count_used_code(&ctx.pool, user_id, &live).await, 1);
@@ -1735,12 +1834,14 @@ mod tests {
             .expect("record");
         transaction.commit().await.expect("commit");
 
-        let used_at: DateTime<Utc> =
-            sqlx::query_scalar("SELECT used_at FROM totp_used_codes WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&ctx.pool)
-                .await
-                .expect("stored used_at");
+        let used_at: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT used_at FROM totp_used_codes WHERE user_id = $1 AND code_hash = $2",
+        )
+        .bind(user_id)
+        .bind(compute_code_replay_hash(&code))
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("stored used_at");
 
         assert_eq!(
             used_at, reference,
@@ -1760,7 +1861,7 @@ mod tests {
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let response = enroll_and_confirm(&ctx, user_id).await;
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        let step = current_totp_counter();
+        let step = current_totp_counter() + 1;
         let code = format!("{:06}", generate_totp(&raw, step).expect("generate"));
         let replay_hash = compute_code_replay_hash(&code);
 
@@ -1778,7 +1879,7 @@ mod tests {
             .verify_totp_at(user_id, &code, step)
             .await
             .expect("stale row must be pruned");
-        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
+        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 2);
     }
 
     #[tokio::test]
@@ -1802,7 +1903,12 @@ mod tests {
             ctx.service.verify_totp(user_id, "12345", "ip").await,
             Err(AppError::TotpCodeInvalid)
         ));
-        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 0);
+        assert_eq!(
+            count_used_code(&ctx.pool, user_id, &distant_code).await,
+            0,
+            "a rejected code must leave no tombstone for its hash"
+        );
+        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
     }
 
     #[tokio::test]
@@ -1858,7 +1964,7 @@ mod tests {
         }
         assert_eq!(accepted, 1);
         assert_eq!(replayed, 4);
-        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
+        assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 2);
     }
 
     #[tokio::test]
@@ -1979,8 +2085,8 @@ mod tests {
         assert!(ctx.service.is_totp_enabled(user_id).await.expect("state"));
         assert_eq!(
             count_rows(&ctx.pool, "two_factor_tokens", user_id).await,
-            2,
-            "a rejected disable must leave challenges retryable"
+            1,
+            "a rejected disable must leave the surviving challenge retryable"
         );
 
         ctx.service
@@ -2157,8 +2263,8 @@ mod tests {
         );
         assert_eq!(
             count_rows(&ctx.pool, "totp_used_codes", user_id).await,
-            1,
-            "the login's replay row must survive the rejected disable"
+            2,
+            "the enrolment and login replay rows must survive the rejected disable"
         );
     }
 
@@ -2285,6 +2391,39 @@ mod tests {
             ctx.service.validate_two_factor_token(&token).await,
             Err(AppError::TwoFactorTokenInvalid)
         ));
+    }
+
+    #[tokio::test]
+    async fn minting_a_challenge_revokes_the_previous_one() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let user_id = create_user(&ctx, true, &fixture_password()).await;
+        let credential = credential_hash(&ctx, user_id).await;
+
+        let first = ctx
+            .service
+            .generate_two_factor_token(user_id, &credential)
+            .await
+            .expect("first mint");
+        let second = ctx
+            .service
+            .generate_two_factor_token(user_id, &credential)
+            .await
+            .expect("second mint");
+
+        assert_eq!(count_rows(&ctx.pool, "two_factor_tokens", user_id).await, 1);
+        assert!(matches!(
+            ctx.service.validate_two_factor_token(&first).await,
+            Err(AppError::TwoFactorTokenInvalid)
+        ));
+        assert_eq!(
+            ctx.service
+                .validate_two_factor_token(&second)
+                .await
+                .expect("the latest challenge validates"),
+            user_id
+        );
     }
 
     #[tokio::test]
@@ -2452,26 +2591,24 @@ mod tests {
         };
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let credential = credential_hash(&ctx, user_id).await;
-        let expired = ctx
-            .service
-            .generate_two_factor_token(user_id, &credential)
-            .await
-            .expect("mint expiring challenge");
         let live = ctx
             .service
             .generate_two_factor_token(user_id, &credential)
             .await
             .expect("mint live challenge");
 
-        let expired_hash = hash_token(&expired).expect("hash expiring challenge");
-        sqlx::query(
-            "UPDATE two_factor_tokens SET expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' \
-             WHERE token_hash = $1",
-        )
-        .bind(&expired_hash[..])
-        .execute(&ctx.pool)
-        .await
-        .expect("expire");
+        // Mint is single-live, so the expired row is seeded directly instead of minted.
+        let (expired, expired_hash) = generate_token();
+        ctx.store
+            .totp()
+            .create_two_factor_token(
+                user_id,
+                &expired_hash,
+                &credential,
+                Utc::now() - Duration::seconds(1),
+            )
+            .await
+            .expect("seed expired challenge");
 
         // Global reap: other users' rows may exist, so assert on this user's rows only.
         // Same `expires_at <= NOW()` predicate as the retired pool-typed helper,

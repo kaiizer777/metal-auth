@@ -505,3 +505,62 @@ fn test_mongo_database_name_bounded_and_sanitized() {
         full_name.len()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_totp_locks_serialize_on_the_user_document() {
+    let mongo_env = ["MONGODB_URI", "MONGODB_URL", "MONGO_URL"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok());
+    if !mongo_env {
+        eprintln!(
+            "skipping concurrent_totp_locks_serialize_on_the_user_document: MONGODB_URI not set"
+        );
+        return;
+    }
+    let Some(fixture) = get_test_mongo_store().await else {
+        return;
+    };
+    let store = &fixture.store;
+    let user = store
+        .users()
+        .create_user(
+            &format!("mongo_lock_{}@example.com", Uuid::new_v4()),
+            "hash",
+        )
+        .await
+        .expect("create user");
+
+    let mut holder = store.begin().await.expect("holder transaction");
+    holder.lock_totp_user(user.id).await.expect("holder lock");
+
+    // Mongo answers the second write with a retryable conflict instead of blocking,
+    // so either outcome proves the first holder is exclusive.
+    let contender = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut tx = store.begin().await.expect("contender transaction");
+        tx.lock_totp_user(user.id).await
+    })
+    .await;
+    assert!(
+        matches!(contender, Err(_) | Ok(Err(_))),
+        "a second mint must not take the lock while the first holds it: {contender:?}"
+    );
+
+    holder.commit().await.expect("holder commit");
+
+    // A timed-out contender aborts on drop asynchronously, so retry briefly.
+    let mut relocked = false;
+    for _ in 0..10 {
+        let mut tx = store.begin().await.expect("after transaction");
+        if tx.lock_totp_user(user.id).await.is_ok() {
+            tx.commit().await.expect("after commit");
+            relocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        relocked,
+        "the lock must be available once the holder commits"
+    );
+    fixture.teardown().await;
+}

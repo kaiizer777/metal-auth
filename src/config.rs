@@ -1334,6 +1334,10 @@ pub struct SessionConfig {
     pub max_active_sessions_per_user: usize,
 }
 
+/// HttpOnly cookie carrying a pending second-factor challenge on the browser
+/// OAuth path. Reserved: the session cookie must never share its name.
+pub const TOTP_CHALLENGE_COOKIE: &str = "totp_challenge";
+
 pub fn default_cookie_name() -> String {
     "sid".into()
 }
@@ -1423,6 +1427,13 @@ impl SessionConfig {
             return Err(ConfigError::InvalidValue {
                 field: "cookie_name",
                 reason: "must contain only valid non-control ASCII characters without semicolons",
+            });
+        }
+        // Same name and path as the session cookie lets the challenge overwrite it.
+        if self.cookie_name == TOTP_CHALLENGE_COOKIE {
+            return Err(ConfigError::InvalidValue {
+                field: "cookie_name",
+                reason: "is reserved for the TOTP challenge cookie",
             });
         }
         if self.cookie_path.trim().is_empty() {
@@ -3334,6 +3345,22 @@ mod tests {
             ..SessionConfig::default()
         };
         assert!(sc_nl.validate().is_err());
+    }
+
+    #[test]
+    fn config_validate_rejects_reserved_totp_challenge_cookie_name() {
+        let sc = SessionConfig {
+            cookie_name: TOTP_CHALLENGE_COOKIE.into(),
+            ..SessionConfig::default()
+        };
+        assert!(matches!(
+            sc.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_name",
+                ..
+            })
+        ));
+        assert!(SessionConfig::default().validate().is_ok());
     }
 
     #[test]

@@ -143,7 +143,7 @@ async fn start_oauth_flow_with_challenge(
     provider: &str,
 ) -> (String, String, String) {
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri(format!("/auth/oauth/{provider}"))
         .body(Body::empty())
         .expect("build initiate request");
@@ -332,7 +332,7 @@ async fn e2e_totp_two_factor_interception_and_verify() {
             "/auth/totp/verify",
             json!({
                 "challenge_token": challenge_token,
-                "code": totp_code(&secret),
+                "code": next_totp_code(&secret),
             }),
         )
         .await;

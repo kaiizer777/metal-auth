@@ -200,6 +200,9 @@ impl StoreTx for FakeTx {
     fn totp(&mut self) -> &mut dyn TotpStore {
         &mut self.subs.totp
     }
+    fn is_transactional(&self) -> bool {
+        true
+    }
     async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
         Ok(())
     }
@@ -1035,6 +1038,26 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .await
         .expect("minted session validates");
 
+    // Logout must work on every backend: revocation is store-only and must not
+    // build a default (Postgres) config on a mysql/mongodb build.
+    state
+        .auth_service
+        .logout(&raw)
+        .await
+        .expect("logout revokes the minted session");
+    assert!(
+        matches!(
+            state.session_service.get_session(&raw).await,
+            Err(AppError::SessionNotFound)
+        ),
+        "a logged-out session must no longer validate"
+    );
+    state
+        .auth_service
+        .logout(&raw)
+        .await
+        .expect("a second logout is idempotent");
+
     let wrong_password = format!("{password}X");
     let wrong = state
         .auth_service
@@ -1137,13 +1160,16 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .enroll_totp(user_id)
         .await
         .expect("totp enroll");
-    let confirm_code = common::totp_code(&enrollment.secret_base32);
+    let confirm_code = common::code_at(
+        &enrollment.secret_base32,
+        metal_auth::totp::crypto::current_totp_counter(),
+    );
     state
         .totp_service
         .confirm_enrollment(user_id, &confirm_code, "127.0.0.1")
         .await
         .expect("totp confirm");
-    let code = common::totp_code(&enrollment.secret_base32);
+    let code = common::next_totp_code(&enrollment.secret_base32);
     state
         .totp_service
         .verify_totp(user_id, &code, "127.0.0.1")
@@ -1472,7 +1498,7 @@ async fn mongo_gate_vs_activation_race_linearizes() {
             .enroll_totp(proof.user_id)
             .await
             .expect("enroll");
-        let code = common::totp_code(&enrolled.secret_base32);
+        let code = common::next_totp_code(&enrolled.secret_base32);
 
         let totp_service = app.state.totp_service.clone();
         let user_id = proof.user_id;

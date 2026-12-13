@@ -47,11 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `routes_with_app_state`, `routes_with_state`, and `totp::routes`/`totp_routes` all reject a keyless
   configuration, and the three that previously returned a bare `Router` now return
   `Result<Router, AppError>`.
-- **Breaking:** `OAuthCallbackOutcome::TwoFactorRequired` still carries the saved destination, but a
-  browser OAuth login that requires a second factor now receives the same `200` JSON challenge body
-  as bearer and JSON clients instead of a `302` to `<destination>#totp_challenge=<token>`. The
-  challenge never appears in a `Location`, query, or fragment: a fragment leaked the
-  half-authenticated token into browser history, bookmarks, and destination-page JavaScript.
+- **Breaking:** `OAuthCallbackOutcome::TwoFactorRequired` still carries the saved destination. A
+  browser OAuth login that requires a second factor is now a `302` back to the sanitized
+  destination with the challenge in a short-lived `HttpOnly` `totp_challenge` cookie, instead of
+  the former `<destination>#totp_challenge=<token>` fragment; bearer and JSON clients keep the
+  `200` JSON challenge body and receive no cookie. The challenge never appears in a `Location`,
+  query, or fragment: a fragment leaked the half-authenticated token into browser history,
+  bookmarks, and destination-page JavaScript.
 - **Breaking:** a TOTP challenge is single-live. Minting a new one revokes the user's prior
   challenges in the same transaction, so a later login invalidates an earlier pending challenge
   (multi-tab and multi-device logins supersede each other, matching the reset flow). The

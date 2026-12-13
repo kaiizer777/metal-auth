@@ -1310,6 +1310,22 @@ async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
     let csrf = session.csrf_token.expect("cookie session carries a csrf token");
     let cookie_name = &app.state.config.session.cookie_name;
 
+    // Cross-site GET navigation to link initiation is gone: 405, POST advertised, no state.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        resp.header(header::ALLOW.as_str()),
+        Some("POST"),
+        "the initiate route must advertise POST only"
+    );
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+
     // Cross-site link initiation: victim session, no CSRF pair → rejected before minting state.
     let req = Request::builder()
         .method(Method::POST)

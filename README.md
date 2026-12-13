@@ -28,8 +28,8 @@
 
 | Capability | Description |
 | :--- | :--- |
-| **🌐 OAuth 2.0 Providers** |**Google**, **GitHub**, **Apple**, Microsoft, Discord, Facebook, and X |
-| **🗄️ Database Backends** | PostgreSQL, MySQL, and MongoDB behind one store trait |
+| **🌐 OAuth 2.0 Providers** |**Google**, **GitHub**, **Apple**, Microsoft, Discord, Facebook, and X. |
+| **🗄️ Database Backends** | PostgreSQL, MySQL, and MongoDB behind one store trait. |
 | **🔐 Argon2id Crypto** | Memory-hard password hashing and constant-time verification out of the box. |
 | **🎟️ Session Lifecycle** | Secure session token generation, validation, rotation, and revocation. |
 | **🚦 Rate Limiting** | Sliding-window rate limiting backed by the shared database store, enforced on bare and hardened routers. |

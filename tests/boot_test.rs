@@ -457,12 +457,15 @@ async fn test_oauth_initiate_rejects_get_on_both_mounts() {
             Some("POST"),
             "path {path} must advertise POST only"
         );
-        assert!(resp.headers().get(header::LOCATION).is_none(), "path {path}");
         assert!(
-            resp.headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .all(|v| v.to_str().map(|s| !s.starts_with("oauth_state=")).unwrap_or(true)),
+            resp.headers().get(header::LOCATION).is_none(),
+            "path {path}"
+        );
+        assert!(
+            resp.headers().get_all(header::SET_COOKIE).iter().all(|v| v
+                .to_str()
+                .map(|s| !s.starts_with("oauth_state="))
+                .unwrap_or(true)),
             "path {path} must not issue a state cookie"
         );
     }

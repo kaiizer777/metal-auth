@@ -1307,7 +1307,9 @@ async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
         .create_session(user_id, "cookie", None, None)
         .await
         .unwrap();
-    let csrf = session.csrf_token.expect("cookie session carries a csrf token");
+    let csrf = session
+        .csrf_token
+        .expect("cookie session carries a csrf token");
     let cookie_name = &app.state.config.session.cookie_name;
 
     // Cross-site GET navigation to link initiation is gone: 405, POST advertised, no state.
@@ -1375,6 +1377,36 @@ async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
     let resp = app.dispatch(req).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+
+    // A planted pair that matches itself but not the session's stored token is rejected.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header("x-csrf-token", "planted")
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token=planted"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+
+    // The valid session-bound pair still starts login initiation while a session exists.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header("x-csrf-token", &csrf)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token={csrf}"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_some());
 
     // Anonymous POST carries no ambient authority and still starts the flow.
     let req = Request::builder()

@@ -422,7 +422,8 @@ async fn oauth_callback_refuses_to_replace_a_different_users_session() {
     let state_token = extract_state_from_location(&resp.headers);
     let state_cookie = extract_cookie_value(&resp.headers, "oauth_state").unwrap();
 
-    let callback_uri = format!("/auth/oauth/google/callback?code=attacker_code&state={state_token}");
+    let callback_uri =
+        format!("/auth/oauth/google/callback?code=attacker_code&state={state_token}");
     let req = Request::builder()
         .method(Method::GET)
         .uri(&callback_uri)
@@ -473,7 +474,8 @@ async fn oauth_callback_refuses_to_replace_a_different_users_session() {
     let state_token = extract_state_from_location(&resp.headers);
     let state_cookie = extract_cookie_value(&resp.headers, "oauth_state").unwrap();
 
-    let callback_uri = format!("/auth/oauth/google/callback?code=attacker_code&state={state_token}");
+    let callback_uri =
+        format!("/auth/oauth/google/callback?code=attacker_code&state={state_token}");
     let req = Request::builder()
         .method(Method::GET)
         .uri(&callback_uri)

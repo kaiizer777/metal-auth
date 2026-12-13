@@ -330,9 +330,10 @@ pub async fn oauth_callback(
 
 /// POST /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
 ///
-/// Handles Apple `form_post` responses. The route is CSRF-exempt by construction:
-/// `public_oauth_routes` is never wrapped in `csrf_middleware`, and the signed
-/// `state` parameter supplies the cross-site request binding instead.
+/// Handles Apple `form_post` responses. Callbacks live in
+/// `public_oauth_callback_routes`, which is deliberately CSRF-exempt (unlike
+/// `public_oauth_routes`, the initiation router that `csrf_middleware` wraps):
+/// the signed `state` parameter supplies the cross-site request binding instead.
 pub async fn oauth_callback_post(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -382,6 +383,52 @@ fn log_callback_failure(
 /// authority, so the normal login path must proceed unchanged.
 fn callback_session_conflict(presented: Option<&Session>, resolved_user_id: Uuid) -> bool {
     presented.is_some_and(|session| session.user_id != resolved_user_id)
+}
+
+/// Classify a presented-session lookup for the callback conflict guard.
+///
+/// Only an explicit not-found or expired result means the cookie carries no
+/// live authority. Every other error surfaces so the caller fails closed
+/// instead of treating an uninspectable session as absent.
+fn classify_presented_session(
+    lookup: Result<Session, AppError>,
+) -> Result<Option<Session>, AppError> {
+    match lookup {
+        Ok(session) => Ok(Some(session)),
+        Err(AppError::SessionNotFound | AppError::SessionExpired) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve the session cookie presented to a callback, if it carries live authority.
+async fn resolve_presented_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<Session>, AppError> {
+    let Some(raw) = read_session_cookie(headers, &state.config.session.cookie_name) else {
+        return Ok(None);
+    };
+    classify_presented_session(state.session_service.get_session(&raw).await)
+}
+
+/// Best-effort discard of a session minted for a callback that is being rejected.
+///
+/// The raw token never reaches the client, so a surviving row is unusable, but
+/// one retry covers a transient store error before the final failure is logged.
+async fn discard_minted_session(state: &AppState, raw_token: &str) {
+    let mut last_error = None;
+    for _ in 0..2 {
+        match state.session_service.invalidate_session(raw_token).await {
+            Ok(()) => return,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        tracing::error!(
+            event = "oauth_callback_session_cleanup_failed",
+            error = %error,
+        );
+    }
 }
 
 async fn handle_callback_internal(
@@ -466,28 +513,30 @@ async fn handle_callback_internal(
 
             // Never overwrite a different user's live session with the OAuth user's:
             // that is login CSRF. Only a resolvable session for another user conflicts;
-            // an absent, expired, or invalid cookie carries no live authority.
-            // Residual (accepted): a cookie-less browser has no session to protect, so
-            // a forced login into the attacker's account is not detectable here.
-            let presented_session =
-                match read_session_cookie(headers, &state.config.session.cookie_name) {
-                    Some(raw) => state.session_service.get_session(&raw).await.ok(),
-                    None => None,
-                };
+            // an absent or expired cookie carries no live authority.
+            // Residual (accepted): Apple's cross-site `form_post` POST does not carry
+            // the `SameSite=Lax` session cookie, so a victim with a live session looks
+            // cookie-less here and the guard cannot see what it protects. Closing that
+            // needs an anonymous intent token bound to the callback, which is out of
+            // scope; the signed state still binds the request to the initiating browser.
+            let presented_session = match resolve_presented_session(state, headers).await {
+                Ok(session) => session,
+                Err(error) => {
+                    // A failed lookup is not evidence of no authority: reject rather
+                    // than overwrite a session that could not be inspected.
+                    tracing::error!(
+                        event = "oauth_callback_session_lookup_failed",
+                        error = %error,
+                    );
+                    discard_minted_session(state, &result.raw_token).await;
+                    return oauth_error_response(state, provider, AppError::Internal);
+                }
+            };
             if callback_session_conflict(presented_session.as_ref(), result.user.id) {
                 // The service mints the session before this handler can see the
                 // conflict; drop it so the rejected callback leaves nothing usable.
                 // The victim's presented session is never touched.
-                if let Err(error) = state
-                    .session_service
-                    .invalidate_session(&result.raw_token)
-                    .await
-                {
-                    tracing::error!(
-                        event = "oauth_callback_conflict_session_cleanup_failed",
-                        error = %error,
-                    );
-                }
+                discard_minted_session(state, &result.raw_token).await;
                 tracing::warn!(
                     event = "oauth_callback_session_conflict",
                     provider = provider,
@@ -904,6 +953,37 @@ mod tests {
         // Different user: the callback must not overwrite the live session.
         let other = session(Uuid::new_v4());
         assert!(callback_session_conflict(Some(&other), resolved));
+    }
+
+    #[test]
+    fn test_presented_session_lookup_only_absence_means_no_authority() {
+        let now = chrono::Utc::now();
+        let live = Session {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            token_hash: "hash".to_string(),
+            created_at: now,
+            last_active_at: now,
+            absolute_expires_at: now + chrono::Duration::hours(1),
+            session_type: "cookie".to_string(),
+            csrf_token: Some("csrf".to_string()),
+        };
+
+        assert!(matches!(classify_presented_session(Ok(live)), Ok(Some(_))));
+        // Explicit absence is the only outcome that means "no live authority".
+        assert!(matches!(
+            classify_presented_session(Err(AppError::SessionNotFound)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            classify_presented_session(Err(AppError::SessionExpired)),
+            Ok(None)
+        ));
+        // Any other lookup failure must fail closed, never read as absent.
+        assert!(matches!(
+            classify_presented_session(Err(AppError::Internal)),
+            Err(AppError::Internal)
+        ));
     }
 
     #[tokio::test]

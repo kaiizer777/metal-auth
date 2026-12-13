@@ -2957,11 +2957,12 @@ fn a6_oauth_service(
     let mut providers: HashMap<String, Arc<dyn metal_auth::OAuthProvider>> = HashMap::new();
     providers.insert("google".to_string(), Arc::new(A6MockProvider { user_info }));
     metal_auth::OAuthService::with_providers(
-        store_arc,
+        Arc::clone(&store_arc),
         cfg_arc,
         session_service,
         totp_service,
         providers,
+        store_arc.shared_state_store(),
     )
 }
 

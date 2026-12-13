@@ -876,6 +876,52 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct FakeSharedStateStore;
+
+    #[async_trait::async_trait]
+    impl crate::db::store::SharedStateStore for FakeSharedStateStore {
+        async fn record_rate_hit(
+            &self,
+            _key: &str,
+            _window: Duration,
+            _max_attempts: u32,
+            _cooldown: Option<Duration>,
+            _max_entries: usize,
+        ) -> Result<crate::db::store::RateHitOutcome, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn record_rate_hits_dual(
+            &self,
+            _first_key: &str,
+            _first: crate::db::store::RateHitSpec,
+            _second_key: &str,
+            _second: crate::db::store::RateHitSpec,
+            _max_entries: usize,
+        ) -> Result<crate::db::store::DualRateHitOutcome, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn pop_rate_attempt(&self, _key: &str, _window: Duration) -> Result<(), AppError> {
+            Err(AppError::Internal)
+        }
+        async fn reset_rate_key(&self, _key: &str) -> Result<(), AppError> {
+            Err(AppError::Internal)
+        }
+        async fn remaining_cooldown(&self, _key: &str) -> Result<Option<u64>, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn prune_expired(&self) -> Result<u64, AppError> {
+            Err(AppError::Internal)
+        }
+        async fn claim_oauth_state(
+            &self,
+            _token_hash: [u8; 32],
+            _expires_at: chrono::DateTime<Utc>,
+        ) -> Result<bool, AppError> {
+            Err(AppError::Internal)
+        }
+    }
+
+    #[derive(Debug)]
     struct FakeDatabaseStore {
         users: FakeUserStore,
         sessions: Arc<FakeSessionStore>,
@@ -907,6 +953,9 @@ mod tests {
         }
         fn totp(&self) -> &dyn crate::db::store::TotpStore {
             &self.totp
+        }
+        fn shared_state_store(&self) -> std::sync::Arc<dyn crate::db::store::SharedStateStore> {
+            std::sync::Arc::new(FakeSharedStateStore)
         }
         async fn begin(&self) -> Result<Box<dyn crate::db::store::StoreTx>, AppError> {
             Err(AppError::Internal)

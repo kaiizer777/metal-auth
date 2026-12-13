@@ -174,6 +174,9 @@ impl DatabaseStore for FakeStore {
     async fn ping(&self) -> Result<(), AppError> {
         Ok(())
     }
+    fn shared_state_store(&self) -> Arc<dyn metal_auth::SharedStateStore> {
+        Arc::new(metal_auth::db::InMemorySharedStateStore::new())
+    }
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
@@ -1095,6 +1098,7 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         Arc::clone(&state.session_service),
         Arc::clone(&state.totp_service),
         providers,
+        state.store().shared_state_store(),
     );
     for _ in 0..2 {
         let (auth_url, set_cookie) = oauth

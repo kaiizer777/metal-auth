@@ -45,8 +45,12 @@ pub mod mongo;
 
 pub use crate::error::DbError;
 pub use store::{
-    DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore, UserStore,
+    DatabaseStore, DualRateHitOutcome, OAuthStore, OutboxStore, RateHitOutcome, RateHitRejection,
+    RateHitSpec, SessionStore, SharedStateStore, StoreTx, TokenStore, TotpStore, UserStore,
 };
+
+#[cfg(any(test, feature = "test-utils"))]
+pub use store::InMemorySharedStateStore;
 
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;

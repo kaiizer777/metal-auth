@@ -1,5 +1,6 @@
 //! Integration and contract tests for CSRF, rate limiter, and authentication middleware.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -272,35 +273,41 @@ async fn test_csrf_valid_match_passes_post() {
 // Rate Limiter Unit and Integration Tests
 // =========================================================================
 
-#[test]
-fn test_ratelimit_sliding_window_allow_and_block() {
-    let limiter = RateLimiter::new();
+#[tokio::test]
+async fn test_ratelimit_sliding_window_allow_and_block() {
+    let limiter = RateLimiter::with_config(
+        RateLimitConfig::default(),
+        Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
+    );
     let key = "127.0.0.1|login";
     let window = Duration::from_millis(50);
 
     for _ in 0..3 {
-        assert!(limiter.allow(key, 3, window));
+        assert!(limiter.allow(key, 3, window).await);
     }
-    assert!(!limiter.allow(key, 3, window));
+    assert!(!limiter.allow(key, 3, window).await);
 
     // Wait for window to expire
-    std::thread::sleep(Duration::from_millis(60));
-    assert!(limiter.allow(key, 3, window));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(limiter.allow(key, 3, window).await);
 }
 
-#[test]
-fn test_ratelimit_reset_restores_capacity() {
-    let limiter = RateLimiter::new();
+#[tokio::test]
+async fn test_ratelimit_reset_restores_capacity() {
+    let limiter = RateLimiter::with_config(
+        RateLimitConfig::default(),
+        Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
+    );
     let key = "127.0.0.1|reset";
     let window = Duration::from_secs(60);
 
     for _ in 0..2 {
-        assert!(limiter.allow(key, 2, window));
+        assert!(limiter.allow(key, 2, window).await);
     }
-    assert!(!limiter.allow(key, 2, window));
+    assert!(!limiter.allow(key, 2, window).await);
 
-    limiter.reset(key);
-    assert!(limiter.allow(key, 2, window));
+    limiter.reset(key).await.unwrap();
+    assert!(limiter.allow(key, 2, window).await);
 }
 
 #[test]
@@ -312,19 +319,22 @@ fn test_ratelimit_key_helper_format() {
     assert_eq!(rate_limit_key("10.0.0.1", ""), "10.0.0.1|");
 }
 
-#[test]
-fn test_ratelimit_check_rate_limit_cooldown_rejection() {
+#[tokio::test]
+async fn test_ratelimit_check_rate_limit_cooldown_rejection() {
     let config = RateLimitConfig {
         enabled: true,
         max_attempts: 2,
         window_secs: 60,
         login_cooldown_secs: 60,
     };
-    let limiter = RateLimiter::with_config(config);
-    assert!(limiter.check_rate_limit("user|cooldown").is_ok());
-    assert!(limiter.check_rate_limit("user|cooldown").is_ok());
+    let limiter = RateLimiter::with_config(
+        config,
+        Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
+    );
+    assert!(limiter.check_rate_limit("user|cooldown").await.is_ok());
+    assert!(limiter.check_rate_limit("user|cooldown").await.is_ok());
 
-    let err = limiter.check_rate_limit("user|cooldown").unwrap_err();
+    let err = limiter.check_rate_limit("user|cooldown").await.unwrap_err();
     assert_eq!(err.status_code(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(err.error_code(), ErrorCode::RateLimitExceeded);
 }

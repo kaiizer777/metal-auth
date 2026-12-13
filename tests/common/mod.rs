@@ -128,6 +128,21 @@ async fn ensure_binary_database(admin_url: &str, db_name: &str) {
     admin.close().await;
 }
 
+/// URL of a fresh per-app database derived from `base_url`, created when missing.
+///
+/// The DB-backed shared-state limiter budgets by client IP, and parallel
+/// tests in one binary collapse to the same default IP, so a shared
+/// database spends one budget across every test. Binaries with their own
+/// setup helpers must route through here instead of the base URL.
+#[cfg(feature = "postgres")]
+pub async fn unique_test_database_url(base_url: &str) -> String {
+    let mut name = binary_database_name(base_url);
+    name.truncate(54);
+    name.push_str(&format!("_{}", &Uuid::new_v4().simple().to_string()[..8]));
+    ensure_binary_database(base_url, &name).await;
+    with_database_name(base_url, &name)
+}
+
 /// Worker threads for the concurrency tests.
 pub const CONCURRENT_WORKER_THREADS: usize = 5;
 
@@ -275,14 +290,33 @@ pub struct TestApp {
     pub state: AppState,
     pub email_sender: Arc<CapturingEmailSender>,
     pub base_url: String,
+    /// Per-app client IP injected when a request carries no forwarded
+    /// header. The shared-state limiter is DB-backed and the binary's
+    /// database is shared by every test in the binary, so the collapsed
+    /// default IP would spend one budget across all tests.
+    pub client_ip: String,
     #[cfg(feature = "mongodb")]
     pub mongo_guard: Option<Arc<MongoTestGuard>>,
+}
+
+fn unique_test_client_ip() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("203.0.{}.{}", (n / 254) % 256 + 1, n % 254 + 1)
 }
 
 impl TestApp {
     /// Dispatches an arbitrary HTTP request against the test router.
     pub async fn dispatch(&self, req: Request<Body>) -> TestResponse {
         use tower::ServiceExt;
+        let mut req = req;
+        if req.headers().get("x-forwarded-for").is_none() {
+            req.headers_mut().insert(
+                "x-forwarded-for",
+                self.client_ip.parse().expect("static test IP"),
+            );
+        }
         let resp = self
             .router
             .clone()
@@ -602,9 +636,7 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
     // never reap or discard rows seeded by another. Held through `init_pool`: creating and
     // migrating the binary database must not interleave with another setup in this process.
     let _setup = SETUP_LOCK.lock().await;
-    let name = binary_database_name(&url);
-    ensure_binary_database(&url, &name).await;
-    let database_url = with_database_name(&url, &name);
+    let database_url = unique_test_database_url(&url).await;
 
     let mut cfg = Config {
         database_url,
@@ -680,6 +712,7 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
         state,
         email_sender,
         base_url: "https://example.com".into(),
+        client_ip: unique_test_client_ip(),
         #[cfg(feature = "mongodb")]
         mongo_guard: None,
     })
@@ -764,6 +797,7 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         state,
         email_sender,
         base_url: "https://example.com".into(),
+        client_ip: unique_test_client_ip(),
         #[cfg(feature = "mongodb")]
         mongo_guard: None,
     })
@@ -987,6 +1021,7 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         state,
         email_sender,
         base_url: "https://example.com".into(),
+        client_ip: unique_test_client_ip(),
         mongo_guard: Some(guard),
     })
 }

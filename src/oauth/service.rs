@@ -5,6 +5,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::db::SharedStateStore;
 use crate::db::models::{
     OAUTH_UNUSABLE_PASSWORD_HASH, OAuthAccount, Session, User, is_unusable_password_hash,
 };
@@ -168,6 +169,7 @@ impl OAuthService {
         config: Arc<Config>,
         session_service: Arc<SessionService>,
         totp_service: Arc<TotpService>,
+        shared_state_store: Arc<dyn SharedStateStore>,
     ) -> Result<Self, AppError> {
         let mut http_client: Option<reqwest::Client> = None;
         let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
@@ -189,7 +191,11 @@ impl OAuthService {
             }
         }
 
-        let state_mgr = OAuthStateManager::new(&config.oauth, config.session.cookie_secure);
+        let state_mgr = OAuthStateManager::new(
+            &config.oauth,
+            config.session.cookie_secure,
+            shared_state_store,
+        );
 
         Ok(Self {
             store,
@@ -210,8 +216,13 @@ impl OAuthService {
         session_service: Arc<SessionService>,
         totp_service: Arc<TotpService>,
         providers: HashMap<String, Arc<dyn OAuthProvider>>,
+        shared_state_store: Arc<dyn SharedStateStore>,
     ) -> Self {
-        let state_mgr = OAuthStateManager::new(&config.oauth, config.session.cookie_secure);
+        let state_mgr = OAuthStateManager::new(
+            &config.oauth,
+            config.session.cookie_secure,
+            shared_state_store,
+        );
         Self {
             store,
             providers,
@@ -350,7 +361,9 @@ impl OAuthService {
         };
         let clear_cookie_header = self.state_mgr.build_clear_cookie_for_provider(provider_id);
 
-        let payload = self.validate_callback_state(&ctx, code, state_param, cookie_header)?;
+        let payload = self
+            .validate_callback_state(&ctx, code, state_param, cookie_header)
+            .await?;
         let user_info = self
             .exchange_and_fetch(&ctx, code, &payload.code_verifier)
             .await?;
@@ -366,7 +379,7 @@ impl OAuthService {
     }
 
     /// Validates the signed state against its cookie and rejects empty codes.
-    fn validate_callback_state(
+    async fn validate_callback_state(
         &self,
         ctx: &CallbackContext<'_>,
         code: &str,
@@ -384,6 +397,7 @@ impl OAuthService {
         let payload = match self
             .state_mgr
             .validate(cookie_header, state_param, ctx.provider_id)
+            .await
         {
             Ok(payload) => payload,
             Err(e) => {
@@ -1178,7 +1192,8 @@ impl OAuthService {
         let cookie_header = cookie_header.ok_or(AppError::OAuthStateInvalid)?;
         let payload = self
             .state_mgr
-            .validate(cookie_header, state_param, provider_id)?;
+            .validate(cookie_header, state_param, provider_id)
+            .await?;
 
         if let Some(state_uid) = payload.user_id
             && state_uid != user_id
@@ -1395,7 +1410,14 @@ mod tests {
             }),
         );
 
-        OAuthService::with_providers(store, cfg_arc, session_service, totp_service, providers)
+        OAuthService::with_providers(
+            store,
+            cfg_arc,
+            session_service,
+            totp_service,
+            providers,
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        )
     }
 
     #[cfg(feature = "postgres")]
@@ -2059,7 +2081,14 @@ mod tests {
                 exchange_fail: false,
             }),
         );
-        OAuthService::with_providers(store, config, session_service, totp_service, providers)
+        OAuthService::with_providers(
+            store,
+            config,
+            session_service,
+            totp_service,
+            providers,
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        )
     }
 
     #[cfg(feature = "postgres")]

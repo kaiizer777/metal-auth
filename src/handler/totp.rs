@@ -127,12 +127,14 @@ pub async fn totp_enroll(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_enroll_ip_limit(&client_ip, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_enroll_user_limit(auth_user.user_id, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "user", rejection);
     }
@@ -174,12 +176,14 @@ pub async fn totp_confirm(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_confirm_ip_limit(&client_ip, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, CONFIRM_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_confirm_user_limit(auth_user.user_id, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, CONFIRM_KEY_PREFIX, "user", rejection);
     }
@@ -279,12 +283,14 @@ pub async fn totp_disable(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_ip_limit(&client_ip, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, TOTP_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_user_limit(auth_user.user_id, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, TOTP_KEY_PREFIX, "user", rejection);
     }
@@ -382,6 +388,7 @@ async fn challenge_user_id(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_ip_limit(client_ip, &state.config.totp)
+        .await
     {
         return Err(ChallengeRejection::RateLimited {
             dimension: "ip",
@@ -398,6 +405,7 @@ async fn challenge_user_id(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_user_limit(user_id, &state.config.totp)
+        .await
     {
         return Err(ChallengeRejection::RateLimited {
             dimension: "user",

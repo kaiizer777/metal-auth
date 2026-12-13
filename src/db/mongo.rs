@@ -23,8 +23,9 @@ use crate::{
             User, VerificationToken,
         },
         store::{
-            DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore,
-            UserStore,
+            DatabaseStore, DualRateHitOutcome, OAuthStore, OutboxStore, RateHitOutcome,
+            RateHitSpec, SessionStore, SharedStateStore, SharedTestClock, StoreTx, TokenStore,
+            TotpStore, UserStore,
         },
     },
     error::AppError,
@@ -40,6 +41,7 @@ pub mod oauth;
 pub mod outbox;
 #[allow(clippy::needless_option_as_deref)]
 pub mod session;
+pub mod shared;
 #[allow(clippy::needless_option_as_deref)]
 pub mod totp;
 
@@ -152,6 +154,7 @@ pub struct MongoStore {
     db: Database,
     is_replica_set: bool,
     allow_non_transactional_standalone: bool,
+    shared_test_clock: SharedTestClock,
 }
 
 impl MongoStore {
@@ -168,6 +171,7 @@ impl MongoStore {
             db,
             is_replica_set,
             allow_non_transactional_standalone,
+            shared_test_clock: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -770,6 +774,108 @@ impl TotpStore for MongoStore {
 }
 
 #[async_trait]
+impl SharedStateStore for MongoStore {
+    fn now(&self) -> DateTime<Utc> {
+        crate::db::store::test_clock_now(&self.shared_test_clock).unwrap_or_else(Utc::now)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn set_test_now(&self, now: Option<DateTime<Utc>>) {
+        if let Ok(mut guard) = self.shared_test_clock.lock() {
+            *guard = now;
+        }
+    }
+
+    async fn record_rate_hit(
+        &self,
+        key: &str,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Result<RateHitOutcome, AppError> {
+        let db = self.db.clone();
+        let clock = self.shared_test_clock.clone();
+        let key = key.to_owned();
+        bounded(async move {
+            shared::record_rate_hit(
+                &db,
+                &clock,
+                &key,
+                window,
+                max_attempts,
+                cooldown,
+                max_entries,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn record_rate_hits_dual(
+        &self,
+        first_key: &str,
+        first: RateHitSpec,
+        second_key: &str,
+        second: RateHitSpec,
+        max_entries: usize,
+    ) -> Result<DualRateHitOutcome, AppError> {
+        let db = self.db.clone();
+        let clock = self.shared_test_clock.clone();
+        let first_key = first_key.to_owned();
+        let second_key = second_key.to_owned();
+        bounded(async move {
+            shared::record_rate_hits_dual(
+                &db,
+                &clock,
+                &first_key,
+                first,
+                &second_key,
+                second,
+                max_entries,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let clock = self.shared_test_clock.clone();
+        let key = key.to_owned();
+        bounded(async move { shared::pop_rate_attempt(&db, &clock, &key, window).await }).await
+    }
+
+    async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
+        let db = self.db.clone();
+        let key = key.to_owned();
+        bounded(async move { shared::reset_rate_key(&db, &key).await }).await
+    }
+
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
+        let db = self.db.clone();
+        let clock = self.shared_test_clock.clone();
+        let key = key.to_owned();
+        bounded(async move { shared::remaining_cooldown(&db, &clock, &key).await }).await
+    }
+
+    async fn prune_expired(&self) -> Result<u64, AppError> {
+        let db = self.db.clone();
+        let clock = self.shared_test_clock.clone();
+        bounded(async move { shared::prune_expired(&db, &clock).await }).await
+    }
+
+    async fn claim_oauth_state(
+        &self,
+        token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let db = self.db.clone();
+        bounded(async move { shared::claim_oauth_state(&db, token_hash, expires_at).await }).await
+    }
+}
+
+#[async_trait]
 impl DatabaseStore for MongoStore {
     fn backend(&self) -> DatabaseBackend {
         DatabaseBackend::Mongodb
@@ -797,6 +903,10 @@ impl DatabaseStore for MongoStore {
 
     fn totp(&self) -> &dyn TotpStore {
         self
+    }
+
+    fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+        Arc::new(self.clone())
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {

@@ -90,6 +90,7 @@ async fn setup_oauth_test_app(
         session_service.clone(),
         Arc::clone(&app.state.totp_service),
         providers,
+        app.state.store().shared_state_store(),
     ));
 
     app.state.config = cfg;
@@ -1391,6 +1392,7 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
     app.state.config.rate_limit.max_attempts = 1;
     app.state.rate_limiter = Arc::new(RateLimiter::with_config(
         app.state.config.rate_limit.clone(),
+        app.state.store().shared_state_store(),
     ));
     app.router = metal_auth::handler::create_router(app.state.clone()).unwrap();
 

@@ -20,8 +20,9 @@ use crate::{
             User, VerificationToken,
         },
         store::{
-            DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore,
-            UserStore,
+            DatabaseStore, DualRateHitOutcome, OAuthStore, OutboxStore, RateHitOutcome,
+            RateHitSpec, SessionStore, SharedStateStore, SharedTestClock, StoreTx, TokenStore,
+            TotpStore, UserStore,
         },
     },
     error::AppError,
@@ -40,6 +41,7 @@ pub mod auth;
 pub mod oauth;
 pub mod outbox;
 pub mod session;
+pub mod shared;
 pub mod totp;
 
 /// Checks if a database error is a MySQL duplicate entry error (code 1062, SQLSTATE 23000, or error message).
@@ -72,12 +74,16 @@ pub fn is_mysql_duplicate_key_error(err: &sqlx::Error) -> bool {
 #[derive(Clone, Debug)]
 pub struct MySqlStore {
     pool: MySqlPool,
+    shared_test_clock: SharedTestClock,
 }
 
 impl MySqlStore {
     /// Creates a new `MySqlStore` wrapping the provided [`MySqlPool`].
     pub fn new(pool: MySqlPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            shared_test_clock: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     /// Returns a reference to the wrapped [`MySqlPool`].
@@ -455,6 +461,84 @@ impl TotpStore for MySqlStore {
 }
 
 #[async_trait]
+impl SharedStateStore for MySqlStore {
+    fn now(&self) -> DateTime<Utc> {
+        crate::db::store::test_clock_now(&self.shared_test_clock).unwrap_or_else(Utc::now)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn set_test_now(&self, now: Option<DateTime<Utc>>) {
+        if let Ok(mut guard) = self.shared_test_clock.lock() {
+            *guard = now;
+        }
+    }
+
+    async fn record_rate_hit(
+        &self,
+        key: &str,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Result<RateHitOutcome, AppError> {
+        shared::record_rate_hit(
+            &self.pool,
+            &self.shared_test_clock,
+            key,
+            window,
+            max_attempts,
+            cooldown,
+            max_entries,
+        )
+        .await
+    }
+
+    async fn record_rate_hits_dual(
+        &self,
+        first_key: &str,
+        first: RateHitSpec,
+        second_key: &str,
+        second: RateHitSpec,
+        max_entries: usize,
+    ) -> Result<DualRateHitOutcome, AppError> {
+        shared::record_rate_hits_dual(
+            &self.pool,
+            &self.shared_test_clock,
+            first_key,
+            first,
+            second_key,
+            second,
+            max_entries,
+        )
+        .await
+    }
+
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
+        shared::pop_rate_attempt(&self.pool, &self.shared_test_clock, key, window).await
+    }
+
+    async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
+        shared::reset_rate_key(&self.pool, key).await
+    }
+
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
+        shared::remaining_cooldown(&self.pool, &self.shared_test_clock, key).await
+    }
+
+    async fn prune_expired(&self) -> Result<u64, AppError> {
+        shared::prune_expired(&self.pool, &self.shared_test_clock).await
+    }
+
+    async fn claim_oauth_state(
+        &self,
+        token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        shared::claim_oauth_state(&self.pool, token_hash, expires_at).await
+    }
+}
+
+#[async_trait]
 impl DatabaseStore for MySqlStore {
     fn backend(&self) -> DatabaseBackend {
         DatabaseBackend::Mysql
@@ -482,6 +566,10 @@ impl DatabaseStore for MySqlStore {
 
     fn totp(&self) -> &dyn TotpStore {
         self
+    }
+
+    fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+        Arc::new(self.clone())
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {

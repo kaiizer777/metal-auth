@@ -1,3 +1,6 @@
+#[cfg(all(test, feature = "postgres"))]
+use std::sync::Arc;
+
 use axum::{
     Form, Json, Router,
     extract::{Path, Query, State},
@@ -159,7 +162,7 @@ fn oauth_rate_limit_key(ip: &str, provider: &str, op: &str) -> String {
     rate_limit_key(&format!("oauth:{op}:{provider}"), ip)
 }
 
-fn check_oauth_rate_limit(
+async fn check_oauth_rate_limit(
     state: &AppState,
     ip: &str,
     provider: &str,
@@ -169,21 +172,27 @@ fn check_oauth_rate_limit(
         return Ok(());
     }
     let key = oauth_rate_limit_key(ip, provider, op);
-    state.rate_limiter.check_rate_limit(&key)
+    state.rate_limiter.check_rate_limit(&key).await
 }
 
-fn enforce_oauth_rate_limit(
+async fn enforce_oauth_rate_limit(
     state: &AppState,
     ip: &str,
     provider: &str,
     op: &str,
 ) -> Option<Response> {
-    if let Err(err) = check_oauth_rate_limit(state, ip, provider, op) {
+    if let Err(err) = check_oauth_rate_limit(state, ip, provider, op).await {
         let key = oauth_rate_limit_key(ip, provider, op);
         let mut resp = oauth_error_response(state, provider, err);
-        if let Some(secs) = state.rate_limiter.remaining_cooldown(&key) {
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        match state.rate_limiter.remaining_cooldown(&key).await {
+            Ok(Some(secs)) => {
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(event = "rate_limiter_remaining_cooldown_failed", error = %e);
+            }
         }
         return Some(resp);
     }
@@ -236,7 +245,7 @@ pub async fn oauth_initiate(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate").await {
         return resp;
     }
 
@@ -276,7 +285,7 @@ pub async fn oauth_link_initiate(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate").await {
         return resp;
     }
 
@@ -381,7 +390,7 @@ async fn handle_callback_internal(
         resolve_client_ip(headers, peer, state.config.trust_proxy_hops).map(|ip| ip.to_string());
     let logged_ip = logged_ip.as_deref();
 
-    if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "callback") {
+    if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "callback").await {
         return resp;
     }
 
@@ -550,7 +559,7 @@ pub async fn link_account(
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
     let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "link") {
+    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "link").await {
         return resp;
     }
     let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
@@ -829,12 +838,20 @@ mod tests {
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
 
-        check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate").unwrap();
-        check_oauth_rate_limit(&state, "203.0.113.9", "google", "callback").unwrap();
+        check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate")
+            .await
+            .unwrap();
+        check_oauth_rate_limit(&state, "203.0.113.9", "google", "callback")
+            .await
+            .unwrap();
         assert!(matches!(
-            check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate"),
+            check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate").await,
             Err(AppError::RateLimitExceeded)
         ));
     }
@@ -849,12 +866,17 @@ mod tests {
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
 
         let ip = "203.0.113.7";
         state
             .rate_limiter
             .check_rate_limit(&rate_limit_key("oauth:link:google", ip))
+            .await
             .unwrap();
 
         let resp = link_account(
@@ -899,12 +921,17 @@ mod tests {
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
 
         let ip = "203.0.113.11";
         state
             .rate_limiter
             .check_rate_limit(&rate_limit_key("oauth:initiate:google", ip))
+            .await
             .unwrap();
 
         let resp = oauth_initiate(
@@ -935,12 +962,17 @@ mod tests {
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
 
         let ip = "203.0.113.12";
         state
             .rate_limiter
             .check_rate_limit(&rate_limit_key("oauth:callback:google", ip))
+            .await
             .unwrap();
 
         let resp = oauth_callback(

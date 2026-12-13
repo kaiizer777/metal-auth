@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 #[cfg(feature = "postgres")]
 use sqlx::PgPool;
@@ -30,6 +30,12 @@ pub fn create_email_dispatcher(
 /// Constructs a default [`EmailDispatcher`] with no sender from application config.
 pub fn default_email_dispatcher(config: &Config) -> Arc<EmailDispatcher> {
     create_email_dispatcher(config, None)
+}
+
+/// Disabled config may carry window_secs=0; cleanup still runs for OAuth
+/// claims/TOTP windows, so keep the interval at least one minute.
+fn cleanup_interval(window: Duration) -> Duration {
+    window.max(Duration::from_secs(60))
 }
 
 #[derive(Clone, Debug)]
@@ -177,24 +183,28 @@ impl AppState {
             Arc::clone(&store),
             Arc::clone(&shared_config),
         ));
+        let shared_state_store = store.shared_state_store();
         let oauth_service = Arc::new(OAuthService::new(
             Arc::clone(&store),
             shared_config,
             Arc::clone(&session_service),
             Arc::clone(&totp_service),
+            Arc::clone(&shared_state_store),
         )?);
-        let rate_limiter = Arc::new(RateLimiter::with_config(config.rate_limit.clone()));
-        if config.rate_limit.enabled {
-            match tokio::runtime::Handle::try_current() {
-                Ok(_) => {
-                    Arc::clone(&rate_limiter).start_cleanup_task(config.rate_limit.window());
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        event = "rate_limiter_cleanup_skipped",
-                        reason = "no_tokio_runtime",
-                    );
-                }
+        let rate_limiter = Arc::new(RateLimiter::with_config(
+            config.rate_limit.clone(),
+            shared_state_store,
+        ));
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => {
+                Arc::clone(&rate_limiter)
+                    .start_cleanup_task(cleanup_interval(config.rate_limit.window()));
+            }
+            Err(_) => {
+                tracing::warn!(
+                    event = "rate_limiter_cleanup_skipped",
+                    reason = "no_tokio_runtime",
+                );
             }
         }
 
@@ -268,6 +278,19 @@ mod tests {
         assert_eq!(dispatcher.base_url(), Some("https://example.com"));
     }
 
+    #[test]
+    fn cleanup_interval_is_positive_for_zero_window() {
+        assert_eq!(cleanup_interval(Duration::ZERO), Duration::from_secs(60));
+        assert_eq!(
+            cleanup_interval(Duration::from_secs(30)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            cleanup_interval(Duration::from_secs(900)),
+            Duration::from_secs(900)
+        );
+    }
+
     #[tokio::test]
     async fn default_email_dispatcher_has_no_sender() {
         let config = valid_config();
@@ -304,17 +327,22 @@ mod tests {
     async fn app_state_initializes_session_service_and_rate_limiter() {
         let config = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let state = AppState::with_configs_and_dispatcher(pool, config, None)
+        let mut state = AppState::with_configs_and_dispatcher(pool, config, None)
             .expect("valid AppState initialization");
 
         // Verify session_service is constructed and wired
         let _ = state.session_service.clone();
 
-        // Verify rate_limiter is constructed and can evaluate rate limits
+        // The lazy pool must not back rate-limit checks: swap in a fake-backed limiter.
+        state.rate_limiter = Arc::new(RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         assert!(
             state
                 .rate_limiter
                 .allow("test_key", 10, Duration::from_secs(60))
+                .await
         );
     }
 
@@ -325,14 +353,19 @@ mod tests {
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let handle =
             std::thread::spawn(move || AppState::with_configs_and_dispatcher(pool, config, None));
-        let state = handle
+        let mut state = handle
             .join()
             .expect("thread must not panic")
             .expect("valid AppState initialization");
+        state.rate_limiter = Arc::new(RateLimiter::with_config(
+            state.config.rate_limit.clone(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         assert!(
             state
                 .rate_limiter
                 .allow("sync_key", 5, Duration::from_secs(60))
+                .await
         );
     }
 

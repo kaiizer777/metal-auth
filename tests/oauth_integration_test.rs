@@ -236,7 +236,7 @@ async fn test_oauth_google_end_to_end_flow() {
 const TOTP_GOOGLE_ACCESS_TOKEN: &str = "goog-2fa-at";
 
 /// Google-provider app whose callback resolves `email`, with that account TOTP-enabled.
-async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestApp, Uuid)> {
+async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestApp, Uuid, String)> {
     Mock::given(method("POST"))
         .and(path("/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -307,7 +307,7 @@ async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestA
         .await
         .expect("confirm");
 
-    Some((app, user_id))
+    Some((app, user_id, enrollment.secret_base32))
 }
 
 /// Starts the flow and returns the signed state token plus the `oauth_state` cookie.
@@ -340,7 +340,7 @@ async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
     let server = MockServer::start().await;
     let test_email = dynamic_email();
 
-    let Some((app, user_id)) = setup_totp_oauth_app(&server, &test_email).await else {
+    let Some((app, user_id, _secret)) = setup_totp_oauth_app(&server, &test_email).await else {
         return;
     };
 
@@ -416,7 +416,7 @@ async fn oauth_callback_2fa_non_browser_response_is_unchanged() {
     let server = MockServer::start().await;
     let test_email = dynamic_email();
 
-    let Some((app, user_id)) = setup_totp_oauth_app(&server, &test_email).await else {
+    let Some((app, user_id, _secret)) = setup_totp_oauth_app(&server, &test_email).await else {
         return;
     };
 
@@ -823,6 +823,18 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
     let session_cookie = extract_cookie_value(&resp.headers, session_cookie_name).unwrap();
     let csrf_cookie = extract_cookie_value(&resp.headers, "csrf_token").unwrap();
 
+    // Unlink now demands a fresh proof, and an OAuth-provisioned user has an unusable
+    // password: seed a usable one so the password branch can be exercised.
+    let unlink_password = dynamic_password();
+    let password_hash = metal_auth::crypto::hash_password(&unlink_password, &app.state.config.auth)
+        .expect("hash the seeded password");
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE email = $2")
+        .bind(&password_hash)
+        .bind(&test_email)
+        .execute(app.pool())
+        .await
+        .expect("seed a usable password");
+
     // 2. Initiate GitHub flow to get valid state cookie and token for linking
     let req = Request::builder()
         .method(Method::GET)
@@ -907,16 +919,19 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
         "rejected unlink must not remove the link"
     );
 
-    // 6. Unlink GitHub account via POST /auth/oauth/github/unlink
+    // 6. Unlink GitHub account via POST /auth/oauth/github/unlink with a fresh proof
     let req = Request::builder()
         .method(Method::POST)
         .uri("/auth/oauth/github/unlink")
+        .header(header::CONTENT_TYPE, "application/json")
         .header("x-csrf-token", &csrf_cookie)
         .header(
             header::COOKIE,
             format!("{session_cookie_name}={session_cookie}; csrf_token={csrf_cookie}"),
         )
-        .body(Body::empty())
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "password": unlink_password })).unwrap(),
+        ))
         .unwrap();
     let resp = app.dispatch(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -937,23 +952,23 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0]["provider_id"], "google");
 
-    // 8. Lockout prevention: attempt to unlink remaining Google account without a password
+    // 8. A wrong proof is rejected and leaves the remaining link intact
     let req = Request::builder()
         .method(Method::POST)
         .uri("/auth/oauth/google/unlink")
+        .header(header::CONTENT_TYPE, "application/json")
         .header("x-csrf-token", &csrf_cookie)
         .header(
             header::COOKIE,
             format!("{session_cookie_name}={session_cookie}; csrf_token={csrf_cookie}"),
         )
-        .body(Body::empty())
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "password": dynamic_password() })).unwrap(),
+        ))
         .unwrap();
     let resp = app.dispatch(req).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        resp.json()["message"],
-        "Cannot unlink the only authentication method"
-    );
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.json()["code"], "INVALID_CREDENTIALS");
 
     // Assert Google account is still linked
     let req = Request::builder()
@@ -968,6 +983,278 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
     let resp = app.dispatch(req).await;
     let accounts: Vec<serde_json::Value> = serde_json::from_str(&resp.body_str).unwrap();
     assert_eq!(accounts.len(), 1);
+
+    // 9. The seeded password is itself a remaining method, so the last provider unlinks
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/unlink")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-csrf-token", &csrf_cookie)
+        .header(
+            header::COOKIE,
+            format!("{session_cookie_name}={session_cookie}; csrf_token={csrf_cookie}"),
+        )
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "password": unlink_password })).unwrap(),
+        ))
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.json()["message"], "account unlinked");
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/oauth/accounts")
+        .header(
+            header::COOKIE,
+            format!("{session_cookie_name}={session_cookie}"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    let accounts: Vec<serde_json::Value> = serde_json::from_str(&resp.body_str).unwrap();
+    assert!(accounts.is_empty(), "both links are gone");
+}
+
+/// Seeds a local user with a usable password, one Google link, and a cookie session.
+async fn unlink_fixture(app: &TestApp) -> (Uuid, String, Session) {
+    let password = dynamic_password();
+    let password_hash = metal_auth::crypto::hash_password(&password, &app.state.config.auth)
+        .expect("hash the fixture password");
+    let user_id = Uuid::new_v4();
+    let email = dynamic_email();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, TRUE)",
+    )
+    .bind(user_id)
+    .bind(&email)
+    .bind(&password_hash)
+    .execute(app.pool())
+    .await
+    .expect("insert fixture user");
+    sqlx::query(
+        "INSERT INTO oauth_accounts (user_id, provider_id, provider_user_id, email) \
+         VALUES ($1, 'google', $2, $3)",
+    )
+    .bind(user_id)
+    .bind(format!("google-unlink-{}", Uuid::new_v4()))
+    .bind(&email)
+    .execute(app.pool())
+    .await
+    .expect("link the fixture identity");
+
+    let (session_row, raw) = app
+        .state
+        .session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .expect("create fixture session");
+    let session = Session {
+        sid: raw,
+        csrf: session_row
+            .csrf_token
+            .expect("cookie session carries a csrf token"),
+    };
+    (user_id, password, session)
+}
+
+async fn count_oauth_links(app: &TestApp, user_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(app.pool())
+        .await
+        .expect("oauth link count")
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_requires_a_fresh_proof() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
+        return;
+    };
+    let (user_id, password, session) = unlink_fixture(&app).await;
+
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "password": "" }),
+        serde_json::json!({ "password": password, "totp_code": "000000" }),
+    ] {
+        let resp = app
+            .dispatch(session_request(
+                &app,
+                Method::POST,
+                "/auth/oauth/google/unlink",
+                body,
+                &session,
+                &dynamic_ip(),
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.json()["code"], "VALIDATION_ERROR");
+    }
+
+    // A body-less request is a JSON extractor rejection, not a successful unlink.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    headers.insert("x-csrf-token", session.csrf.parse().unwrap());
+    headers.insert(
+        header::COOKIE,
+        format!(
+            "{}={}; csrf_token={}",
+            app.state.config.session.cookie_name, session.sid, session.csrf
+        )
+        .parse()
+        .unwrap(),
+    );
+    let req = empty_request_with_headers(Method::POST, "/auth/oauth/google/unlink", headers);
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    assert_eq!(
+        count_oauth_links(&app, user_id).await,
+        1,
+        "a rejected proof must not remove the link"
+    );
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_rejects_a_wrong_password() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
+        return;
+    };
+    let (user_id, _password, session) = unlink_fixture(&app).await;
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "password": dynamic_password() }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.json()["code"], "INVALID_CREDENTIALS");
+    assert_eq!(count_oauth_links(&app, user_id).await, 1);
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_with_a_fresh_proof_removes_the_link() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
+        return;
+    };
+    let (user_id, password, session) = unlink_fixture(&app).await;
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "password": password }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::OK, "body: {}", resp.body_str);
+    assert_eq!(resp.json()["message"], "account unlinked");
+    assert_eq!(count_oauth_links(&app, user_id).await, 0);
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_is_rate_limited_by_the_totp_budgets() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_oauth_test_app(HashMap::new()).await else {
+        return;
+    };
+    let (user_id, password, session) = unlink_fixture(&app).await;
+
+    let totp = &app.state.config.totp;
+    for _ in 0..totp.rate_limit_user_max_attempts {
+        app.state
+            .rate_limiter
+            .check_totp_user_limit(user_id, totp)
+            .await
+            .expect("the budget admits its configured attempts");
+    }
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "password": password }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.json()["code"], "TOTP_RATE_LIMIT_EXCEEDED");
+    assert!(
+        resp.header("retry-after").is_some(),
+        "a 429 must advertise Retry-After"
+    );
+    assert_eq!(count_oauth_links(&app, user_id).await, 1);
+}
+
+#[tokio::test]
+async fn test_oauth_unlink_keeps_the_last_factor_guard_after_a_fresh_proof() {
+    let _guard = DB_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let test_email = dynamic_email();
+
+    let Some((app, user_id, secret)) = setup_totp_oauth_app(&server, &test_email).await else {
+        return;
+    };
+
+    sqlx::query(
+        "INSERT INTO oauth_accounts (user_id, provider_id, provider_user_id, email) \
+         VALUES ($1, 'google', $2, $3)",
+    )
+    .bind(user_id)
+    .bind(format!("google-guard-{}", Uuid::new_v4()))
+    .bind(&test_email)
+    .execute(app.pool())
+    .await
+    .expect("link a google identity");
+
+    let (session_row, raw) = app
+        .state
+        .session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .expect("create a cookie session");
+    let session = Session {
+        sid: raw,
+        csrf: session_row.csrf_token.expect("csrf token"),
+    };
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/oauth/google/unlink",
+            serde_json::json!({ "totp_code": totp_code(&secret) }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.json()["message"],
+        "Cannot unlink the only authentication method"
+    );
+    assert_eq!(
+        count_oauth_links(&app, user_id).await,
+        1,
+        "a guard rejection must keep the link"
+    );
 }
 
 #[tokio::test]

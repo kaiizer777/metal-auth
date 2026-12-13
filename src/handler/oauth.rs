@@ -34,6 +34,10 @@ use crate::{
 /// re-emitted as `Location`, so an unbounded value blows past header limits.
 const MAX_REDIRECT_URL_LEN: usize = 2048;
 
+/// HttpOnly cookie carrying a pending second-factor challenge to the app after a
+/// browser OAuth callback. Bounded by the challenge TTL; never placed in a URL.
+const TOTP_CHALLENGE_COOKIE: &str = "totp_challenge";
+
 #[derive(Debug, Deserialize)]
 pub struct InitiateQuery {
     pub redirect_url: Option<String>,
@@ -138,6 +142,32 @@ fn clear_state_cookie(resp: &mut Response, state: &AppState, provider: &str) {
             .oauth_service
             .clear_state_cookie_for_provider(provider),
     );
+}
+
+/// Builds the HttpOnly cookie that hands a pending 2FA challenge to the app on the
+/// browser path. Script-unreadable and expiring with the challenge.
+fn build_totp_challenge_cookie(
+    session: &crate::config::SessionConfig,
+    challenge_token: &str,
+    ttl_secs: u64,
+) -> Result<header::HeaderValue, AppError> {
+    let mut parts = vec![
+        format!("{TOTP_CHALLENGE_COOKIE}={challenge_token}"),
+        format!("Max-Age={ttl_secs}"),
+        format!("Path={}", session.cookie_path),
+        format!("SameSite={}", session.cookie_same_site),
+        "HttpOnly".to_string(),
+    ];
+    if session.cookie_secure {
+        parts.push("Secure".to_string());
+    }
+    if let Some(domain) = &session.cookie_domain {
+        parts.push(format!("Domain={domain}"));
+    }
+    header::HeaderValue::from_str(&parts.join("; ")).map_err(|_| {
+        tracing::error!(event = "cookie_build_failed", kind = "totp_challenge");
+        AppError::Internal
+    })
 }
 
 fn check_redirect_url(redirect_url: Option<String>) -> Result<Option<String>, AppError> {
@@ -574,16 +604,35 @@ async fn handle_callback_internal(
         }
         OAuthCallbackOutcome::TwoFactorRequired {
             challenge_token,
-            redirect_url: _,
+            redirect_url,
             clear_cookie_header,
         } => {
-            // The challenge travels only in the JSON body. A URL fragment would persist in
-            // browser history, bookmarks and sync, and destination-page JS could read it.
-            let mut resp = (
-                StatusCode::OK,
-                Json(LoginResponse::two_factor_required(challenge_token)),
-            )
-                .into_response();
+            // A browser cannot read a JSON body on a navigation, so it gets the
+            // challenge in an HttpOnly cookie and a redirect back to the destination.
+            // API clients keep the body handoff. The token never enters a URL.
+            let mut resp = if wants_json {
+                (
+                    StatusCode::OK,
+                    Json(LoginResponse::two_factor_required(challenge_token)),
+                )
+                    .into_response()
+            } else {
+                let cookie = match build_totp_challenge_cookie(
+                    &state.config.session,
+                    &challenge_token,
+                    state.config.totp.challenge_token_ttl_secs,
+                ) {
+                    Ok(cookie) => cookie,
+                    Err(error) => return oauth_error_response(state, provider, error),
+                };
+                let mut resp = (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, safe_oauth_redirect(&redirect_url))],
+                )
+                    .into_response();
+                resp.headers_mut().append(header::SET_COOKIE, cookie);
+                resp
+            };
             append_set_cookie(&mut resp, &clear_cookie_header);
             resp
         }
@@ -812,6 +861,35 @@ mod tests {
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\n").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{7f}").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{80}").is_ok());
+    }
+
+    #[test]
+    fn test_totp_challenge_cookie_is_httponly_and_bounded() {
+        let session = crate::config::SessionConfig::default();
+        let cookie = build_totp_challenge_cookie(&session, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(cookie.starts_with("totp_challenge=abc123"));
+        assert!(cookie.contains("Max-Age=600"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("Path=/"));
+        assert!(
+            cookie.contains("Secure"),
+            "the default session config is Secure"
+        );
+
+        let insecure = crate::config::SessionConfig {
+            cookie_secure: false,
+            ..Default::default()
+        };
+        let cookie = build_totp_challenge_cookie(&insecure, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(!cookie.contains("Secure"), "Secure follows the config");
     }
 
     #[test]

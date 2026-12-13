@@ -491,7 +491,7 @@ async fn oauth_callback_refuses_to_replace_a_different_users_session() {
 }
 
 #[tokio::test]
-async fn oauth_callback_2fa_browser_gets_the_json_body_without_a_location() {
+async fn oauth_callback_2fa_browser_gets_a_redirect_and_an_httponly_cookie() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
     let test_email = dynamic_email();
@@ -512,22 +512,30 @@ async fn oauth_callback_2fa_browser_gets_the_json_body_without_a_location() {
 
     assert_eq!(
         resp.status(),
-        StatusCode::OK,
-        "a browser client gets the JSON handoff, not a redirect"
+        StatusCode::FOUND,
+        "a browser client must be redirected back into the flow"
     );
-    assert!(
-        resp.header(header::LOCATION.as_str()).is_none(),
-        "the challenge must never travel in a URL"
-    );
+    let location = resp
+        .headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("location header");
+    assert_eq!(location, "/app/settings", "the destination is kept");
 
-    let body: serde_json::Value = serde_json::from_str(&resp.body_str).expect("json body");
-    assert_eq!(body["two_factor_required"], true);
-    let challenge = body["challenge_token"]
-        .as_str()
-        .expect("challenge token in the body")
-        .to_string();
+    let challenge_cookie =
+        extract_cookie_header_string(&resp.headers, "totp_challenge").expect("challenge cookie");
+    assert!(
+        challenge_cookie.contains("HttpOnly"),
+        "the challenge cookie must be script-unreadable: {challenge_cookie}"
+    );
+    let challenge =
+        extract_cookie_value(&resp.headers, "totp_challenge").expect("challenge cookie value");
     assert_eq!(challenge.len(), 64);
     assert!(challenge.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        !location.contains(&challenge),
+        "the challenge must never travel in a URL"
+    );
 
     assert!(
         extract_cookie_value(&resp.headers, &app.state.config.session.cookie_name).is_none(),
@@ -609,6 +617,10 @@ async fn oauth_callback_2fa_non_browser_response_is_unchanged() {
             extract_cookie_value(&resp.headers, "oauth_state"),
             Some(String::new()),
             "the state cookie is cleared on every path: {extra_header:?}"
+        );
+        assert!(
+            extract_cookie_value(&resp.headers, "totp_challenge").is_none(),
+            "API clients keep the body handoff, not a challenge cookie: {extra_header:?}"
         );
     }
 

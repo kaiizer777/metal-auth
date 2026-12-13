@@ -249,6 +249,10 @@ pub trait StoreTx: Send + Sync {
     fn outbox(&mut self) -> &mut dyn OutboxStore;
     fn oauth(&mut self) -> &mut dyn OAuthStore;
     fn totp(&mut self) -> &mut dyn TotpStore;
+    /// Whether a rollback restores writes made inside this boundary. False for
+    /// the Mongo standalone pseudo-transaction, where every write commits
+    /// immediately and a later failure leaves the earlier writes in place.
+    fn is_transactional(&self) -> bool;
     /// Serialize TOTP code consumption for one user until this transaction
     /// ends. Postgres: `pg_advisory_xact_lock` on the user id. MySQL:
     /// `GET_LOCK` on a per-user name, released by this transaction's

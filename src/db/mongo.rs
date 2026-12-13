@@ -2295,6 +2295,10 @@ impl StoreTx for MongoTx {
         self
     }
 
+    fn is_transactional(&self) -> bool {
+        self.session.is_some()
+    }
+
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
@@ -2418,6 +2422,7 @@ mod tests {
         let begin_res = store.begin().await;
         assert!(begin_res.is_ok());
         let tx = begin_res.unwrap();
+        assert!(!tx.is_transactional());
         assert!(tx.commit().await.is_ok());
     }
 
@@ -2670,6 +2675,24 @@ mod tests {
             tx.delete_secret_and_used_codes(user_id).await,
             Err(AppError::TransactionNotSupported)
         ));
+    }
+
+    #[tokio::test]
+    async fn standalone_mint_rejects_before_replacing_the_challenge() {
+        let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+            .await
+            .unwrap();
+        let store = Arc::new(MongoStore::new(client, "test_db", false, true));
+        let config = Arc::new(Config::default());
+        let auth_config = Arc::new(config.auth.clone());
+        let service = crate::totp::service::TotpService::new(store, config, auth_config);
+
+        // The delete would commit before the insert could fail, so the mint must
+        // refuse before touching the prior challenge.
+        let result = service
+            .generate_two_factor_token(Uuid::new_v4(), "phc-string")
+            .await;
+        assert!(matches!(result, Err(AppError::TransactionNotSupported)));
     }
 
     #[tokio::test]

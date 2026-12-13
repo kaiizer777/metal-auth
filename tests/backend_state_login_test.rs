@@ -200,6 +200,9 @@ impl StoreTx for FakeTx {
     fn totp(&mut self) -> &mut dyn TotpStore {
         &mut self.subs.totp
     }
+    fn is_transactional(&self) -> bool {
+        true
+    }
     async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
         Ok(())
     }

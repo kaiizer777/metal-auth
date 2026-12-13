@@ -779,13 +779,17 @@ impl TotpService {
         // stays redeemable after a newer login. The per-user lock serializes mints on
         // every transactional backend (SQL advisory lock; a fence bump on the Mongo user
         // document), and the delete and insert share one transaction so a failure leaves
-        // the prior token intact. Retry covers transient write conflicts, not the
-        // non-transactional standalone opt-in.
+        // the prior token intact. The standalone pseudo-transaction commits each write
+        // immediately, so it is rejected before the delete could destroy the prior token.
+        // Retry covers transient write conflicts.
         let store = self.store.clone();
         crate::db::with_write_conflict_retry(|| {
             let store = store.clone();
             async move {
                 let mut transaction = store.begin().await?;
+                if !transaction.is_transactional() {
+                    return Err(AppError::TransactionNotSupported);
+                }
                 transaction.lock_totp_user(user_id).await?;
                 transaction
                     .totp()

@@ -1024,6 +1024,10 @@ impl StoreTx for PostgresTx {
         self
     }
 
+    fn is_transactional(&self) -> bool {
+        true
+    }
+
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;

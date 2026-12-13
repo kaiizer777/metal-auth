@@ -19,6 +19,7 @@ highlight = "all"
 # by a dependent that cannot move to the other major. Entries are exact, so a resolved
 # version that drifts away from one makes it stale-invalid instead of silently skipped.
 skip = [
+    { crate = "base64@0.22.1", reason = "bson/sqlx-core/mongodb/wiremock etc pin the 0.22 line" },
     { crate = "block-buffer@0.10.4", reason = "argon2 0.5 pins the digest 0.10 line" },
     { crate = "cpufeatures@0.2.17", reason = "aes-gcm 0.10 pins the 0.2 line" },
     { crate = "crypto-common@0.1.7", reason = "aes-gcm 0.10 pins the digest 0.10 line" },

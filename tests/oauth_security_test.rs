@@ -1418,6 +1418,134 @@ async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
     assert_eq!(resp.status(), StatusCode::FOUND);
 }
 
+#[tokio::test]
+async fn test_security_oauth_initiate_json_csrf_and_auth_gates() {
+    let _guard = DB_LOCK.lock().await;
+
+    let google_cfg = ProviderConfig {
+        client_id: "google-id".to_string(),
+        client_secret: "google-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/google/callback".to_string(),
+        scopes: vec![],
+        enabled: true,
+        team_id: None,
+        key_id: None,
+        private_key: None,
+        ..Default::default()
+    };
+    let google = GoogleProvider::with_endpoints(
+        &google_cfg,
+        reqwest::Client::new(),
+        "https://example.com/auth".to_string(),
+        "https://example.com/token".to_string(),
+        "https://example.com/userinfo".to_string(),
+    )
+    .unwrap();
+
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert("google".to_string(), Arc::new(google));
+
+    let Some(app) = setup_oauth_test_app(providers).await else {
+        return;
+    };
+
+    let user_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(dynamic_email())
+    .bind("argon2id$somehash")
+    .bind(true)
+    .execute(app.pool())
+    .await
+    .unwrap();
+
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
+    let (session, session_token) = session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .unwrap();
+    let csrf = session
+        .csrf_token
+        .expect("cookie session carries a csrf token");
+    let cookie_name = app.state.config.session.cookie_name.clone();
+
+    // JSON Accept does not bypass CSRF: missing pair is rejected before state.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::ACCEPT, "application/json")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenMissing));
+    assert!(resp.header(header::LOCATION.as_str()).is_none());
+    assert!(resp.json().get("authorize_url").is_none());
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+
+    // Bad pair on the public JSON initiate gets the same envelope as redirect.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header(header::ACCEPT, "application/json")
+        .header("x-csrf-token", "planted")
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token=planted"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+    assert!(resp.json().get("authorize_url").is_none());
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+
+    // Authenticated link initiation with the valid pair returns JSON + cookie.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::ACCEPT, "application/json")
+        .header("x-csrf-token", &csrf)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token={csrf}"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.header(header::CONTENT_TYPE.as_str()),
+        Some("application/json")
+    );
+    assert!(resp.header(header::LOCATION.as_str()).is_none());
+    let authorize_url = resp.json()["authorize_url"]
+        .as_str()
+        .expect("authorize_url on link JSON initiate");
+    assert!(authorize_url.contains("state="), "{authorize_url}");
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_some());
+
+    // Unauthenticated link initiation is rejected in middleware before minting.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.error_code(), Some(ErrorCode::SessionNotFound));
+    assert!(resp.json().get("authorize_url").is_none());
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+}
+
 #[derive(serde::Serialize)]
 struct MsMockClaims {
     iss: String,

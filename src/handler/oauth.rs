@@ -229,10 +229,11 @@ fn wants_oauth_json(headers: &HeaderMap, query_type: Option<&str>) -> bool {
     })
 }
 
-/// GET /auth/oauth/{provider} (and /api/auth/oauth/{provider})
+/// POST /auth/oauth/{provider} (and /api/auth/oauth/{provider})
 ///
 /// Initiates the OAuth authorization flow, generating a signed state cookie and
-/// returning a 302 redirect to the provider's authorization endpoint.
+/// returning a 302 redirect to the provider's authorization endpoint. Sits behind
+/// `csrf_middleware`: a request carrying a session cookie must present the CSRF pair.
 pub async fn oauth_initiate(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -265,7 +266,7 @@ pub async fn oauth_initiate(
     resp
 }
 
-/// GET /auth/oauth/{provider}/link (and /api/auth/oauth/{provider}/link)
+/// POST /auth/oauth/{provider}/link/initiate (and /api/auth/oauth/{provider}/link/initiate)
 ///
 /// Initiates an authenticated account linking flow, embedding user_id in the signed state.
 pub async fn oauth_link_initiate(
@@ -600,6 +601,10 @@ pub async fn unlink_account(
 pub fn routes(state: AppState) -> Router {
     let authenticated_csrf_routes = Router::new()
         .route(
+            "/oauth/{provider}/link/initiate",
+            axum::routing::post(oauth_link_initiate),
+        )
+        .route(
             "/oauth/{provider}/link",
             axum::routing::post(link_account)
                 .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
@@ -619,25 +624,29 @@ pub fn routes(state: AppState) -> Router {
 
     let authenticated_read_routes = Router::new()
         .route("/oauth/accounts", axum::routing::get(list_accounts))
-        .route(
-            "/oauth/{provider}/link",
-            axum::routing::get(oauth_link_initiate),
-        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
         ));
 
+    // Login initiation is public but must not be a state-changing GET: CSRF only, no auth.
     let public_oauth_routes = Router::new()
-        .route("/oauth/{provider}", axum::routing::get(oauth_initiate))
-        .route(
-            "/oauth/{provider}/callback",
-            axum::routing::get(oauth_callback)
-                .post(oauth_callback_post)
-                .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
-        );
+        .route("/oauth/{provider}", axum::routing::post(oauth_initiate))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            csrf_middleware,
+        ));
+
+    // Callbacks stay CSRF-exempt: the signed state binds them (Apple `form_post` too).
+    let public_oauth_callback_routes = Router::new().route(
+        "/oauth/{provider}/callback",
+        axum::routing::get(oauth_callback)
+            .post(oauth_callback_post)
+            .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
+    );
 
     public_oauth_routes
+        .merge(public_oauth_callback_routes)
         .merge(authenticated_read_routes)
         .merge(authenticated_csrf_routes)
         .with_state(state)

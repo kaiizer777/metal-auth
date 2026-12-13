@@ -143,7 +143,7 @@ async fn start_oauth_flow_with_challenge(
     provider: &str,
 ) -> (String, String, String) {
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri(format!("/auth/oauth/{provider}"))
         .body(Body::empty())
         .expect("build initiate request");

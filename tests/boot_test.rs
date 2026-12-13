@@ -426,12 +426,46 @@ async fn test_auth_boot_with_oauth_enabled_serves_initiate() {
 
     let req = Request::builder()
         .uri("/auth/oauth/google")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
 
     let resp = auth.router.call(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FOUND);
+}
+
+#[tokio::test]
+#[cfg(feature = "postgres")]
+async fn test_oauth_initiate_rejects_get_on_both_mounts() {
+    let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
+        .expect("lazy pool creation");
+    let state = AppState::new(pool, oauth_enabled_test_config()).unwrap();
+    let mut auth = Auth::from_state(state).unwrap();
+
+    for path in ["/auth/oauth/google", "/api/auth/oauth/google"] {
+        let req = Request::builder()
+            .uri(path)
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let resp = auth.router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "path {path}");
+        assert_eq!(
+            resp.headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("POST"),
+            "path {path} must advertise POST only"
+        );
+        assert!(resp.headers().get(header::LOCATION).is_none(), "path {path}");
+        assert!(
+            resp.headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .all(|v| v.to_str().map(|s| !s.starts_with("oauth_state=")).unwrap_or(true)),
+            "path {path} must not issue a state cookie"
+        );
+    }
 }
 
 #[tokio::test]
@@ -446,7 +480,7 @@ async fn test_oauth_initiate_sets_state_cookie_attributes() {
 
     let req = Request::builder()
         .uri("/auth/oauth/google")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(req).await.unwrap();
@@ -485,7 +519,7 @@ async fn test_oauth_routes_emit_no_store_on_both_mounts() {
     for path in ["/auth/oauth/google", "/api/auth/oauth/google"] {
         let req = Request::builder()
             .uri(path)
-            .method(Method::GET)
+            .method(Method::POST)
             .body(Body::empty())
             .unwrap();
         let resp = auth.router.call(req).await.unwrap();
@@ -511,7 +545,7 @@ async fn test_oauth_preflight_options_on_oauth_route() {
         .uri("/auth/oauth/google")
         .method(Method::OPTIONS)
         .header(header::ORIGIN, "https://app.example.com")
-        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
         .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
         .body(Body::empty())
         .unwrap();
@@ -530,7 +564,7 @@ async fn test_oauth_preflight_options_on_oauth_route() {
         .uri("/auth/oauth/google")
         .method(Method::OPTIONS)
         .header(header::ORIGIN, "https://unauthorized-origin.com")
-        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(denied).await.unwrap();
@@ -552,7 +586,7 @@ async fn test_oauth_initiate_rejects_oversized_redirect_url() {
     let oversized = format!("/{}", "a".repeat(4096));
     let req = Request::builder()
         .uri(format!("/auth/oauth/google?redirect_url={oversized}"))
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(req).await.unwrap();
@@ -565,7 +599,7 @@ async fn test_oauth_initiate_rejects_oversized_redirect_url() {
     // A short redirect still flows through to the provider.
     let req = Request::builder()
         .uri("/auth/oauth/google?redirect_url=%2Fdashboard")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(req).await.unwrap();
@@ -583,7 +617,7 @@ async fn test_auth_boot_with_oauth_disabled_fails_oauth_route_per_request() {
 
     let req = Request::builder()
         .uri("/auth/oauth/google")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
 

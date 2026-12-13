@@ -185,7 +185,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
 
     // Initiate
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -306,7 +306,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
 
     // Initiate
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -527,7 +527,7 @@ async fn test_security_oauth_state_tampering_and_fixation() {
 
     // 3. Tampered state cookie HMAC
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -610,7 +610,7 @@ async fn test_security_pkce_exchange_failure() {
     };
 
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -708,7 +708,7 @@ async fn test_security_open_redirect_attempts_rejected() {
         let client_ip = format!("192.0.2.{}", idx + 1);
         let uri = format!("/auth/oauth/google?redirect_url={}", percent_encode(target));
         let req = Request::builder()
-            .method(Method::GET)
+            .method(Method::POST)
             .uri(&uri)
             .header("x-forwarded-for", &client_ip)
             .body(Body::empty())
@@ -746,7 +746,7 @@ async fn test_security_unknown_provider_returns_404() {
     };
 
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/unknown")
         .body(Body::empty())
         .unwrap();
@@ -822,7 +822,7 @@ async fn test_security_replay_protection() {
 
     // 1. Initiate flow
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -919,7 +919,7 @@ async fn test_security_zero_secret_leakage_in_tracing_logs() {
 
     // 1. Initiate flow
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google?redirect_url=/dashboard")
         .body(Body::empty())
         .unwrap();
@@ -1054,7 +1054,7 @@ async fn test_security_link_post_body_over_limit_rejected() {
 
     // 1. Log in to obtain a session and CSRF pair.
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -1174,7 +1174,7 @@ async fn test_security_callback_post_for_non_apple_provider_processed() {
     };
 
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -1256,6 +1256,120 @@ async fn test_security_callback_rejects_missing_code_and_state() {
     );
 }
 
+#[tokio::test]
+async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
+    let _guard = DB_LOCK.lock().await;
+
+    let google_cfg = ProviderConfig {
+        client_id: "google-id".to_string(),
+        client_secret: "google-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/google/callback".to_string(),
+        scopes: vec![],
+        enabled: true,
+        team_id: None,
+        key_id: None,
+        private_key: None,
+        ..Default::default()
+    };
+    let google = GoogleProvider::with_endpoints(
+        &google_cfg,
+        reqwest::Client::new(),
+        "https://example.com/auth".to_string(),
+        "https://example.com/token".to_string(),
+        "https://example.com/userinfo".to_string(),
+    )
+    .unwrap();
+
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert("google".to_string(), Arc::new(google));
+
+    let Some(app) = setup_oauth_test_app(providers).await else {
+        return;
+    };
+
+    let user_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(dynamic_email())
+    .bind("argon2id$somehash")
+    .bind(true)
+    .execute(app.pool())
+    .await
+    .unwrap();
+
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
+    let (session, session_token) = session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .unwrap();
+    let csrf = session.csrf_token.expect("cookie session carries a csrf token");
+    let cookie_name = &app.state.config.session.cookie_name;
+
+    // Cross-site link initiation: victim session, no CSRF pair → rejected before minting state.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenMissing));
+    assert!(resp.header(header::LOCATION.as_str()).is_none());
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+
+    // With the session-bound pair the link flow still starts.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header("x-csrf-token", &csrf)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token={csrf}"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_some());
+
+    // Public login initiation with a live session but no CSRF pair → rejected.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Stale CSRF cookie+header without a session cannot resolve a bound token: pinned residual.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header("x-csrf-token", "stale")
+        .header(header::COOKIE, "csrf_token=stale")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+
+    // Anonymous POST carries no ambient authority and still starts the flow.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+}
+
 #[derive(serde::Serialize)]
 struct MsMockClaims {
     iss: String,
@@ -1270,7 +1384,7 @@ struct MsMockClaims {
 
 async fn initiate_and_callback(app: &TestApp, provider: &str, code: &str) -> TestResponse {
     let init_req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri(format!("/auth/oauth/{provider}"))
         .body(Body::empty())
         .unwrap();

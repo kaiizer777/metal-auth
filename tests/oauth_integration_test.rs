@@ -160,7 +160,7 @@ async fn test_oauth_google_end_to_end_flow() {
 
     // 1. Initiate flow: GET /auth/oauth/google?redirect_url=/dashboard
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google?redirect_url=/dashboard")
         .body(Body::empty())
         .unwrap();
@@ -317,7 +317,7 @@ async fn initiate_google(app: &TestApp, redirect_url: Option<&str>) -> (String, 
         None => "/auth/oauth/google".to_string(),
     };
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri(&uri)
         .body(Body::empty())
         .unwrap();
@@ -529,7 +529,7 @@ async fn test_oauth_bearer_flow_transport() {
 
     // Initiate
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -640,7 +640,7 @@ async fn test_oauth_auto_links_verified_existing_local_user() {
 
     // Initiate
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -800,7 +800,7 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
 
     // 1. Log in with Google
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -825,7 +825,7 @@ async fn test_oauth_multi_provider_link_and_unlink_lifecycle() {
 
     // 2. Initiate GitHub flow to get valid state cookie and token for linking
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/github")
         .body(Body::empty())
         .unwrap();
@@ -1047,7 +1047,7 @@ async fn test_oauth_apple_form_post_callback() {
 
     // Initiate Apple flow
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/apple")
         .body(Body::empty())
         .unwrap();
@@ -1159,9 +1159,9 @@ async fn test_oauth_api_alias_routes() {
         return;
     };
 
-    // 1. Alias Initiate: GET /api/auth/oauth/google
+    // 1. Alias Initiate: POST /api/auth/oauth/google
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/api/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -1258,20 +1258,25 @@ async fn test_oauth_link_initiate_and_callback_flow() {
         Arc::clone(&app.state.store),
         Arc::new(app.state.config.clone()),
     );
-    let (_session, session_token) = session_service
+    let (session, session_token) = session_service
         .create_session(user_id, "cookie", None, None)
         .await
         .unwrap();
+    let csrf = session
+        .csrf_token
+        .as_deref()
+        .expect("cookie session carries a csrf token");
 
     let session_cookie_name = &app.state.config.session.cookie_name;
 
-    // 1. Authenticated initiate: GET /auth/oauth/google/link?redirect_url=/settings
+    // 1. Authenticated initiate: POST /auth/oauth/google/link/initiate?redirect_url=/settings
     let req = Request::builder()
-        .method(Method::GET)
-        .uri("/auth/oauth/google/link?redirect_url=/settings")
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate?redirect_url=/settings")
+        .header("x-csrf-token", csrf)
         .header(
             header::COOKIE,
-            format!("{session_cookie_name}={session_token}"),
+            format!("{session_cookie_name}={session_token}; csrf_token={csrf}"),
         )
         .body(Body::empty())
         .unwrap();
@@ -1412,20 +1417,25 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
         Arc::clone(&app.state.store),
         Arc::new(app.state.config.clone()),
     );
-    let (_session, session_token) = session_service
+    let (session, session_token) = session_service
         .create_session(user_id, "cookie", None, None)
         .await
         .unwrap();
+    let csrf = session
+        .csrf_token
+        .as_deref()
+        .expect("cookie session carries a csrf token");
 
     let session_cookie_name = &app.state.config.session.cookie_name;
 
-    // 1. Authenticated initiate: GET /auth/oauth/google/link?redirect_url=/settings
+    // 1. Authenticated initiate: POST /auth/oauth/google/link/initiate?redirect_url=/settings
     let req = Request::builder()
-        .method(Method::GET)
-        .uri("/auth/oauth/google/link?redirect_url=/settings")
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate?redirect_url=/settings")
+        .header("x-csrf-token", csrf)
         .header(
             header::COOKIE,
-            format!("{session_cookie_name}={session_token}"),
+            format!("{session_cookie_name}={session_token}; csrf_token={csrf}"),
         )
         .body(Body::empty())
         .unwrap();

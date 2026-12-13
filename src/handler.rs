@@ -570,7 +570,7 @@ mod tests {
         // 3. Unknown provider returns 404
         let req3 = Request::builder()
             .uri("/auth/oauth/unknown_provider")
-            .method(Method::GET)
+            .method(Method::POST)
             .body(Body::empty())
             .unwrap();
         let resp3 = router.call(req3).await.unwrap();

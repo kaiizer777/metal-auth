@@ -1067,16 +1067,16 @@ mod tests {
         let raw = decode_totp_secret(secret_base32).expect("decode");
         format!(
             "{:06}",
-            generate_totp(&raw, current_totp_counter()).expect("generate")
+            generate_totp(&raw, current_totp_counter() + 1).expect("generate")
         )
     }
 
     async fn enroll_and_confirm(ctx: &DbTestContext, user_id: Uuid) -> EnrollTotpResponse {
         let response = ctx.service.enroll_totp(user_id).await.expect("enroll");
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        // Confirm one step back: still inside the ±1 window, but the burned hash differs
-        // from the current-step code later assertions reuse.
-        let counter = current_totp_counter().saturating_sub(1);
+        // Confirm at the current step: deterministic across a step boundary and skew.
+        // Later assertions use the next step, which confirm leaves fresh.
+        let counter = current_totp_counter();
         let code = format!("{:06}", generate_totp(&raw, counter).expect("generate"));
         ctx.service
             .confirm_enrollment(user_id, &code, "127.0.0.1")
@@ -1412,7 +1412,7 @@ mod tests {
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let response = enroll_and_confirm(&ctx, user_id).await;
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        let step = current_totp_counter();
+        let step = current_totp_counter() + 1;
         let code = format!("{:06}", generate_totp(&raw, step).expect("generate"));
 
         ctx.service
@@ -1439,7 +1439,8 @@ mod tests {
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let response = enroll_and_confirm(&ctx, user_id).await;
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        let step = current_totp_counter();
+        // Two steps ahead so T-1 is the fresh step confirm left unburned.
+        let step = current_totp_counter() + 2;
         let code = format!("{:06}", generate_totp(&raw, step).expect("generate"));
 
         ctx.service
@@ -1529,7 +1530,8 @@ mod tests {
         );
 
         // A verify 241s later outlives the minimum 120s prune age and removes the row.
-        let fresher = format!("{:06}", generate_totp(&raw, step + 8).expect("generate"));
+        // One step past the reference so the fresh code is not the confirm-burned step.
+        let fresher = format!("{:06}", generate_totp(&raw, step + 9).expect("generate"));
         ctx.service
             .verify_totp_at_reference(user_id, &fresher, used_at + Duration::seconds(241))
             .await
@@ -1684,11 +1686,12 @@ mod tests {
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
         let counter = totp_counter_at(database_now(&ctx).await);
 
-        // The matched step is the current one, so the write is a full step inside the bound.
-        let live_end = code_window_end(counter).expect("bound");
-        let live = format!("{:06}", generate_totp(&raw, counter).expect("generate"));
+        // Confirm burned the current step, so the live proof uses the next one; the
+        // reference is the last second its window still covers.
+        let live = format!("{:06}", generate_totp(&raw, counter + 1).expect("generate"));
+        let live_reference = code_window_end(counter).expect("bound") - Duration::seconds(1);
         ctx.service
-            .verify_totp_at_reference(user_id, &live, live_end - Duration::seconds(1))
+            .verify_totp_at_reference(user_id, &live, live_reference)
             .await
             .expect("the last accepted second must still verify");
         assert_eq!(count_used_code(&ctx.pool, user_id, &live).await, 1);
@@ -1834,7 +1837,7 @@ mod tests {
         let user_id = create_user(&ctx, true, &fixture_password()).await;
         let response = enroll_and_confirm(&ctx, user_id).await;
         let raw = decode_totp_secret(&response.secret_base32).expect("decode");
-        let step = current_totp_counter();
+        let step = current_totp_counter() + 1;
         let code = format!("{:06}", generate_totp(&raw, step).expect("generate"));
         let replay_hash = compute_code_replay_hash(&code);
 
@@ -1876,6 +1879,11 @@ mod tests {
             ctx.service.verify_totp(user_id, "12345", "ip").await,
             Err(AppError::TotpCodeInvalid)
         ));
+        assert_eq!(
+            count_used_code(&ctx.pool, user_id, &distant_code).await,
+            0,
+            "a rejected code must leave no tombstone for its hash"
+        );
         assert_eq!(count_rows(&ctx.pool, "totp_used_codes", user_id).await, 1);
     }
 

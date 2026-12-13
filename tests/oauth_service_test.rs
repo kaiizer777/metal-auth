@@ -461,7 +461,7 @@ async fn test_oauth_login_for_totp_user_issues_challenge_and_no_session() {
         .expect("enroll");
     let code = code_at(
         &enrollment.secret_base32,
-        metal_auth::totp::crypto::current_totp_counter().saturating_sub(1),
+        metal_auth::totp::crypto::current_totp_counter(),
     );
     app.state
         .totp_service

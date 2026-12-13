@@ -1159,7 +1159,7 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .expect("totp enroll");
     let confirm_code = common::code_at(
         &enrollment.secret_base32,
-        metal_auth::totp::crypto::current_totp_counter().saturating_sub(1),
+        metal_auth::totp::crypto::current_totp_counter(),
     );
     state
         .totp_service

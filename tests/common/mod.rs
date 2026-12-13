@@ -1091,11 +1091,14 @@ pub fn session_request(
     json_request_with_headers(method, uri, body, headers)
 }
 
-/// Current six-digit code for an enrolled base32 secret.
+/// Next-step six-digit code for an enrolled base32 secret.
+///
+/// Confirm burns the current step, so a later proof must use a fresh one; +1 is still
+/// inside the server's ±1 acceptance window.
 pub fn totp_code(secret_base32: &str) -> String {
     code_at(
         secret_base32,
-        metal_auth::totp::crypto::current_totp_counter(),
+        metal_auth::totp::crypto::current_totp_counter() + 1,
     )
 }
 
@@ -1232,9 +1235,9 @@ pub async fn enroll(
 }
 
 pub async fn confirm(app: &TestApp, session: &Session, secret: &str, ip: &str) -> TestResponse {
-    // One step back: still inside the ±1 window, but the burned hash differs from the
-    // current-step code later login assertions reuse.
-    let counter = metal_auth::totp::crypto::current_totp_counter().saturating_sub(1);
+    // Confirm at the current step: it stays inside the ±1 window across a step boundary
+    // and under clock skew, unlike the lower edge. Later assertions use the next step.
+    let counter = metal_auth::totp::crypto::current_totp_counter();
     let code = code_at(secret, counter);
     app.dispatch(session_request(
         app,

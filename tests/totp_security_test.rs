@@ -138,8 +138,8 @@ async fn replayed_totp_code_is_rejected() {
     // and off the 30-second boundary that would move it out of range.
     let counter = metal_auth::totp::crypto::current_totp_counter();
     let code = code_at(&secret, counter + 1);
-    // Never presented: a rejection of this code can only be the consumed token.
-    let fresh_code = code_at(&secret, counter);
+    // Never presented and out of the window: a rejection can only be the consumed token.
+    let fresh_code = code_at(&secret, counter + 2);
 
     let first = app
         .post_json_with_ip(

@@ -1859,7 +1859,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let enrollment = app.state.totp_service.enroll_totp(user_id).await.unwrap();
     let code = code_at(
         &enrollment.secret_base32,
-        metal_auth::totp::crypto::current_totp_counter().saturating_sub(1),
+        metal_auth::totp::crypto::current_totp_counter(),
     );
     app.state
         .totp_service

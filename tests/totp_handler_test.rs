@@ -947,9 +947,14 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
         failed.body_str
     );
     assert_eq!(
+        used_code_rows_for(app.pool(), user_id, &code).await,
+        0,
+        "the proof's replay row must roll back with the failed session"
+    );
+    assert_eq!(
         used_code_rows(app.pool(), user_id).await,
         1,
-        "only the enrolment tombstone remains; the proof's replay row rolls back with the failed session"
+        "only the enrolment tombstone remains"
     );
     assert_eq!(
         count_sessions_for_user(app.pool(), user_id).await,
@@ -1426,6 +1431,7 @@ async fn login_without_a_mintable_challenge_reports_authentication_unavailable()
         enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
     let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
+    let prior_token = challenge(&app, &email, &password).await;
 
     let injection = reject_challenge_inserts_for(app.pool(), user_id).await;
     let refused = app
@@ -1451,6 +1457,14 @@ async fn login_without_a_mintable_challenge_reports_authentication_unavailable()
         count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "the refused login must not mint a session"
+    );
+    assert_eq!(
+        app.state
+            .totp_service
+            .validate_two_factor_token(&prior_token)
+            .await
+            .expect("the prior challenge survives a failed re-mint"),
+        user_id
     );
 }
 
@@ -1708,9 +1722,14 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
         "a rolled-back disable must leave the factor enabled"
     );
     assert_eq!(
+        used_code_rows_for(app.pool(), user_id, &code).await,
+        0,
+        "the proof's replay row must roll back with the failed disable"
+    );
+    assert_eq!(
         used_code_rows(app.pool(), user_id).await,
         1,
-        "only the enrolment tombstone remains; the proof's replay row rolls back with the failed disable"
+        "only the enrolment tombstone remains"
     );
 
     let retry = app
@@ -2137,6 +2156,15 @@ async fn used_code_rows(pool: &PgPool, user_id: Uuid) -> i64 {
         .fetch_one(pool)
         .await
         .expect("count used codes")
+}
+
+async fn used_code_rows_for(pool: &PgPool, user_id: Uuid, code: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM totp_used_codes WHERE user_id = $1 AND code_hash = $2")
+        .bind(user_id)
+        .bind(metal_auth::totp::crypto::compute_code_replay_hash(code))
+        .fetch_one(pool)
+        .await
+        .expect("count used code rows for hash")
 }
 
 async fn stored_backup_code_count(pool: &PgPool, user_id: Uuid) -> i32 {

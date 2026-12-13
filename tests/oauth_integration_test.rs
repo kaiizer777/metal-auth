@@ -302,7 +302,7 @@ async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestA
         .expect("enroll");
     let code = code_at(
         &enrollment.secret_base32,
-        metal_auth::totp::crypto::current_totp_counter().saturating_sub(1),
+        metal_auth::totp::crypto::current_totp_counter(),
     );
     app.state
         .totp_service

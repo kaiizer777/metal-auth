@@ -143,19 +143,28 @@ impl TotpService {
         code: &str,
         _ip: &str,
     ) -> Result<(), AppError> {
-        let mut transaction = self.store.begin().await?;
-        // Same order as a login check: the per-user lock first, then one database clock
-        // read, so the code check and the tombstone insert sit in one serialized section.
-        transaction.lock_totp_user(user_id).await?;
-        let reference = transaction.now().await?;
-        if let Err(error) = self
-            .confirm_enrollment_at(&mut *transaction, user_id, code, reference)
-            .await
-        {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-        transaction.commit().await
+        let store = self.store.clone();
+        // The per-user lock is a real write on Mongo, so a concurrent TOTP transaction for
+        // the same user can surface as a retryable write conflict; retry the whole body.
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                // Same order as a login check: the per-user lock first, then one database clock
+                // read, so the code check and the tombstone insert sit in one serialized section.
+                transaction.lock_totp_user(user_id).await?;
+                let reference = transaction.now().await?;
+                if let Err(error) = self
+                    .confirm_enrollment_at(&mut *transaction, user_id, code, reference)
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                transaction.commit().await
+            }
+        })
+        .await
     }
 
     /// Confirmation body against one explicit clock reference.
@@ -250,15 +259,24 @@ impl TotpService {
     ///
     /// `ip` is part of the Part 3 handler contract; rate limiting is handler-owned.
     pub async fn verify_totp(&self, user_id: Uuid, code: &str, _ip: &str) -> Result<(), AppError> {
-        let mut transaction = self.store.begin().await?;
-        if let Err(error) = self
-            .verify_and_record_totp(&mut *transaction, user_id, code)
-            .await
-        {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-        transaction.commit().await
+        let store = self.store.clone();
+        // The per-user lock is a real write on Mongo, so a concurrent TOTP transaction for
+        // the same user can surface as a retryable write conflict; retry the whole body.
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut transaction = store.begin().await?;
+                if let Err(error) = self
+                    .verify_and_record_totp(&mut *transaction, user_id, code)
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                transaction.commit().await
+            }
+        })
+        .await
     }
 
     /// Verify `code` and record the use on the caller's transaction.

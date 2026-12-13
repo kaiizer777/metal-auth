@@ -604,7 +604,8 @@ async fn issue_session_after_gate(
 
 /// POST /auth/logout
 ///
-/// Revokes session on server side and clears the session cookie.
+/// Revokes the session server-side through the auth service and clears the
+/// session cookie. Unauthenticated requests stay 204 with no `Set-Cookie`.
 pub async fn logout(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
@@ -637,12 +638,8 @@ pub async fn logout(
         return StatusCode::NO_CONTENT.into_response();
     };
 
-    if let Some(ref session_svc) = state.session_service {
-        match session_svc.invalidate_session(raw_id).await {
-            Ok(()) => {}
-            Err(e) => return service_error_response(e),
-        }
-    }
+    // The service owns the single revocation primitive; the handler must not
+    // revoke a second time through the optional session service.
     if let Err(e) = state.service.logout(raw_id).await {
         return service_error_response(e);
     }
@@ -883,6 +880,7 @@ mod tests {
         // fail-fast behavior is preserved if any handler unexpectedly queries the DB.
         let pool = PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy(db_url)
             .expect("failed to create test pool");
         create_test_state_with_pool(pool)
@@ -1039,16 +1037,10 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
-    async fn logout_handler_propagates_session_invalidation_error() {
-        let mut state = create_test_state();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_millis(50))
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
-            .expect("lazy pool");
-        let store: Arc<dyn crate::db::DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
-        let session_svc = Arc::new(SessionService::new(store, Arc::new(Config::default())));
-        state.session_service = Some(session_svc);
+    async fn logout_handler_propagates_revocation_error() {
+        let state = create_test_state_with_url(Some(
+            "postgres://postgres:postgres@127.0.0.1:1/postgres",
+        ));
 
         let mut headers = HeaderMap::new();
         headers.insert(

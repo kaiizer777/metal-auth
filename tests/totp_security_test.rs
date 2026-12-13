@@ -1024,8 +1024,10 @@ async fn totp_audit_events_leak_no_secret_material() {
         .expect("backup code")
         .to_string();
 
-    let confirm_code = next_totp_code(&secret);
-    let confirmed = confirm(&app, &session, &secret, &ip).await;
+    // Submit the current step explicitly and audit that exact value: the helper
+    // computes it internally, so asserting on a different step would be vacuous.
+    let confirm_code = code_at(&secret, metal_auth::totp::crypto::current_totp_counter());
+    let confirmed = confirm_with_code(&app, &session, &confirm_code, &ip).await;
     assert_eq!(
         confirmed.status(),
         StatusCode::OK,

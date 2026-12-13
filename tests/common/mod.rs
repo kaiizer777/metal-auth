@@ -1239,6 +1239,15 @@ pub async fn confirm(app: &TestApp, session: &Session, secret: &str, ip: &str) -
     // and under clock skew, unlike the lower edge. Later assertions use the next step.
     let counter = metal_auth::totp::crypto::current_totp_counter();
     let code = code_at(secret, counter);
+    confirm_with_code(app, session, &code, ip).await
+}
+
+pub async fn confirm_with_code(
+    app: &TestApp,
+    session: &Session,
+    code: &str,
+    ip: &str,
+) -> TestResponse {
     app.dispatch(session_request(
         app,
         Method::POST,

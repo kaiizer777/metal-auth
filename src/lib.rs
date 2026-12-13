@@ -1,6 +1,7 @@
 //! # metal-auth
 //!
-//! A modular authentication and identity library for Rust built on Axum and SQLx.
+//! A modular authentication and identity library for Rust built on Axum, backed by
+//! PostgreSQL, MySQL, or MongoDB behind one store trait.
 //!
 //! ## Architectural Layers
 //!
@@ -14,7 +15,7 @@
 //! - **Email Dispatch** ([`EmailDispatcher`], [`EmailSender`], [`NoopEmailSender`]): Configurable email hooks
 //!   for verification and password reset workflows; delivery is always detached from the request path.
 //! - **Persistence Models** ([`User`], [`Session`], [`VerificationToken`], [`PasswordResetToken`]): Strongly-typed
-//!   PostgreSQL entities preventing credential leaks across serialization boundaries, paired with client-facing
+//!   backend-agnostic entities preventing credential leaks across serialization boundaries, paired with client-facing
 //!   DTOs ([`UserResponse`]).
 //! - **Error Handling** ([`AppError`], [`ConfigError`], [`ErrorCode`], [`ErrorResponse`]): Standardized typed
 //!   error codes, field-level configuration failures, and unified JSON response envelopes.

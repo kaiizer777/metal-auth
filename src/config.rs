@@ -71,7 +71,11 @@ impl DatabaseBackend {
 /// MongoDB-specific configuration parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MongoConfig {
+    /// Database (schema) name within the MongoDB deployment.
     pub database_name: String,
+    /// Opt in to the non-transactional standalone pseudo-transaction on a
+    /// standalone (non-replica-set) deployment. Transactional workflows
+    /// still fail closed there; this only permits single-write flows.
     pub allow_non_transactional_standalone: bool,
 }
 

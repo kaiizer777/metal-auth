@@ -137,6 +137,9 @@ impl TotpService {
     /// login.
     ///
     /// `ip` is part of the Part 3 handler contract; rate limiting is handler-owned.
+    ///
+    /// On success the accepted code is burned in the activation transaction,
+    /// so it cannot be replayed at login inside its acceptance window.
     pub async fn confirm_enrollment(
         &self,
         user_id: Uuid,
@@ -756,6 +759,11 @@ impl TotpService {
     }
 
     /// Mint a half-authenticated challenge token; only its SHA-256 hash is stored.
+    ///
+    /// Single-live: minting revokes the user's prior live challenges in the
+    /// same transaction (under the per-user lock), so a later login
+    /// invalidates an earlier pending challenge. On standalone MongoDB the
+    /// mint fails closed with `TransactionNotSupported`.
     ///
     /// `credential_hash` is the Argon2id PHC string the login just verified. It is persisted
     /// with the row so redemption can reject a challenge whose authorizing credential was

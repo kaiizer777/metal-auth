@@ -289,6 +289,8 @@ pub async fn oauth_initiate(
 /// POST /auth/oauth/{provider}/link/initiate (and /api/auth/oauth/{provider}/link/initiate)
 ///
 /// Initiates an authenticated account linking flow, embedding user_id in the signed state.
+/// Requires an authenticated session and the session-bound CSRF pair
+/// (`csrf_middleware`), like login initiation.
 pub async fn oauth_link_initiate(
     State(state): State<AppState>,
     AuthUser {
@@ -331,6 +333,11 @@ pub async fn oauth_link_initiate(
 }
 
 /// GET /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
+///
+/// Refuses (403) a login that would replace a different user's live session,
+/// leaving that session untouched, and fails closed when the presented
+/// session cannot be looked up. Same-user, absent, and expired sessions
+/// proceed unchanged.
 pub async fn oauth_callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,

@@ -267,8 +267,8 @@ pub struct TwoFactorToken {
     pub id: Uuid,
     pub user_id: Uuid,
     pub token_hash: Vec<u8>,
-    /// Hash of the credential presented at issuance. `None` only for
-    /// legacy Mongo docs predating the field; PG/MySQL rows are always `Some`.
+    /// Snapshot hash of the credential that authorized this challenge at issuance.
+    /// `None` only for legacy Mongo docs predating the field; PG/MySQL rows are always `Some`.
     pub credential_hash: Option<String>,
     pub expires_at: DateTime<Utc>,
 }

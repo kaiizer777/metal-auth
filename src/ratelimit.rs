@@ -10,7 +10,9 @@ use crate::{
     error::{AppError, ErrorCode},
 };
 
-/// Default maximum entries maintained in the rate limiter before admission rejection.
+/// Default maximum entries maintained in the shared store. Past this cap,
+/// expired rows are evicted first, then the soonest-expiring unlocked rows;
+/// admission is rejected only when no row is evictable (or the cap is zero).
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
 
 /// Truncate `s` to at most `max_bytes` without splitting a multi-byte UTF-8 character boundary.
@@ -26,9 +28,9 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// Key admission outcome indicating whether a key was newly inserted or already present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAdmission {
-    /// Key was already present in the rate limiter map.
+    /// Key was already present as a row in the shared state store.
     Existing,
-    /// Key was newly inserted as vacant into the rate limiter map.
+    /// Key was newly inserted as a row in the shared state store.
     NewlyInserted,
 }
 
@@ -116,6 +118,10 @@ impl std::fmt::Debug for RateLimiter {
 impl RateLimiter {
     /// Construct a rate limiter with the provided configuration and default capacity.
     ///
+    /// State lives in `store`, so budgets hold across replicas. Every
+    /// check/record/reset operation is async and fails closed
+    /// ([`RateLimitRejection::StoreUnavailable`]) when the store errors.
+    ///
     /// An enabled config must have passed [`RateLimitConfig::validate`]; a
     /// disabled config must be re-validated before it is ever re-enabled.
     #[must_use]
@@ -124,6 +130,7 @@ impl RateLimiter {
     }
 
     /// Construct a rate limiter with explicit configuration, capacity, and store.
+    /// Operations are async against `store` and fail closed on store error.
     #[must_use]
     pub fn with_config_and_capacity(
         config: RateLimitConfig,

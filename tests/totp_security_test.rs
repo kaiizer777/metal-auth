@@ -101,7 +101,7 @@ async fn expired_challenge_token_is_rejected() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -134,13 +134,12 @@ async fn replayed_totp_code_is_rejected() {
     let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     let first_token = challenge(&app, &email, &password).await;
-    let second_token = challenge(&app, &email, &password).await;
     // One step ahead keeps the code inside the ±1 acceptance window across both requests
     // and off the 30-second boundary that would move it out of range.
     let counter = metal_auth::totp::crypto::current_totp_counter();
     let code = code_at(&secret, counter + 1);
-    // Never presented: a rejection of this code can only be the consumed token.
-    let fresh_code = code_at(&secret, counter);
+    // Never presented and out of the window: a rejection can only be the consumed token.
+    let fresh_code = code_at(&secret, counter + 2);
 
     let first = app
         .post_json_with_ip(
@@ -180,6 +179,8 @@ async fn replayed_totp_code_is_rejected() {
         "a consumed challenge token must not mint a second session"
     );
 
+    // A challenge is single-live, so the replay attempt needs a freshly minted one.
+    let second_token = challenge(&app, &email, &password).await;
     let second = app
         .post_json_with_ip(
             "/auth/totp/verify",
@@ -399,7 +400,7 @@ async fn unenrolled_user_verify_is_rejected() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -745,7 +746,7 @@ fn concurrent_replay_admits_exactly_one_request() {
         let user_id = user_id_for_email(app.pool(), &email).await;
         let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
         let token = challenge(&app, &email, &password).await;
-        let code = totp_code(&secret);
+        let code = next_totp_code(&secret);
 
         let barrier = Arc::new(tokio::sync::Barrier::new(5));
         let mut tasks = Vec::with_capacity(5);
@@ -808,7 +809,10 @@ fn concurrent_replay_admits_exactly_one_request() {
                 .fetch_one(app.pool())
                 .await
                 .expect("count used codes");
-        assert_eq!(used, 1, "the replay log must hold exactly one row");
+        assert_eq!(
+            used, 2,
+            "the enrolment tombstone plus exactly one replay row"
+        );
         assert_eq!(
             count_sessions_for_user(app.pool(), user_id).await,
             sessions_before + 1,
@@ -1020,8 +1024,10 @@ async fn totp_audit_events_leak_no_secret_material() {
         .expect("backup code")
         .to_string();
 
-    let confirm_code = totp_code(&secret);
-    let confirmed = confirm(&app, &session, &secret, &ip).await;
+    // Submit the current step explicitly and audit that exact value: the helper
+    // computes it internally, so asserting on a different step would be vacuous.
+    let confirm_code = code_at(&secret, metal_auth::totp::crypto::current_totp_counter());
+    let confirmed = confirm_with_code(&app, &session, &confirm_code, &ip).await;
     assert_eq!(
         confirmed.status(),
         StatusCode::OK,
@@ -1282,7 +1288,7 @@ async fn password_reset_purges_the_pending_challenge() {
     let verify = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;

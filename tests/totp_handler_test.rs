@@ -650,7 +650,7 @@ async fn verify_and_backup_ignore_an_ambient_session_cookie() {
     let req = json_request_with_headers(
         Method::POST,
         "/auth/totp/verify",
-        json!({ "challenge_token": token, "code": totp_code(&secret) }),
+        json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
         headers,
     );
     let verify = app.dispatch(req).await;
@@ -676,6 +676,81 @@ async fn verify_and_backup_ignore_an_ambient_session_cookie() {
         StatusCode::OK,
         "backup must stay outside CSRF: {}",
         backup.body_str
+    );
+}
+
+#[tokio::test]
+async fn verify_redeems_the_challenge_cookie_and_clears_it_when_terminal() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password, secret, _backup_codes, _session) =
+        enabled_user(&app, &dynamic_ip()).await;
+    let token = challenge(&app, &email, &password).await;
+    let cookie = format!("totp_challenge={token}");
+
+    // A wrong code is retryable: the cookie must survive so the user can try again.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().expect("cookie header"));
+    let req = json_request_with_headers(
+        Method::POST,
+        "/auth/totp/verify",
+        json!({ "code": invalid_totp_code(&secret) }),
+        headers,
+    );
+    let retry = app.dispatch(req).await;
+    assert_eq!(
+        retry.status(),
+        StatusCode::BAD_REQUEST,
+        "{}",
+        retry.body_str
+    );
+    assert!(
+        extract_cookie_header_string(&retry.headers, "totp_challenge").is_none(),
+        "a retryable rejection must keep the challenge cookie"
+    );
+
+    // Success consumes the token and clears the cookie.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().expect("cookie header"));
+    let req = json_request_with_headers(
+        Method::POST,
+        "/auth/totp/verify",
+        json!({ "code": next_totp_code(&secret) }),
+        headers,
+    );
+    let redeemed = app.dispatch(req).await;
+    assert_eq!(
+        redeemed.status(),
+        StatusCode::OK,
+        "cookie-borne challenge must redeem: {}",
+        redeemed.body_str
+    );
+    let cleared = extract_cookie_header_string(&redeemed.headers, "totp_challenge")
+        .expect("cleared challenge cookie");
+    assert!(cleared.contains("Max-Age=0"), "must expire: {cleared}");
+
+    // A dead token is terminal: 401 and the cookie is cleared too.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        format!("totp_challenge={}", "00".repeat(32))
+            .parse()
+            .expect("cookie header"),
+    );
+    let req = json_request_with_headers(
+        Method::POST,
+        "/auth/totp/verify",
+        json!({ "code": next_totp_code(&secret) }),
+        headers,
+    );
+    let dead = app.dispatch(req).await;
+    assert_eq!(dead.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        extract_cookie_header_string(&dead.headers, "totp_challenge").is_some(),
+        "a terminal rejection must clear the challenge cookie"
     );
 }
 
@@ -733,7 +808,7 @@ async fn verify_issues_a_working_session() {
     let resp = app
         .post_json(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
         )
         .await;
 
@@ -798,7 +873,7 @@ async fn verify_issues_a_bearer_token_without_cookies() {
     let req = json_request_with_headers(
         Method::POST,
         "/auth/totp/verify",
-        json!({ "challenge_token": token, "code": totp_code(&secret) }),
+        json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
         headers,
     );
     let resp = app.dispatch(req).await;
@@ -885,7 +960,6 @@ async fn verify_rejects_replayed_code() {
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
     let first_token = challenge(&app, &email, &password).await;
-    let second_token = challenge(&app, &email, &password).await;
 
     // Valid across the acceptance window, and the replay hash is code-keyed.
     let code = code_at(
@@ -901,6 +975,8 @@ async fn verify_rejects_replayed_code() {
         .await;
     assert_eq!(first.status(), StatusCode::OK, "body: {}", first.body_str);
 
+    // A challenge is single-live, so the replay attempt needs a freshly minted one.
+    let second_token = challenge(&app, &email, &password).await;
     let second = app
         .post_json(
             "/auth/totp/verify",
@@ -928,7 +1004,7 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
         enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
     let token = challenge(&app, &email, &password).await;
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
 
     let injection = reject_session_inserts_for(app.pool(), user_id).await;
     let failed = app
@@ -946,9 +1022,14 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
         failed.body_str
     );
     assert_eq!(
-        used_code_rows(app.pool(), user_id).await,
+        used_code_rows_for(app.pool(), user_id, &code).await,
         0,
-        "the replay row must roll back with the failed session"
+        "the proof's replay row must roll back with the failed session"
+    );
+    assert_eq!(
+        used_code_rows(app.pool(), user_id).await,
+        1,
+        "only the enrolment tombstone remains"
     );
     assert_eq!(
         count_sessions_for_user(app.pool(), user_id).await,
@@ -1425,6 +1506,7 @@ async fn login_without_a_mintable_challenge_reports_authentication_unavailable()
         enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
     let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
+    let prior_token = challenge(&app, &email, &password).await;
 
     let injection = reject_challenge_inserts_for(app.pool(), user_id).await;
     let refused = app
@@ -1450,6 +1532,14 @@ async fn login_without_a_mintable_challenge_reports_authentication_unavailable()
         count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "the refused login must not mint a session"
+    );
+    assert_eq!(
+        app.state
+            .totp_service
+            .validate_two_factor_token(&prior_token)
+            .await
+            .expect("the prior challenge survives a failed re-mint"),
+        user_id
     );
 }
 
@@ -1603,7 +1693,7 @@ async fn disable_with_totp_code() {
             &app,
             Method::DELETE,
             "/auth/totp",
-            json!({ "totp_code": totp_code(&secret) }),
+            json!({ "totp_code": next_totp_code(&secret) }),
             &session,
             &dynamic_ip(),
         ))
@@ -1630,7 +1720,7 @@ async fn disable_rejects_a_code_spent_on_the_login_leg() {
 
     let (email, password, secret, _backup_codes, session) = enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
 
     // A sniffed code buys one login; it must not also remove the second factor.
     let token = challenge(&app, &email, &password).await;
@@ -1681,7 +1771,7 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
     let (email, _password, secret, _backup_codes, session) =
         enabled_user(&app, &dynamic_ip()).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
 
     let injection = reject_factor_deletes_for(app.pool(), user_id).await;
     let failed = app
@@ -1707,9 +1797,14 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
         "a rolled-back disable must leave the factor enabled"
     );
     assert_eq!(
-        used_code_rows(app.pool(), user_id).await,
+        used_code_rows_for(app.pool(), user_id, &code).await,
         0,
         "the proof's replay row must roll back with the failed disable"
+    );
+    assert_eq!(
+        used_code_rows(app.pool(), user_id).await,
+        1,
+        "only the enrolment tombstone remains"
     );
 
     let retry = app
@@ -2136,6 +2231,15 @@ async fn used_code_rows(pool: &PgPool, user_id: Uuid) -> i64 {
         .fetch_one(pool)
         .await
         .expect("count used codes")
+}
+
+async fn used_code_rows_for(pool: &PgPool, user_id: Uuid, code: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM totp_used_codes WHERE user_id = $1 AND code_hash = $2")
+        .bind(user_id)
+        .bind(metal_auth::totp::crypto::compute_code_replay_hash(code))
+        .fetch_one(pool)
+        .await
+        .expect("count used code rows for hash")
 }
 
 async fn stored_backup_code_count(pool: &PgPool, user_id: Uuid) -> i32 {

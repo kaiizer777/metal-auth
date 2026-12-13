@@ -1857,7 +1857,10 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
 
     // 2. Enable TOTP for the OAuth-provisioned user.
     let enrollment = app.state.totp_service.enroll_totp(user_id).await.unwrap();
-    let code = totp_code(&enrollment.secret_base32);
+    let code = code_at(
+        &enrollment.secret_base32,
+        metal_auth::totp::crypto::current_totp_counter(),
+    );
     app.state
         .totp_service
         .confirm_enrollment(user_id, &code, "127.0.0.1")
@@ -1892,7 +1895,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
             "/auth/totp/verify",
             serde_json::json!({
                 "challenge_token": challenge_token,
-                "code": totp_code(&enrollment.secret_base32),
+                "code": next_totp_code(&enrollment.secret_base32),
             }),
         )
         .await;

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::LoginResponse,
+    config::TOTP_CHALLENGE_COOKIE,
     db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
     handler::{
@@ -33,12 +34,6 @@ use crate::{
 /// Upper bound on `redirect_url`; the value is signed into the state cookie and
 /// re-emitted as `Location`, so an unbounded value blows past header limits.
 const MAX_REDIRECT_URL_LEN: usize = 2048;
-
-/// Fragment key handing a pending second-factor challenge to the destination app.
-///
-/// A fragment is never sent to a server, so the half-authenticated token stays out of
-/// `Referer`, proxy logs, and this service's own request logging.
-const TOTP_CHALLENGE_FRAGMENT_KEY: &str = "totp_challenge";
 
 #[derive(Debug, Deserialize)]
 pub struct InitiateQuery {
@@ -105,17 +100,6 @@ pub fn safe_oauth_redirect(target: &str) -> &str {
     target
 }
 
-/// Builds the browser handoff for a pending second factor.
-///
-/// The destination is sanitized here rather than trusted from the service, exactly like the
-/// `Login` and `Linked` arms. A destination that already carries a fragment cannot also carry
-/// the challenge, so that fragment is dropped instead of emitting two `#`.
-fn totp_challenge_location(destination: &str, challenge_token: &str) -> String {
-    let destination = safe_oauth_redirect(destination);
-    let destination = destination.split('#').next().unwrap_or("/");
-    format!("{destination}#{TOTP_CHALLENGE_FRAGMENT_KEY}={challenge_token}")
-}
-
 /// Attaches a `Set-Cookie` header clearing the provider-scoped OAuth state cookie.
 fn oauth_error_response(state: &AppState, provider: &str, err: AppError) -> Response {
     let mut resp = err.into_response();
@@ -155,6 +139,34 @@ fn clear_state_cookie(resp: &mut Response, state: &AppState, provider: &str) {
             .oauth_service
             .clear_state_cookie_for_provider(provider),
     );
+}
+
+/// Builds the HttpOnly cookie that hands a pending 2FA challenge to the app on the
+/// browser path. Script-unreadable and expiring with the challenge.
+fn build_totp_challenge_cookie(
+    session: &crate::config::SessionConfig,
+    challenge_token: &str,
+    ttl_secs: u64,
+) -> Result<header::HeaderValue, AppError> {
+    let mut parts = vec![
+        format!("{TOTP_CHALLENGE_COOKIE}={challenge_token}"),
+        format!("Max-Age={ttl_secs}"),
+        // The destination is arbitrary, so the session's `cookie_path` could hide this
+        // from it. Root scope keeps the short-lived, HttpOnly token reachable there.
+        "Path=/".to_string(),
+        format!("SameSite={}", session.cookie_same_site),
+        "HttpOnly".to_string(),
+    ];
+    if session.cookie_secure {
+        parts.push("Secure".to_string());
+    }
+    if let Some(domain) = &session.cookie_domain {
+        parts.push(format!("Domain={domain}"));
+    }
+    header::HeaderValue::from_str(&parts.join("; ")).map_err(|_| {
+        tracing::error!(event = "cookie_build_failed", kind = "totp_challenge");
+        AppError::Internal
+    })
 }
 
 fn check_redirect_url(redirect_url: Option<String>) -> Result<Option<String>, AppError> {
@@ -594,6 +606,9 @@ async fn handle_callback_internal(
             redirect_url,
             clear_cookie_header,
         } => {
+            // A browser cannot read a JSON body on a navigation, so it gets the
+            // challenge in an HttpOnly cookie and a redirect back to the destination.
+            // API clients keep the body handoff. The token never enters a URL.
             let mut resp = if wants_json {
                 (
                     StatusCode::OK,
@@ -601,13 +616,21 @@ async fn handle_callback_internal(
                 )
                     .into_response()
             } else {
-                let location = totp_challenge_location(&redirect_url, &challenge_token);
-                match header::HeaderValue::from_str(&location) {
-                    Ok(value) => (StatusCode::FOUND, [(header::LOCATION, value)]).into_response(),
-                    // Unreachable: `safe_oauth_redirect` rejects control characters and the
-                    // minted challenge is hex. Fail loudly rather than emit a broken header.
-                    Err(_) => return oauth_error_response(state, provider, AppError::Internal),
-                }
+                let cookie = match build_totp_challenge_cookie(
+                    &state.config.session,
+                    &challenge_token,
+                    state.config.totp.challenge_token_ttl_secs,
+                ) {
+                    Ok(cookie) => cookie,
+                    Err(error) => return oauth_error_response(state, provider, error),
+                };
+                let mut resp = (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, safe_oauth_redirect(&redirect_url))],
+                )
+                    .into_response();
+                resp.headers_mut().append(header::SET_COOKIE, cookie);
+                resp
             };
             append_set_cookie(&mut resp, &clear_cookie_header);
             resp
@@ -828,31 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn test_totp_challenge_location_appends_fragment_to_a_sanitized_destination() {
-        let token = "a".repeat(64);
-        assert_eq!(
-            totp_challenge_location("/app/settings", &token),
-            format!("/app/settings#totp_challenge={token}")
-        );
-        // An existing query survives: the fragment separator is not a query separator.
-        assert_eq!(
-            totp_challenge_location("/app/home?tab=1", &token),
-            format!("/app/home?tab=1#totp_challenge={token}")
-        );
-        // A destination that already carries a fragment cannot carry the challenge too.
-        assert_eq!(
-            totp_challenge_location("/app/home#section", &token),
-            format!("/app/home#totp_challenge={token}")
-        );
-        for rejected in ["https://evil.com", "//evil.com", "/with\rnewline", ""] {
-            assert_eq!(
-                totp_challenge_location(rejected, &token),
-                format!("/#totp_challenge={token}")
-            );
-        }
-    }
-
-    #[test]
     fn test_header_value_rejects_unencodable_cookie_bytes() {
         // Probe result: `HeaderValue::from_str` rejects C0 controls and DEL
         // but accepts obs-text (>= 0x80), which `is_valid_cookie_path` also
@@ -862,6 +860,51 @@ mod tests {
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\n").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{7f}").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{80}").is_ok());
+    }
+
+    #[test]
+    fn test_totp_challenge_cookie_is_httponly_and_bounded() {
+        let session = crate::config::SessionConfig::default();
+        let cookie = build_totp_challenge_cookie(&session, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(cookie.starts_with("totp_challenge=abc123"));
+        assert!(cookie.contains("Max-Age=600"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("Path=/"));
+        assert!(
+            cookie.contains("Secure"),
+            "the default session config is Secure"
+        );
+
+        let insecure = crate::config::SessionConfig {
+            cookie_secure: false,
+            ..Default::default()
+        };
+        let cookie = build_totp_challenge_cookie(&insecure, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(!cookie.contains("Secure"), "Secure follows the config");
+
+        // A scoped session cookie path must not hide the challenge from the destination.
+        let scoped = crate::config::SessionConfig {
+            cookie_path: "/auth".to_string(),
+            ..Default::default()
+        };
+        let cookie = build_totp_challenge_cookie(&scoped, "abc123", 600)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert!(
+            cookie.contains("Path=/;"),
+            "challenge cookie stays root-scoped"
+        );
+        assert!(!cookie.contains("Path=/auth"));
     }
 
     #[test]

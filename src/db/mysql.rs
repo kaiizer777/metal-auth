@@ -1171,6 +1171,10 @@ impl StoreTx for MySqlTx {
         self
     }
 
+    fn is_transactional(&self) -> bool {
+        true
+    }
+
     async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
         // `metal-auth-totp-` + 36-char uuid fits MySQL's 64-char lock-name cap.
         let name = format!("metal-auth-totp-{user_id}");

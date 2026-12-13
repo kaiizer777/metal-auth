@@ -300,7 +300,10 @@ async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestA
         .enroll_totp(user_id)
         .await
         .expect("enroll");
-    let code = totp_code(&enrollment.secret_base32);
+    let code = code_at(
+        &enrollment.secret_base32,
+        metal_auth::totp::crypto::current_totp_counter(),
+    );
     app.state
         .totp_service
         .confirm_enrollment(user_id, &code, "127.0.0.1")
@@ -488,7 +491,7 @@ async fn oauth_callback_refuses_to_replace_a_different_users_session() {
 }
 
 #[tokio::test]
-async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
+async fn oauth_callback_2fa_browser_gets_a_redirect_and_an_httponly_cookie() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
     let test_email = dynamic_email();
@@ -510,25 +513,29 @@ async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
     assert_eq!(
         resp.status(),
         StatusCode::FOUND,
-        "browser must be redirected"
+        "a browser client must be redirected back into the flow"
     );
     let location = resp
-        .header(header::LOCATION.as_str())
-        .expect("Location header");
-    assert!(
-        !location.contains('?'),
-        "the challenge must never travel in a query: {location}"
-    );
+        .headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("location header");
+    assert_eq!(location, "/app/settings", "the destination is kept");
 
-    let (destination, fragment) = location
-        .split_once('#')
-        .expect("challenge fragment present");
-    assert_eq!(destination, "/app/settings");
-    let challenge = fragment
-        .strip_prefix("totp_challenge=")
-        .expect("fragment carries the totp_challenge key");
+    let challenge_cookie =
+        extract_cookie_header_string(&resp.headers, "totp_challenge").expect("challenge cookie");
+    assert!(
+        challenge_cookie.contains("HttpOnly"),
+        "the challenge cookie must be script-unreadable: {challenge_cookie}"
+    );
+    let challenge =
+        extract_cookie_value(&resp.headers, "totp_challenge").expect("challenge cookie value");
     assert_eq!(challenge.len(), 64);
     assert!(challenge.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        !location.contains(&challenge),
+        "the challenge must never travel in a URL"
+    );
 
     assert!(
         extract_cookie_value(&resp.headers, &app.state.config.session.cookie_name).is_none(),
@@ -543,15 +550,11 @@ async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
         Some(String::new()),
         "the state cookie is single-use and must be cleared"
     );
-    assert!(
-        !resp.body_str.contains(challenge),
-        "the challenge must not reach the response body"
-    );
 
     assert_eq!(
         app.state
             .totp_service
-            .validate_two_factor_token(challenge)
+            .validate_two_factor_token(&challenge)
             .await
             .expect("delivered challenge is redeemable"),
         user_id
@@ -614,6 +617,10 @@ async fn oauth_callback_2fa_non_browser_response_is_unchanged() {
             extract_cookie_value(&resp.headers, "oauth_state"),
             Some(String::new()),
             "the state cookie is cleared on every path: {extra_header:?}"
+        );
+        assert!(
+            extract_cookie_value(&resp.headers, "totp_challenge").is_none(),
+            "API clients keep the body handoff, not a challenge cookie: {extra_header:?}"
         );
     }
 
@@ -1528,7 +1535,7 @@ async fn test_oauth_unlink_by_totp_code_burns_the_code() {
         csrf: session_row.csrf_token.expect("csrf token"),
     };
 
-    let code = totp_code(&secret);
+    let code = next_totp_code(&secret);
     let resp = app
         .dispatch(session_request(
             &app,
@@ -1596,7 +1603,7 @@ async fn test_oauth_unlink_keeps_the_last_factor_guard_after_a_fresh_proof() {
             &app,
             Method::POST,
             "/auth/oauth/google/unlink",
-            serde_json::json!({ "totp_code": totp_code(&secret) }),
+            serde_json::json!({ "totp_code": next_totp_code(&secret) }),
             &session,
             &dynamic_ip(),
         ))

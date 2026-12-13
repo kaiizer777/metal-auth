@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use common::{
     DB_LOCK, TestApp, challenge, count_sessions_for_user, dynamic_ip, dynamic_password,
-    enabled_user, setup_test_app, totp_code, user_id_for_email,
+    enabled_user, next_totp_code, setup_test_app, user_id_for_email,
 };
 use metal_auth::{ErrorCode, crypto::token::generate_token};
 use serde_json::json;
@@ -128,7 +128,7 @@ async fn pre_reset_challenge_is_not_redeemable_after_a_reset() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &ip,
         )
         .await;
@@ -225,7 +225,7 @@ async fn unlink_purges_pending_challenge_for_totp_code() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &ip,
         )
         .await;
@@ -303,7 +303,7 @@ async fn challenge_minted_for_the_live_credential_redeems() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &ip,
         )
         .await;

@@ -885,7 +885,6 @@ async fn verify_rejects_replayed_code() {
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
     let first_token = challenge(&app, &email, &password).await;
-    let second_token = challenge(&app, &email, &password).await;
 
     // Valid across the acceptance window, and the replay hash is code-keyed.
     let code = code_at(
@@ -901,6 +900,8 @@ async fn verify_rejects_replayed_code() {
         .await;
     assert_eq!(first.status(), StatusCode::OK, "body: {}", first.body_str);
 
+    // A challenge is single-live, so the replay attempt needs a freshly minted one.
+    let second_token = challenge(&app, &email, &password).await;
     let second = app
         .post_json(
             "/auth/totp/verify",
@@ -947,8 +948,8 @@ async fn failed_session_issue_leaves_the_totp_code_unspent() {
     );
     assert_eq!(
         used_code_rows(app.pool(), user_id).await,
-        0,
-        "the replay row must roll back with the failed session"
+        1,
+        "only the enrolment tombstone remains; the proof's replay row rolls back with the failed session"
     );
     assert_eq!(
         count_sessions_for_user(app.pool(), user_id).await,
@@ -1708,8 +1709,8 @@ async fn failed_disable_keeps_the_totp_proof_retryable() {
     );
     assert_eq!(
         used_code_rows(app.pool(), user_id).await,
-        0,
-        "the proof's replay row must roll back with the failed disable"
+        1,
+        "only the enrolment tombstone remains; the proof's replay row rolls back with the failed disable"
     );
 
     let retry = app

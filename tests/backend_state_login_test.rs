@@ -1157,7 +1157,10 @@ async fn run_fake_suite(backend: DatabaseBackend) {
         .enroll_totp(user_id)
         .await
         .expect("totp enroll");
-    let confirm_code = common::totp_code(&enrollment.secret_base32);
+    let confirm_code = common::code_at(
+        &enrollment.secret_base32,
+        metal_auth::totp::crypto::current_totp_counter().saturating_sub(1),
+    );
     state
         .totp_service
         .confirm_enrollment(user_id, &confirm_code, "127.0.0.1")

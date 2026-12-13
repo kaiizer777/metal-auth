@@ -47,10 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `routes_with_app_state`, `routes_with_state`, and `totp::routes`/`totp_routes` all reject a keyless
   configuration, and the three that previously returned a bare `Router` now return
   `Result<Router, AppError>`.
-- **Breaking:** `OAuthCallbackOutcome::TwoFactorRequired` now carries the saved destination. A browser
-  OAuth login that requires a second factor answers `302` to `<destination>#totp_challenge=<token>`
-  instead of `200` JSON; bearer and JSON clients are unchanged. The pending challenge reaches the
-  client through the URL fragment and never through a query parameter.
+- **Breaking:** `OAuthCallbackOutcome::TwoFactorRequired` still carries the saved destination, but a
+  browser OAuth login that requires a second factor now receives the same `200` JSON challenge body
+  as bearer and JSON clients instead of a `302` to `<destination>#totp_challenge=<token>`. The
+  challenge never appears in a `Location`, query, or fragment: a fragment leaked the
+  half-authenticated token into browser history, bookmarks, and destination-page JavaScript.
+- **Breaking:** a TOTP challenge is single-live. Minting a new one revokes the user's prior
+  challenges in the same transaction, so a later login invalidates an earlier pending challenge
+  (multi-tab and multi-device logins supersede each other, matching the reset flow). The
+  enrolment-confirmation code is also burned on success, so it cannot be replayed at login inside
+  its acceptance window.
 - **Breaking:** `TotpService::generate_two_factor_token` takes the credential that authorized the
   challenge, and each challenge is bound to a snapshot of it and rejected once that no longer
   matches. The accompanying migration deletes every existing challenge row before adding

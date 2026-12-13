@@ -1232,7 +1232,10 @@ pub async fn enroll(
 }
 
 pub async fn confirm(app: &TestApp, session: &Session, secret: &str, ip: &str) -> TestResponse {
-    let code = totp_code(secret);
+    // One step back: still inside the ±1 window, but the burned hash differs from the
+    // current-step code later login assertions reuse.
+    let counter = metal_auth::totp::crypto::current_totp_counter().saturating_sub(1);
+    let code = code_at(secret, counter);
     app.dispatch(session_request(
         app,
         Method::POST,

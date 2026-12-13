@@ -300,7 +300,10 @@ async fn setup_totp_oauth_app(server: &MockServer, email: &str) -> Option<(TestA
         .enroll_totp(user_id)
         .await
         .expect("enroll");
-    let code = totp_code(&enrollment.secret_base32);
+    let code = code_at(
+        &enrollment.secret_base32,
+        metal_auth::totp::crypto::current_totp_counter().saturating_sub(1),
+    );
     app.state
         .totp_service
         .confirm_enrollment(user_id, &code, "127.0.0.1")

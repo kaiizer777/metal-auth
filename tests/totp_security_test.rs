@@ -134,7 +134,6 @@ async fn replayed_totp_code_is_rejected() {
     let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     let first_token = challenge(&app, &email, &password).await;
-    let second_token = challenge(&app, &email, &password).await;
     // One step ahead keeps the code inside the ±1 acceptance window across both requests
     // and off the 30-second boundary that would move it out of range.
     let counter = metal_auth::totp::crypto::current_totp_counter();
@@ -180,6 +179,8 @@ async fn replayed_totp_code_is_rejected() {
         "a consumed challenge token must not mint a second session"
     );
 
+    // A challenge is single-live, so the replay attempt needs a freshly minted one.
+    let second_token = challenge(&app, &email, &password).await;
     let second = app
         .post_json_with_ip(
             "/auth/totp/verify",
@@ -808,7 +809,10 @@ fn concurrent_replay_admits_exactly_one_request() {
                 .fetch_one(app.pool())
                 .await
                 .expect("count used codes");
-        assert_eq!(used, 1, "the replay log must hold exactly one row");
+        assert_eq!(
+            used, 2,
+            "the enrolment tombstone plus exactly one replay row"
+        );
         assert_eq!(
             count_sessions_for_user(app.pool(), user_id).await,
             sessions_before + 1,

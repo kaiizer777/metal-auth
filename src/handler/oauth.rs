@@ -334,10 +334,12 @@ pub async fn oauth_link_initiate(
 
 /// GET /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
 ///
-/// Refuses (403) a login that would replace a different user's live session,
-/// leaving that session untouched, and fails closed when the presented
-/// session cannot be looked up. Same-user, absent, and expired sessions
-/// proceed unchanged.
+/// For a login that completes in the callback (no second factor), refuses
+/// (403) a login that would replace a different user's live session, leaving
+/// that session untouched, and fails closed when the presented session cannot
+/// be looked up. Same-user, absent, and expired sessions proceed unchanged.
+/// A login that requires TOTP returns a challenge first; this guard does not
+/// run on redemption.
 pub async fn oauth_callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,

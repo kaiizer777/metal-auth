@@ -92,9 +92,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /oauth/{provider}/link` are removed; login initiation is `POST /oauth/{provider}`
   (public, session-bound CSRF), link initiation is `POST /oauth/{provider}/link/initiate`
   (authenticated, session-bound CSRF), and `POST /oauth/{provider}/link` still completes
-  linking. The callback also refuses a login that would replace a different user's live
+  linking. For a login that completes in the callback (no second factor), the callback
+  refuses a login that would replace a different user's live
   session (403, existing session untouched) and fails closed on session-lookup errors;
-  same-user, absent, and expired sessions are unchanged.
+  same-user, absent, and expired sessions are unchanged. A login that requires TOTP
+  returns a challenge first, and this guard does not run when the challenge is redeemed.
 - `Config::auth.require_email_verification = false` is documented as a named weakening mode: it
   lets unverified accounts log in and must be selected explicitly.
 - Signup and password-reset responses no longer wait for the mailer, and delivery survives a client

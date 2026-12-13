@@ -64,7 +64,7 @@ async fn create_and_verify_user(app: &TestApp) -> (String, String) {
 
     sqlx::query("UPDATE users SET email_verified = true WHERE email = $1")
         .bind(&email)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("ensure email verified");
 
@@ -410,6 +410,7 @@ async fn test_login_rate_limited_after_max_attempts() {
         )
         .await;
 
+    // Same-IP burst: the 429 comes from the IP gate (pre-auth charge).
     assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         blocked_resp.error_code(),
@@ -641,7 +642,7 @@ async fn test_idle_expiry_integration() {
     sqlx::query("UPDATE sessions SET last_active_at = NOW() - make_interval(secs => $1) WHERE token_hash = $2")
         .bind(idle_secs as f64)
         .bind(&hash)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .unwrap();
 
@@ -667,7 +668,7 @@ async fn test_idle_expiry_integration() {
     // Verify row was eagerly purged from database
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
         .bind(&hash)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0, "idle expired session must be eagerly deleted");
@@ -696,7 +697,7 @@ async fn test_absolute_expiry_integration() {
     // Fast-forward absolute_expires_at into the past
     sqlx::query("UPDATE sessions SET absolute_expires_at = NOW() - INTERVAL '10 seconds' WHERE token_hash = $1")
         .bind(&hash)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .unwrap();
 
@@ -721,7 +722,7 @@ async fn test_absolute_expiry_integration() {
     // Verify eager deletion
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
         .bind(&hash)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0, "absolute expired session must be eagerly deleted");
@@ -935,7 +936,7 @@ async fn test_bearer_expired_session_rejected() {
         "UPDATE sessions SET absolute_expires_at = NOW() - INTERVAL '1 hour' WHERE token_hash = $1",
     )
     .bind(&hash)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -957,7 +958,7 @@ async fn test_bearer_expired_session_rejected() {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
         .bind(&hash)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0, "expired bearer session must be eagerly purged");
@@ -1156,8 +1157,12 @@ async fn test_rate_limit_reset_on_success() {
     let client_ip = dynamic_ip();
 
     // Reset rate limiter counters consumed during signup/verification
-    app.state.rate_limiter.reset_account(&email);
-    app.state.rate_limiter.reset(&format!("ip:{client_ip}"));
+    app.state.rate_limiter.reset_account(&email).await.unwrap();
+    app.state
+        .rate_limiter
+        .reset(&format!("ip:{client_ip}"))
+        .await
+        .unwrap();
 
     // Fail max - 1 times, asserting each produces 401 Unauthorized
     for _ in 0..(max - 1) {
@@ -1192,7 +1197,11 @@ async fn test_rate_limit_reset_on_success() {
     assert_eq!(diff_account_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // Reset IP rate limiter to isolate account-level rate limit reset verification
-    app.state.rate_limiter.reset(&format!("ip:{client_ip}"));
+    app.state
+        .rate_limiter
+        .reset(&format!("ip:{client_ip}"))
+        .await
+        .unwrap();
 
     // Subsequent failure starts from 1, does NOT trigger 429
     let fail_resp = app
@@ -1206,7 +1215,7 @@ async fn test_rate_limit_reset_on_success() {
 }
 
 #[tokio::test]
-async fn test_account_rate_limiting_across_distinct_ips() {
+async fn test_distinct_ip_failures_do_not_lock_out_victim() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
         return;
@@ -1214,29 +1223,57 @@ async fn test_account_rate_limiting_across_distinct_ips() {
 
     let (ctrl_email, ctrl_password) = create_and_verify_user(&app).await;
     let max = app.state.config.rate_limit.max_attempts;
-    app.state.rate_limiter.reset_account(&ctrl_email);
-
-    for _ in 0..max {
-        let distinct_ip = dynamic_ip();
-        let resp = app
-            .post_json_with_ip(
-                "/auth/login",
-                json!({ "email": ctrl_email, "password": "WrongPassword123!" }),
-                &distinct_ip,
-            )
-            .await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let nobody_email = "nobody@example.com".to_string();
+    for email in [&ctrl_email, &nobody_email] {
+        app.state.rate_limiter.reset_account(email).await.unwrap();
     }
 
+    // Unauthenticated failures from rotating IPs charge only the
+    // password-failure counter; they must never lock the victim out.
+    // Every failure is the same 401, for existent and nonexistent emails.
+    // max + 1 failures: the extra hit trips the account lockout, which
+    // stays wire-invisible (still the same 401 shape).
+    for email in [&ctrl_email, &nobody_email] {
+        for _ in 0..=max {
+            let distinct_ip = dynamic_ip();
+            let resp = app
+                .post_json_with_ip(
+                    "/auth/login",
+                    json!({ "email": email, "password": "WrongPassword123!" }),
+                    &distinct_ip,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
+        }
+    }
+
+    // The handler actually charged each account key: both accounts are
+    // in cooldown now. Without the post-failure charge neither row exists.
+    for email in [&ctrl_email, &nobody_email] {
+        let key = format!("account:{email}");
+        let cooldown = app
+            .state
+            .rate_limiter
+            .remaining_cooldown(&key)
+            .await
+            .expect("remaining cooldown");
+        assert!(
+            cooldown.is_some_and(|secs| secs > 0),
+            "account key {key} must be charged after failed credentials, got {cooldown:?}"
+        );
+    }
+
+    // The victim's correct login from a fresh IP succeeds (200, not 429).
     let fresh_ctrl_ip = dynamic_ip();
-    let blocked_ctrl = app
+    let ok_ctrl = app
         .post_json_with_ip(
             "/auth/login",
             json!({ "email": ctrl_email, "password": ctrl_password }),
             &fresh_ctrl_ip,
         )
         .await;
-    assert_eq!(blocked_ctrl.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(ok_ctrl.status(), StatusCode::OK);
 }
 
 #[derive(Clone, Default)]

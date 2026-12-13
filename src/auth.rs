@@ -6,7 +6,7 @@ use axum::Router;
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use crate::{
-    config::{AppConfig, Config},
+    config::Config,
     email::{dispatcher::EmailDispatcher, hook::SharedEmailSender},
     error::AppError,
     handler,
@@ -33,8 +33,20 @@ pub struct Auth {
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 impl Auth {
     /// Initializes an `Auth` instance with the given configuration and a default `EmailDispatcher`.
+    ///
+    /// Reads no environment and no file: everything, including the auth settings, comes
+    /// from `cfg`.
     pub async fn new(cfg: Config) -> Result<Self, AppError> {
-        Self::with_optional_email_sender(cfg, None).await
+        let dispatcher = state::create_email_dispatcher(&cfg, None);
+        Self::with_dispatcher(cfg, dispatcher).await
+    }
+
+    /// Initializes an `Auth` instance from the process environment.
+    ///
+    /// The only constructor that reads the environment. A deployment that configures the
+    /// library from env calls this instead of [`Auth::new`].
+    pub async fn from_env() -> Result<Self, AppError> {
+        Self::new(Config::from_env()?).await
     }
 
     /// Initializes an `Auth` instance with the given configuration and a configured [`SharedEmailSender`].
@@ -42,35 +54,16 @@ impl Auth {
         cfg: Config,
         sender: SharedEmailSender,
     ) -> Result<Self, AppError> {
-        Self::with_optional_email_sender(cfg, Some(sender)).await
+        let dispatcher = state::create_email_dispatcher(&cfg, Some(sender));
+        Self::with_dispatcher(cfg, dispatcher).await
     }
 
-    /// Initializes an `Auth` instance with an optional [`SharedEmailSender`].
-    pub async fn with_optional_email_sender(
-        cfg: Config,
-        sender: Option<SharedEmailSender>,
-    ) -> Result<Self, AppError> {
-        let auth_config = Arc::new(AppConfig::from_env()?);
-        Self::with_config_and_sender(cfg, auth_config, sender).await
-    }
-
-    /// Initializes an `Auth` instance with explicit [`AppConfig`] and optional [`SharedEmailSender`].
-    pub async fn with_config_and_sender(
-        cfg: Config,
-        auth_cfg: Arc<AppConfig>,
-        sender: Option<SharedEmailSender>,
-    ) -> Result<Self, AppError> {
-        let dispatcher = state::create_email_dispatcher(&cfg, sender);
-        Self::with_dispatcher(cfg, auth_cfg, dispatcher).await
-    }
-
-    /// Constructs an `Auth` instance with explicit [`AppConfig`] and [`EmailDispatcher`].
+    /// Constructs an `Auth` instance with an explicit [`EmailDispatcher`].
     pub async fn with_dispatcher(
         cfg: Config,
-        auth_cfg: Arc<AppConfig>,
         dispatcher: Arc<EmailDispatcher>,
     ) -> Result<Self, AppError> {
-        let state = AppState::with_dispatcher_for_backend(cfg, auth_cfg, dispatcher).await?;
+        let state = AppState::with_dispatcher_for_backend(cfg, dispatcher).await?;
         Self::from_state(state)
     }
 

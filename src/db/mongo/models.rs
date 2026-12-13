@@ -20,6 +20,11 @@ pub struct UserDoc {
     pub email_verified: bool,
     pub created_at: bson::DateTime,
     pub updated_at: bson::DateTime,
+    /// Internal fence counter bumped by locked reads inside a real
+    /// transaction so concurrent writers conflict at commit. Never
+    /// surfaced on domain models.
+    #[serde(default)]
+    pub version: i64,
 }
 
 impl std::fmt::Debug for UserDoc {
@@ -31,6 +36,7 @@ impl std::fmt::Debug for UserDoc {
             .field("email_verified", &self.email_verified)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -57,6 +63,7 @@ impl From<&User> for UserDoc {
             email_verified: u.email_verified,
             created_at: bson::DateTime::from_chrono(u.created_at),
             updated_at: bson::DateTime::from_chrono(u.updated_at),
+            version: 0,
         }
     }
 }
@@ -79,6 +86,8 @@ pub struct SessionDoc {
     pub absolute_expires_at: bson::DateTime,
     pub session_type: String,
     pub csrf_token: Option<String>,
+    #[serde(default)]
+    pub version: i64,
 }
 
 impl std::fmt::Debug for SessionDoc {
@@ -95,6 +104,7 @@ impl std::fmt::Debug for SessionDoc {
                 "csrf_token",
                 &self.csrf_token.as_ref().map(|_| "[redacted]"),
             )
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -125,6 +135,7 @@ impl From<&Session> for SessionDoc {
             absolute_expires_at: bson::DateTime::from_chrono(s.absolute_expires_at),
             session_type: s.session_type.clone(),
             csrf_token: s.csrf_token.clone(),
+            version: 0,
         }
     }
 }
@@ -376,6 +387,8 @@ pub struct TotpSecretDoc {
     pub enabled: bool,
     pub created_at: bson::DateTime,
     pub updated_at: bson::DateTime,
+    #[serde(default)]
+    pub version: i64,
 }
 
 impl std::fmt::Debug for TotpSecretDoc {
@@ -388,6 +401,7 @@ impl std::fmt::Debug for TotpSecretDoc {
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -419,6 +433,7 @@ impl From<&TotpSecret> for TotpSecretDoc {
             enabled: t.enabled,
             created_at: bson::DateTime::from_chrono(t.created_at),
             updated_at: bson::DateTime::from_chrono(t.updated_at),
+            version: 0,
         }
     }
 }
@@ -510,6 +525,7 @@ impl From<TwoFactorTokenDoc> for TwoFactorToken {
             id: doc.id.into(),
             user_id: doc.user_id.into(),
             token_hash: doc.token_hash.bytes,
+            credential_hash: doc.credential_hash,
             expires_at: doc.expires_at.to_chrono(),
         }
     }
@@ -524,7 +540,7 @@ impl From<&TwoFactorToken> for TwoFactorTokenDoc {
                 subtype: bson::spec::BinarySubtype::Generic,
                 bytes: t.token_hash.clone(),
             },
-            credential_hash: None,
+            credential_hash: t.credential_hash.clone(),
             expires_at: bson::DateTime::from_chrono(t.expires_at),
         }
     }
@@ -554,6 +570,7 @@ mod tests {
             email_verified: true,
             created_at: bson::DateTime::from_chrono(now),
             updated_at: bson::DateTime::from_chrono(now),
+            version: 0,
         };
         let user_dbg = format!("{user_doc:?}");
         assert!(!user_dbg.contains("supersecret"));
@@ -568,6 +585,7 @@ mod tests {
             absolute_expires_at: bson::DateTime::from_chrono(now),
             session_type: "cookie".into(),
             csrf_token: Some("csrfsecret123".into()),
+            version: 0,
         };
         let session_dbg = format!("{session_doc:?}");
         assert!(!session_dbg.contains("csrfsecret123"));
@@ -601,6 +619,7 @@ mod tests {
             enabled: true,
             created_at: bson::DateTime::from_chrono(now),
             updated_at: bson::DateTime::from_chrono(now),
+            version: 0,
         };
         let totp_dbg = format!("{totp_doc:?}");
         assert!(!totp_dbg.contains("code1"));

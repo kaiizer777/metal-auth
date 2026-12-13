@@ -4,7 +4,7 @@
 //! All success responses use `{"message":"..."}` or domain fields.
 //! Never raw strings, never internal details.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -21,10 +21,10 @@ use crate::{
         PasswordResetRequest, SignupRequest, VerifyEmailRequest,
     },
     auth::service::AuthServiceImpl,
-    config::Config,
+    config::{Config, RateLimitConfig},
     db::models::Session,
-    error::{AppError, ErrorCode, ErrorResponse},
-    handler::{require_totp_key, untrusted_client_ip},
+    error::{AppError, ConfigError, ErrorCode, ErrorResponse},
+    handler::{PeerAddr, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
         SessionService,
@@ -44,10 +44,58 @@ use crate::{
 pub struct AuthHandlerState {
     pub service: Arc<AuthServiceImpl>,
     pub session_service: Option<Arc<SessionService>>,
+    /// Kept optional so embedders that build this state directly keep compiling;
+    /// every router builder installs one and every handler enforces one.
     pub rate_limiter: Option<Arc<RateLimiter>>,
     pub config: Option<Arc<Config>>,
     /// Non-optional: a missing service must never degrade the login gate to a bypass.
     pub totp_service: Arc<TotpService>,
+}
+
+impl AuthHandlerState {
+    /// Proxy hops the mounted config trusts; a bare router trusts none.
+    fn trust_proxy_hops(&self) -> u8 {
+        self.config.as_ref().map_or(0, |cfg| cfg.trust_proxy_hops)
+    }
+
+    /// The limiter every handler enforces.
+    ///
+    /// Router builders install one on the state. A state assembled by hand still
+    /// gets one bound to the same shared store, so no execution path is unbounded.
+    /// An enabled config that fails validation is rejected instead of building a
+    /// limiter with a zero window, which would admit every request.
+    fn limiter(&self) -> Result<Arc<RateLimiter>, AppError> {
+        if let Some(limiter) = &self.rate_limiter {
+            return Ok(Arc::clone(limiter));
+        }
+        let config = self
+            .config
+            .as_ref()
+            .map_or_else(RateLimitConfig::default, |cfg| cfg.rate_limit.clone());
+        config.validate().map_err(AppError::Config)?;
+        Ok(Arc::new(RateLimiter::with_config(
+            config,
+            self.service.store().shared_state_store(),
+        )))
+    }
+}
+
+/// Build the limiter shared by every auth-router shape.
+///
+/// The cleanup task is runtime-guarded internally and exits once this limiter is
+/// dropped, so a short-lived router leaves nothing running.
+fn build_rate_limiter(
+    config: &Config,
+    service: &AuthServiceImpl,
+) -> Result<Arc<RateLimiter>, AppError> {
+    config.rate_limit.validate().map_err(AppError::Config)?;
+    let limiter = Arc::new(RateLimiter::with_config(
+        config.rate_limit.clone(),
+        service.store().shared_state_store(),
+    ));
+    Arc::clone(&limiter)
+        .start_cleanup_task(config.rate_limit.window().max(Duration::from_secs(60)));
+    Ok(limiter)
 }
 
 /// Axum attaches the route's derived `Allow` header to this response. Setting it here
@@ -73,14 +121,15 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         .encryption_key_bytes()
         .map_err(AppError::Config)?;
     let totp_service = Arc::new(TotpService::new(
-        service.pool().clone(),
+        Arc::clone(service.store()),
         Arc::clone(&config),
         Arc::clone(&service.config),
     ));
+    let rate_limiter = build_rate_limiter(&config, &service)?;
     routes_with_state(AuthHandlerState {
         service,
         session_service: None,
-        rate_limiter: None,
+        rate_limiter: Some(rate_limiter),
         config: Some(config),
         totp_service,
     })
@@ -141,8 +190,22 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
 /// Fails at startup when the state carries no config or its TOTP encryption key is absent or
 /// unusable: this router mounts `/login`, so a keyless config would mint challenges it cannot
 /// verify.
-pub fn routes_with_state(state: AuthHandlerState) -> Result<Router, AppError> {
+pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError> {
     require_totp_key(state.config.as_deref())?;
+
+    if state.rate_limiter.is_none() {
+        let config = state
+            .config
+            .as_deref()
+            .ok_or_else(|| {
+                AppError::Config(ConfigError::InvalidValue {
+                    field: "rate_limit",
+                    reason: "handler state has no config",
+                })
+            })?
+            .clone();
+        state.rate_limiter = Some(build_rate_limiter(&config, &state.service)?);
+    }
 
     Ok(Router::new()
         .route(
@@ -210,15 +273,6 @@ pub(crate) fn attach_login_cookies(
     Ok(response)
 }
 
-/// Extract client IP from proxy headers, falling back to 127.0.0.1.
-///
-/// Spoofable unless a trusted proxy strips these headers; audit/rate-limit use only.
-pub(crate) fn extract_client_ip(headers: &HeaderMap) -> String {
-    untrusted_client_ip(headers)
-        .unwrap_or("127.0.0.1")
-        .to_string()
-}
-
 /// Construct an HTTP 429 response, carrying `Retry-After` only for a lockout.
 ///
 /// The auth routes pass a cooldown to every limiter call, so their window rejections are
@@ -244,6 +298,7 @@ fn rate_limit_response(rejection: RateLimitRejection) -> Response {
 pub async fn signup(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<SignupRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -255,20 +310,22 @@ pub async fn signup(
         return service_error_response(e);
     }
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_dual(&client_ip, &normalized_email) {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "signup",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
+    match limiter.check_dual(&client_ip, &normalized_email).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "signup",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -296,6 +353,7 @@ pub async fn signup(
 pub async fn login(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -307,7 +365,7 @@ pub async fn login(
         return service_error_response(e);
     }
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -316,18 +374,23 @@ pub async fn login(
 
     let normalized_email = req.email.trim().to_lowercase();
 
-    // Pre-credential rate limit check prevents account existence timing oracles
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_dual(&client_ip, &normalized_email) {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "login",
-                );
-                return rate_limit_response(rejection);
-            }
+    // IP-only pre-charge: the CPU shield. A locked-out source IP never
+    // reaches Argon2. The account key is deliberately not charged here:
+    // charging it pre-auth would let anyone lock out a named victim from
+    // rotating IPs. It is charged after a failed credential check below.
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
+    match limiter.check_ip(&client_ip).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "login",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -338,6 +401,20 @@ pub async fn login(
     {
         Ok(proof) => proof,
         Err(e) => {
+            // Best-effort failure charge: its outcome never changes the
+            // response, which stays the original error for existent and
+            // nonexistent accounts alike (no oracle).
+            if matches!(e, AppError::InvalidCredentials)
+                && let Err(rejection) = limiter
+                    .record_failed_account_attempt(&normalized_email)
+                    .await
+            {
+                tracing::warn!(
+                    event = "login_failed_account_charge_rejected",
+                    key_prefix = "account",
+                    rejection = %rejection,
+                );
+            }
             tracing::warn!(
                 event = "login_failure",
                 reason = "invalid_credentials",
@@ -350,8 +427,8 @@ pub async fn login(
     let user_id = proof.user_id;
 
     // Reset rate limit attempts upon successful authentication for account only
-    if let Some(limiter) = &state.rate_limiter {
-        limiter.reset_account(&normalized_email);
+    if let Err(e) = limiter.reset_account(&normalized_email).await {
+        tracing::warn!(event = "rate_limiter_reset_failed", error = %e);
     }
 
     // Second factor gate: password verified, no session until the code is accepted.
@@ -382,7 +459,6 @@ pub async fn login(
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
     let outcome = match issue_session_after_gate(
-        &state,
         session_service,
         user_id,
         &proof.credential_hash,
@@ -492,61 +568,70 @@ enum PasswordLoginOutcome {
 /// Lock order is factor row, then user row — the same order [`crate::handler::totp`]
 /// redemption takes, so the two cannot deadlock.
 async fn issue_session_after_gate(
-    state: &AuthHandlerState,
     session_service: &SessionService,
     user_id: Uuid,
     credential_hash: &str,
     session_type: &str,
 ) -> Result<PasswordLoginOutcome, AppError> {
-    let mut transaction = session_service.db().begin().await.map_err(|error| {
-        tracing::error!(error = %error, "failed to begin the login gate transaction");
-        AppError::from(error)
-    })?;
-
-    let enabled = match state
-        .totp_service
-        .is_totp_enabled_locked(&mut transaction, user_id)
-        .await
-    {
-        Ok(enabled) => enabled,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return Err(error);
-        }
-    };
-    if enabled {
-        let _ = transaction.rollback().await;
-        return Ok(PasswordLoginOutcome::SecondFactorRequired);
-    }
-
-    match session_service
-        .create_session_in(
-            &mut transaction,
-            user_id,
-            Some(credential_hash),
-            session_type,
-        )
-        .await
-    {
-        Ok((session, raw_id)) => {
-            transaction.commit().await.map_err(|error| {
-                tracing::error!(error = %error, "failed to commit the login gate transaction");
-                AppError::from(error)
+    let credential_hash_owned = credential_hash.to_owned();
+    let session_type_owned = session_type.to_owned();
+    crate::db::with_write_conflict_retry(|| {
+        let credential_hash = credential_hash_owned.clone();
+        let session_type = session_type_owned.clone();
+        async move {
+            let mut transaction = session_service.store().begin().await.map_err(|error| {
+                tracing::error!(error = %error, "failed to begin the login gate transaction");
+                error
             })?;
-            Ok(PasswordLoginOutcome::Session(session, raw_id))
+
+            let enabled = match transaction.totp().is_totp_enabled_locked(user_id).await {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+            if enabled {
+                let _ = transaction.rollback().await;
+                return Ok(PasswordLoginOutcome::SecondFactorRequired);
+            }
+
+            match session_service
+                .create_session_in(
+                    &mut *transaction,
+                    user_id,
+                    Some(&credential_hash),
+                    &session_type,
+                )
+                .await
+            {
+                Ok((session, raw_id)) => {
+                    transaction.commit().await.map_err(|error| {
+                        tracing::error!(error = %error, "failed to commit the login gate transaction");
+                        error
+                    })?;
+                    Ok(PasswordLoginOutcome::Session(session, raw_id))
+                }
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    Err(error)
+                }
+            }
         }
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            Err(error)
-        }
-    }
+    })
+    .await
 }
 
 /// POST /auth/logout
 ///
-/// Revokes session on server side and clears the session cookie.
-pub async fn logout(State(state): State<AuthHandlerState>, headers: HeaderMap) -> Response {
-    let client_ip = extract_client_ip(&headers);
+/// Revokes the session server-side through the auth service and clears the
+/// session cookie. Unauthenticated requests stay 204 with no `Set-Cookie`.
+pub async fn logout(
+    State(state): State<AuthHandlerState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Response {
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -573,12 +658,8 @@ pub async fn logout(State(state): State<AuthHandlerState>, headers: HeaderMap) -
         return StatusCode::NO_CONTENT.into_response();
     };
 
-    if let Some(ref session_svc) = state.session_service {
-        match session_svc.invalidate_session(raw_id).await {
-            Ok(()) => {}
-            Err(e) => return service_error_response(e),
-        }
-    }
+    // The service owns the single revocation primitive; the handler must not
+    // revoke a second time through the optional session service.
     if let Err(e) = state.service.logout(raw_id).await {
         return service_error_response(e);
     }
@@ -610,20 +691,23 @@ pub async fn logout(State(state): State<AuthHandlerState>, headers: HeaderMap) -
 pub async fn verify_email(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<VerifyEmailRequest>, JsonRejection>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip) {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "verify",
-                );
-                return rate_limit_response(rejection);
-            }
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
+    match limiter.check_ip(&client_ip).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "verify",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -648,6 +732,7 @@ pub async fn verify_email(
 pub async fn request_password_reset(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<PasswordResetRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match body {
@@ -659,20 +744,25 @@ pub async fn request_password_reset(
         return service_error_response(e);
     }
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_password_reset(&client_ip, &normalized_email) {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "password_reset_request",
-                );
-                return rate_limit_response(rejection);
-            }
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
+    match limiter
+        .check_password_reset(&client_ip, &normalized_email)
+        .await
+    {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "password_reset_request",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -706,20 +796,23 @@ pub async fn request_password_reset(
 pub async fn reset_password(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
-    if let Some(limiter) = &state.rate_limiter {
-        match limiter.check_ip(&client_ip) {
-            Ok(()) => {}
-            Err(rejection) => {
-                tracing::warn!(
-                    event = "rate_limit_exceeded",
-                    ip = %client_ip,
-                    key_prefix = "password_reset",
-                );
-                return rate_limit_response(rejection);
-            }
+    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
+    match limiter.check_ip(&client_ip).await {
+        Ok(()) => {}
+        Err(rejection) => {
+            tracing::warn!(
+                event = "rate_limit_exceeded",
+                ip = %client_ip,
+                key_prefix = "password_reset",
+            );
+            return rate_limit_response(rejection);
         }
     }
 
@@ -749,10 +842,13 @@ pub async fn reset_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use crate::{config::AppConfig, email::EmailDispatcher};
     use axum::body::to_bytes;
+    #[cfg(feature = "postgres")]
     use sqlx::{PgPool, postgres::PgPoolOptions};
 
+    #[cfg(feature = "postgres")]
     fn test_config_with_totp_key() -> Arc<Config> {
         Arc::new(Config {
             totp: crate::config::TotpConfig {
@@ -763,17 +859,8 @@ mod tests {
         })
     }
 
-    fn create_test_state_with_url(db_url: Option<&str>) -> AuthHandlerState {
-        let db_url = db_url.unwrap_or("postgres://localhost/test");
-        // Unit tests in `handler::auth::tests` only test HTTP request validation,
-        // status codes, and early returns without executing DB queries.
-        // `connect_lazy` creates an unestablished pool that only attempts connection
-        // on query execution, making the fallback safe for offline unit tests while
-        // fail-fast behavior is preserved if any handler unexpectedly queries the DB.
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_lazy(db_url)
-            .expect("failed to create test pool");
+    #[cfg(feature = "postgres")]
+    fn create_test_state_with_pool(pool: PgPool) -> AuthHandlerState {
         let config = Arc::new(AppConfig {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
@@ -790,31 +877,100 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
         let service = Arc::new(
-            AuthServiceImpl::new(pool.clone(), Arc::clone(&config), dispatcher)
-                .expect("test service"),
+            AuthServiceImpl::new(store, Arc::clone(&config), dispatcher).expect("test service"),
         );
-        let totp_service = Arc::new(TotpService::new(pool, Arc::new(Config::default()), config));
+        let totp_service = Arc::new(TotpService::new(
+            Arc::clone(service.store()),
+            Arc::new(Config::default()),
+            config,
+        ));
         AuthHandlerState {
             service,
             session_service: None,
-            rate_limiter: None,
+            rate_limiter: Some(Arc::new(RateLimiter::with_config(
+                RateLimitConfig::default(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            ))),
             config: None,
             totp_service,
         }
     }
 
+    #[cfg(feature = "postgres")]
+    fn create_test_state_with_url(db_url: Option<&str>) -> AuthHandlerState {
+        let db_url = db_url.unwrap_or("postgres://localhost/test");
+        // Unit tests in `handler::auth::tests` only test HTTP request validation,
+        // status codes, and early returns without executing DB queries.
+        // `connect_lazy` creates an unestablished pool that only attempts connection
+        // on query execution, making the fallback safe for offline unit tests while
+        // fail-fast behavior is preserved if any handler unexpectedly queries the DB.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy(db_url)
+            .expect("failed to create test pool");
+        create_test_state_with_pool(pool)
+    }
+
+    #[cfg(feature = "postgres")]
     fn create_test_state() -> AuthHandlerState {
         create_test_state_with_url(std::env::var("DATABASE_URL").ok().as_deref())
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn create_test_state_succeeds_without_database_url() {
         let state = create_test_state_with_url(None);
         assert!(state.session_service.is_none());
+        assert!(
+            state.rate_limiter.is_some(),
+            "a handler state must never omit its limiter"
+        );
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn limiter_rejects_an_invalid_rate_limit_config() {
+        let mut state = create_test_state();
+        state.rate_limiter = None;
+        state.config = Some(Arc::new(Config {
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 10,
+                window_secs: 0,
+                login_cooldown_secs: 300,
+            },
+            ..Config::default()
+        }));
+
+        assert!(
+            matches!(
+                state.limiter(),
+                Err(AppError::Config(crate::error::ConfigError::InvalidValue {
+                    field: "window_secs",
+                    ..
+                }))
+            ),
+            "an enabled rate-limit config with a zero window must be rejected"
+        );
+
+        state.config = Some(Arc::new(Config {
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: false,
+                max_attempts: 0,
+                window_secs: 0,
+                login_cooldown_secs: 0,
+            },
+            ..Config::default()
+        }));
+        assert!(state.limiter().is_ok(), "a disabled config may hold zeros");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn routes_reject_a_config_without_a_totp_key() {
         let state = create_test_state();
         let result = routes(state.service, Arc::new(Config::default()));
@@ -826,6 +982,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn login_handler_rejects_empty_credentials_without_db() {
         let state = create_test_state();
         let payload = LoginRequest {
@@ -833,7 +990,13 @@ mod tests {
             password: String::new(),
         };
 
-        let resp = login(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = login(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -842,6 +1005,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_handler_rejects_invalid_password_without_db() {
         let state = create_test_state();
         let payload = SignupRequest {
@@ -849,7 +1013,13 @@ mod tests {
             password: format!("s_{}", uuid::Uuid::new_v4().simple())[..5].to_string(),
         };
 
-        let resp = signup(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = signup(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -858,13 +1028,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn verify_email_handler_rejects_invalid_token_without_db() {
         let state = create_test_state();
         let payload = VerifyEmailRequest {
             token: "not-a-valid-hex-token".to_string(),
         };
 
-        let resp = verify_email(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = verify_email(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -873,13 +1050,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_handler_rejects_invalid_email_without_db() {
         let state = create_test_state();
         let payload = PasswordResetRequest {
             email: "invalid-email".to_string(),
         };
 
-        let resp = request_password_reset(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -888,6 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_handler_rejects_invalid_token_without_db() {
         let state = create_test_state();
         let payload = PasswordResetConfirmRequest {
@@ -895,7 +1080,13 @@ mod tests {
             new_password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
 
-        let resp = reset_password(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = reset_password(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -904,21 +1095,18 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_handler_returns_no_content() {
         let state = create_test_state();
-        let resp = logout(State(state), HeaderMap::new()).await;
+        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
-    async fn logout_handler_propagates_session_invalidation_error() {
-        let mut state = create_test_state();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_millis(50))
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
-            .expect("lazy pool");
-        let session_svc = Arc::new(SessionService::new(pool, Arc::new(Config::default())));
-        state.session_service = Some(session_svc);
+    #[cfg(feature = "postgres")]
+    async fn logout_handler_propagates_revocation_error() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -926,11 +1114,12 @@ mod tests {
             axum::http::HeaderValue::from_static("Bearer test-token"),
         );
 
-        let resp = logout(State(state), headers).await;
+        let resp = logout(State(state), headers, PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn malformed_json_body_returns_400_validation_error() {
         use tower::ServiceExt;
         let app = routes(create_test_state().service, test_config_with_totp_key()).expect("routes");
@@ -951,6 +1140,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn route_method_not_allowed_returns_405_json_envelope() {
         use tower::ServiceExt;
         let app = routes(create_test_state().service, test_config_with_totp_key()).expect("routes");
@@ -1015,42 +1205,73 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn login_handler_rate_limits_and_normalizes_email() {
+        // This harness's lazy-pool service returns infrastructure errors
+        // rather than InvalidCredentials, so the post-failure account
+        // charge is proven at limiter level and in session integration
+        // tests, not here. Both legs below prove the IP gate only.
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 2,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 2,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
-        // First attempt with " User@Example.COM "
-        let payload1 = LoginRequest {
-            email: " User@Example.COM ".to_string(),
-            password: "wrong-password".to_string(),
+        let attempt = |email: &str| {
+            Ok(Json(LoginRequest {
+                email: email.to_string(),
+                password: "wrong-password".to_string(),
+            }))
         };
-        let _ = login(State(state.clone()), HeaderMap::new(), Ok(Json(payload1))).await;
 
-        // Second attempt with "user@example.com"
-        let payload2 = LoginRequest {
-            email: "user@example.com".to_string(),
-            password: "wrong-password".to_string(),
-        };
-        let _ = login(State(state.clone()), HeaderMap::new(), Ok(Json(payload2))).await;
-
-        // Third attempt exceeds max_attempts (2) and activates cooldown
-        let payload3 = LoginRequest {
-            email: "USER@EXAMPLE.COM".to_string(),
-            password: "wrong-password".to_string(),
-        };
-        let resp = login(State(state), HeaderMap::new(), Ok(Json(payload3))).await;
+        // Leg (i): same peer still 429s at the IP budget, with Retry-After.
+        // Email normalization is exercised by the mixed-case variants.
+        for email in [" User@Example.COM ", "user@example.com"] {
+            let _ = login(
+                State(state.clone()),
+                HeaderMap::new(),
+                PeerAddr(None),
+                attempt(email),
+            )
+            .await;
+        }
+        let resp = login(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            attempt("USER@EXAMPLE.COM"),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
         let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err.code, ErrorCode::RateLimitExceeded);
+
+        // Leg (ii): distinct peers against one email never produce 429
+        // for a later distinct-peer attempt, even past max_attempts.
+        for n in 1..=4 {
+            let peer = PeerAddr(Some(format!("198.51.100.{n}:4000").parse().unwrap()));
+            let resp = login(
+                State(state.clone()),
+                HeaderMap::new(),
+                peer,
+                attempt("victim@example.com"),
+            )
+            .await;
+            assert_ne!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "distinct-peer attempt {n} must not be account-rate-limited"
+            );
+        }
     }
 
     #[test]
@@ -1072,14 +1293,18 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let payload = SignupRequest {
@@ -1087,38 +1312,56 @@ mod tests {
             password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
 
-        let mut headers1 = HeaderMap::new();
-        headers1.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
-        let _ = signup(State(state.clone()), headers1, Ok(Json(payload.clone()))).await;
+        let first_peer = PeerAddr(Some("198.51.100.1:4000".parse().unwrap()));
+        let _ = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(payload.clone())),
+        )
+        .await;
 
         // Distinct IP with the same email must be rate limited by account key
-        let mut headers2 = HeaderMap::new();
-        headers2.insert("x-forwarded-for", "198.51.100.2".parse().unwrap());
-        let resp = signup(State(state.clone()), headers2, Ok(Json(payload))).await;
+        let second_peer = PeerAddr(Some("198.51.100.2:4000".parse().unwrap()));
+        let resp = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            second_peer,
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
 
         // Same original IP with a different email must be rate limited by IP key
-        let mut headers3 = HeaderMap::new();
-        headers3.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
         let payload_other = SignupRequest {
             email: "other@example.com".to_string(),
             password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
-        let resp_ip = signup(State(state), headers3, Ok(Json(payload_other))).await;
+        let resp_ip = signup(
+            State(state),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(payload_other)),
+        )
+        .await;
         assert_eq!(resp_ip.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp_ip.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn verify_email_handler_rate_limits_ip() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let dynamic_token = format!(
@@ -1133,52 +1376,76 @@ mod tests {
         let _ = verify_email(
             State(state.clone()),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(payload.clone())),
         )
         .await;
 
-        let resp = verify_email(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = verify_email(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let payload = PasswordResetRequest {
             email: "target@example.com".to_string(),
         };
 
-        let mut headers1 = HeaderMap::new();
-        headers1.insert("x-forwarded-for", "198.51.100.10".parse().unwrap());
-        let _ =
-            request_password_reset(State(state.clone()), headers1, Ok(Json(payload.clone()))).await;
+        let first_peer = PeerAddr(Some("198.51.100.10:4000".parse().unwrap()));
+        let _ = request_password_reset(
+            State(state.clone()),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(payload.clone())),
+        )
+        .await;
 
         // Distinct IP with same email must hit reset_account rate limit
-        let mut headers2 = HeaderMap::new();
-        headers2.insert("x-forwarded-for", "198.51.100.11".parse().unwrap());
-        let resp = request_password_reset(State(state), headers2, Ok(Json(payload))).await;
+        let second_peer = PeerAddr(Some("198.51.100.11:4000".parse().unwrap()));
+        let resp = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            second_peer,
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_handler_rate_limits_ip() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(crate::config::RateLimitConfig {
-            enabled: true,
-            max_attempts: 1,
-            window_secs: 60,
-            login_cooldown_secs: 300,
-        }));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
         state.rate_limiter = Some(limiter);
 
         let dynamic_token = format!(
@@ -1194,24 +1461,36 @@ mod tests {
         let _ = reset_password(
             State(state.clone()),
             HeaderMap::new(),
+            PeerAddr(None),
             Ok(Json(payload.clone())),
         )
         .await;
 
-        let resp = reset_password(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = reset_password(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_clears_session_and_csrf_cookies() {
-        let mut state = create_test_state();
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool);
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, "sid=mock_session_id".parse().unwrap());
-        let resp = logout(State(state), headers).await;
+        let resp = logout(State(state), headers, PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
         let cookies: Vec<_> = resp
@@ -1235,17 +1514,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unauthenticated_does_not_clear_cookies() {
         let mut state = create_test_state();
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
-        let resp = logout(State(state), HeaderMap::new()).await;
+        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!resp.headers().contains_key(header::SET_COOKIE));
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unsupported_methods_return_405() {
         use tower::ServiceExt;
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -1259,7 +1540,6 @@ mod tests {
         let app_state = AppState::with_configs_and_dispatcher(
             pool,
             config,
-            Arc::new(AppConfig::default()),
             // Worker-free, like `create_test_state`: the default dispatcher would spawn the
             // production outbox worker against whatever the lazy pool resolves to.
             Some(Arc::new(EmailDispatcher::new_blocking(
@@ -1300,37 +1580,113 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::new());
-        state.rate_limiter = Some(Arc::clone(&limiter));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state.rate_limiter = Some(limiter);
 
         let payload = SignupRequest {
             email: "valid@example.com".to_string(),
             password: format!("s_{}", uuid::Uuid::new_v4().simple())[..5].to_string(),
         };
 
-        let resp = signup(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(limiter.entry_count(), 0);
+
+        // The invalid attempt must not have spent the single budget slot: a valid
+        // attempt is admitted by the limiter (non-429; its service outcome is
+        // DB-bound), and the next identical attempt is limited.
+        let valid = SignupRequest {
+            email: "valid@example.com".to_string(),
+            password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+        };
+        let admitted = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid.clone())),
+        )
+        .await;
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let limited = signup(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid)),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::new());
-        state.rate_limiter = Some(Arc::clone(&limiter));
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state.rate_limiter = Some(limiter);
 
         let payload = PasswordResetRequest {
             email: "invalid-email".to_string(),
         };
 
-        let resp = request_password_reset(State(state), HeaderMap::new(), Ok(Json(payload))).await;
+        let resp = request_password_reset(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(payload)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(limiter.entry_count(), 0);
+
+        // The invalid attempt must not have spent the single budget slot: a valid
+        // attempt is admitted by the limiter (non-429; its service outcome is
+        // DB-bound), and the next identical attempt is limited.
+        let valid = PasswordResetRequest {
+            email: "valid@example.com".to_string(),
+        };
+        let admitted = request_password_reset(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid.clone())),
+        )
+        .await;
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let limited = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid)),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     /// Returns a real pool on the shared test schema, or skips loudly outside CI.
+    #[cfg(feature = "postgres")]
     async fn db_test_pool() -> Option<PgPool> {
         let url = match std::env::var("DATABASE_URL") {
             Ok(url) => url,
@@ -1357,10 +1713,246 @@ mod tests {
         )
     }
 
+    /// A rate-limit config with one trusted proxy hop so each test can isolate its IP key.
+    #[cfg(feature = "postgres")]
+    fn limited_config(max_attempts: u32) -> Config {
+        Config {
+            totp: crate::config::TotpConfig {
+                encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
+                ..crate::config::TotpConfig::default()
+            },
+            rate_limit: RateLimitConfig {
+                enabled: true,
+                max_attempts,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            trust_proxy_hops: 1,
+            ..Config::default()
+        }
+    }
+
+    /// A forwarded IP unique to this call keeps one test's budget out of another's.
+    #[cfg(feature = "postgres")]
+    fn unique_peer_ip() -> String {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        format!("10.{}.{}.{}", bytes[0], bytes[1], bytes[2])
+    }
+
+    #[cfg(feature = "postgres")]
+    fn post_json(
+        uri: &str,
+        ip: &str,
+        body: serde_json::Value,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", ip)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Drives the bare router past a one-shot budget and asserts the 429 envelope.
+    #[cfg(feature = "postgres")]
+    async fn assert_bare_route_is_rate_limited(uri: &str, body: serde_json::Value) {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool);
+        let app = routes(state.service, Arc::new(limited_config(1))).expect("bare routes");
+        let ip = unique_peer_ip();
+
+        let first = app
+            .clone()
+            .oneshot(post_json(uri, &ip, body.clone()))
+            .await
+            .unwrap();
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{uri}: first attempt must be admitted"
+        );
+
+        let second = app.oneshot(post_json(uri, &ip, body)).await.unwrap();
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{uri}: second attempt must be limited on the bare router"
+        );
+        assert!(
+            second.headers().contains_key(header::RETRY_AFTER),
+            "{uri}: a lockout rejection must advertise Retry-After"
+        );
+        let err: ErrorResponse =
+            serde_json::from_slice(&to_bytes(second.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::RateLimitExceeded);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_login_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/login",
+            serde_json::json!({
+                "email": format!("bare_login_{}@example.com", uuid::Uuid::new_v4()),
+                "password": "wrong-password",
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_signup_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/signup",
+            serde_json::json!({
+                "email": format!("bare_signup_{}@example.com", uuid::Uuid::new_v4()),
+                "password": format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_password_reset_request_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/password/reset-request",
+            serde_json::json!({
+                "email": format!("bare_reset_{}@example.com", uuid::Uuid::new_v4()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_password_reset_is_rate_limited() {
+        let token = format!(
+            "{:032x}{:032x}",
+            uuid::Uuid::new_v4().as_u128(),
+            uuid::Uuid::new_v4().as_u128()
+        );
+        assert_bare_route_is_rate_limited(
+            "/password/reset",
+            serde_json::json!({
+                "token": token,
+                "new_password": format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_and_hardened_routers_share_one_limiter_budget() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let config = limited_config(1);
+        let state = create_test_state_with_pool(pool.clone());
+        let bare = routes(state.service, Arc::new(config.clone())).expect("bare routes");
+        let app_state = AppState::with_configs_and_dispatcher(
+            pool,
+            config,
+            Some(Arc::new(EmailDispatcher::new_blocking(
+                None,
+                std::time::Duration::from_secs(10),
+            ))),
+        )
+        .expect("valid test AppState");
+        let hardened = routes_with_app_state(app_state).expect("hardened routes");
+
+        let ip = unique_peer_ip();
+        let body = serde_json::json!({
+            "email": format!("shared_{}@example.com", uuid::Uuid::new_v4()),
+            "password": "wrong-password",
+        });
+
+        let first = bare
+            .oneshot(post_json("/login", &ip, body.clone()))
+            .await
+            .unwrap();
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let second = hardened
+            .oneshot(post_json("/login", &ip, body))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the hardened builder must see the budget the bare builder spent"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_revokes_the_session() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool.clone());
+        let email = format!("bare_logout_{}@example.com", uuid::Uuid::new_v4());
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let token_hash = SessionService::hash_raw_id(&raw_id);
+
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={raw_id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(
+            remaining, 0,
+            "bare-router logout must delete the session row"
+        );
+    }
+
     /// A state built for handler tests must not run the production outbox worker: that worker
     /// rewrites `email_outbox` on startup and on every poll tick, off-lock, so it can reset or
     /// delete a row the owning test is asserting on.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_state_runs_no_outbox_worker() {
         let _guard = crate::db::DB_TEST_LOCK.lock().await;
         let Some(pool) = db_test_pool().await else {

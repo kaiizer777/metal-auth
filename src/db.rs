@@ -12,7 +12,7 @@
 //! migration versions that no longer exist and sqlx fails closed. Drop that database — there is
 //! no upgrade path.
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use std::time::Duration;
 
 #[cfg(feature = "mysql")]
@@ -24,13 +24,13 @@ use tracing::{error, info, warn};
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use crate::config::Config;
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use crate::error::AppError;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use crate::error::ConfigError;
 
 pub mod models;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(feature = "postgres")]
 pub mod outbox;
 pub mod store;
 
@@ -45,8 +45,12 @@ pub mod mongo;
 
 pub use crate::error::DbError;
 pub use store::{
-    DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore, UserStore,
+    DatabaseStore, DualRateHitOutcome, OAuthStore, OutboxStore, RateHitOutcome, RateHitRejection,
+    RateHitSpec, SessionStore, SharedStateStore, StoreTx, TokenStore, TotpStore, UserStore,
 };
+
+#[cfg(any(test, feature = "test-utils"))]
+pub use store::InMemorySharedStateStore;
 
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;
@@ -57,7 +61,7 @@ pub use mysql::MySqlStore;
 #[cfg(feature = "mongodb")]
 pub use mongo::MongoStore;
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -67,6 +71,83 @@ pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(1800);
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Total attempts for a transaction body fenced by a Mongo `$inc version`
+/// bump: 1 initial + 2 retries, mirroring `DEFAULT_MAX_RETRIES`.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+const WRITE_CONFLICT_MAX_ATTEMPTS: usize = 3;
+/// First write-conflict backoff, doubling per retry (50ms, then 100ms,
+/// no jitter), mirroring `DEFAULT_INITIAL_BACKOFF`.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+const WRITE_CONFLICT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Whether `err` is a MongoDB transient write conflict: the driver error
+/// carries the `TransientTransactionError` label (server-applied, exposed
+/// via `contains_label`) and server code 112 (`WriteConflict`). Message
+/// text is never inspected. Non-Mongo errors never classify, so Postgres
+/// and MySQL transaction bodies always run exactly once.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+pub(crate) fn is_transient_write_conflict(err: &AppError) -> bool {
+    #[cfg(feature = "mongodb")]
+    {
+        use mongodb::error::{ErrorKind, WriteFailure};
+        let AppError::Database(db_err) = err else {
+            return false;
+        };
+        let Some(mongo_err) = db_err
+            .source
+            .as_deref()
+            .and_then(|source| source.downcast_ref::<mongodb::error::Error>())
+        else {
+            return false;
+        };
+        if !mongo_err.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) {
+            return false;
+        }
+        match &*mongo_err.kind {
+            ErrorKind::Command(command) => command.code == 112,
+            ErrorKind::Write(WriteFailure::WriteConcernError(write_error)) => {
+                write_error.code == 112
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(feature = "mongodb"))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Runs a whole transaction body (begin + work + commit) with bounded
+/// retry on transient write conflict: [`WRITE_CONFLICT_MAX_ATTEMPTS`]
+/// total attempts, 50ms then 100ms backoff. Each attempt must begin a
+/// fresh transaction — a conflict-aborted transaction cannot be reused,
+/// and the closure re-reads fenced state on every attempt. Non-conflict
+/// errors return immediately; exhaustion returns the last error
+/// unchanged (fail-closed, the shape the commit already returned).
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+pub(crate) async fn with_write_conflict_retry<F, Fut, T>(mut attempt: F) -> Result<T, AppError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, AppError>>,
+{
+    let mut backoff = WRITE_CONFLICT_INITIAL_BACKOFF;
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(err)
+                if attempts < WRITE_CONFLICT_MAX_ATTEMPTS && is_transient_write_conflict(&err) =>
+            {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 /// Configuration options for database connection pooling and connection acquisition.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -340,6 +421,8 @@ mod tests {
             rate_limit: crate::config::RateLimitConfig::default(),
             oauth: crate::config::OAuthConfig::default(),
             totp: crate::config::TotpConfig::default(),
+            auth: Default::default(),
+            trust_proxy_hops: 0,
         };
         let opts = DbPoolOptions::from(&cfg);
         assert_eq!(opts.max_connections, 50);
@@ -423,5 +506,40 @@ mod tests {
             }
             other => panic!("expected ConfigError::InvalidValue, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn non_conflict_errors_never_classify() {
+        assert!(!is_transient_write_conflict(&AppError::InvalidCredentials));
+        assert!(!is_transient_write_conflict(&AppError::Database(
+            crate::db::DbError::new("boom")
+        )));
+        assert!(!is_transient_write_conflict(&AppError::Internal));
+    }
+
+    #[tokio::test]
+    async fn write_conflict_retry_runs_non_conflict_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), AppError> = with_write_conflict_retry(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(AppError::InvalidCredentials) }
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::InvalidCredentials)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn write_conflict_retry_returns_ok_attempt_value() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let result: Result<u32, AppError> = with_write_conflict_retry(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(7) }
+        })
+        .await;
+        assert_eq!(result.expect("ok value"), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

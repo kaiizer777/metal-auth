@@ -4,6 +4,8 @@
 //! Deterministic interleaving: complete the credential check, commit a reset,
 //! then attempt session creation. Pre-fix this leaves a live session behind.
 
+mod common;
+
 use std::sync::Arc;
 
 use axum::{
@@ -19,6 +21,7 @@ use sqlx::Row;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[cfg(feature = "postgres")]
 async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
     dotenvy::dotenv().ok();
     // A missing DATABASE_URL fails here: returning None would let every caller
@@ -29,6 +32,7 @@ async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
             panic!("DATABASE_URL must be set: DB-backed tests require a live database")
         }
     };
+    let url = common::unique_test_database_url(&url).await;
     let pool = metal_auth::db::init_pool_with_options(
         &url,
         metal_auth::db::DbPoolOptions {
@@ -65,6 +69,8 @@ async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let state = AppState::new(pool.clone(), cfg).expect("failed to create app state");
     let router = create_router(state.clone()).expect("failed to create router");

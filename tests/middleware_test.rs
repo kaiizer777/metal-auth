@@ -1,13 +1,14 @@
 //! Integration and contract tests for CSRF, rate limiter, and authentication middleware.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::FromRequestParts,
+    extract::{FromRequestParts, State},
     http::{Method, Request, StatusCode, header},
-    middleware::from_fn_with_state,
+    middleware::{Next, from_fn_with_state},
     routing::{get, post},
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -15,7 +16,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use metal_auth::{
-    AppState, AuthUser, Config, ErrorCode, ErrorResponse, RateLimitConfig, RateLimiter,
+    AppState, AuthUser, Config, ErrorCode, ErrorResponse, RateLimitConfig, RateLimiter, Session,
     SessionConfig, csrf_middleware, rate_limit_key, require_auth,
 };
 
@@ -91,14 +92,48 @@ fn test_csrf_app(state: AppState) -> Router {
         .with_state(state)
 }
 
+const BOUND_CSRF_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn bound_session() -> Session {
+    let now = chrono::Utc::now();
+    Session {
+        id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        token_hash: "d".repeat(64),
+        created_at: now,
+        last_active_at: now,
+        absolute_expires_at: now,
+        session_type: "cookie".to_string(),
+        csrf_token: Some(BOUND_CSRF_TOKEN.to_string()),
+    }
+}
+
+// Insert-extension layer stays outermost, mirroring `require_auth` ordering.
+fn bound_test_csrf_app(state: AppState) -> Router {
+    Router::new()
+        .route("/api/data", get(|| async { "safe_get" }))
+        .route("/api/mutate", post(|| async { "mutated" }))
+        .layer(from_fn_with_state(state.clone(), csrf_middleware))
+        .layer(from_fn_with_state(
+            bound_session(),
+            |State(session): State<Session>, mut req: Request<Body>, next: Next| async move {
+                req.extensions_mut().insert(session);
+                next.run(req).await
+            },
+        ))
+        .with_state(state)
+}
+
 #[tokio::test]
 async fn test_csrf_safe_methods_bypass_and_set_cookie() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let cookie_name = state.config.session.cookie_name.clone();
+    let app = bound_test_csrf_app(state);
 
     let req = Request::builder()
         .method(Method::GET)
         .uri("/api/data")
+        .header(header::COOKIE, format!("{cookie_name}=session_value"))
         .body(Body::empty())
         .unwrap();
 
@@ -107,7 +142,7 @@ async fn test_csrf_safe_methods_bypass_and_set_cookie() {
 
     let set_cookie = resp.headers().get(header::SET_COOKIE).expect("set-cookie");
     let cookie_str = set_cookie.to_str().unwrap();
-    assert!(cookie_str.contains("csrf_token="));
+    assert!(cookie_str.contains(&format!("csrf_token={BOUND_CSRF_TOKEN}")));
     assert!(cookie_str.contains("SameSite=Strict"));
     assert!(!cookie_str.contains("HttpOnly"));
 }
@@ -216,14 +251,17 @@ async fn test_csrf_length_mismatch_returns_403_without_panic() {
 #[tokio::test]
 async fn test_csrf_valid_match_passes_post() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let cookie_name = state.config.session.cookie_name.clone();
+    let app = bound_test_csrf_app(state);
 
-    let token = "deadbeefcafebabe0123456789abcdef";
     let req = Request::builder()
         .method(Method::POST)
         .uri("/api/mutate")
-        .header(header::COOKIE, format!("csrf_token={token}"))
-        .header("x-csrf-token", token)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}"),
+        )
+        .header("x-csrf-token", BOUND_CSRF_TOKEN)
         .body(Body::empty())
         .unwrap();
 
@@ -235,35 +273,41 @@ async fn test_csrf_valid_match_passes_post() {
 // Rate Limiter Unit and Integration Tests
 // =========================================================================
 
-#[test]
-fn test_ratelimit_sliding_window_allow_and_block() {
-    let limiter = RateLimiter::new();
+#[tokio::test]
+async fn test_ratelimit_sliding_window_allow_and_block() {
+    let limiter = RateLimiter::with_config(
+        RateLimitConfig::default(),
+        Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
+    );
     let key = "127.0.0.1|login";
     let window = Duration::from_millis(50);
 
     for _ in 0..3 {
-        assert!(limiter.allow(key, 3, window));
+        assert!(limiter.allow(key, 3, window).await);
     }
-    assert!(!limiter.allow(key, 3, window));
+    assert!(!limiter.allow(key, 3, window).await);
 
     // Wait for window to expire
-    std::thread::sleep(Duration::from_millis(60));
-    assert!(limiter.allow(key, 3, window));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(limiter.allow(key, 3, window).await);
 }
 
-#[test]
-fn test_ratelimit_reset_restores_capacity() {
-    let limiter = RateLimiter::new();
+#[tokio::test]
+async fn test_ratelimit_reset_restores_capacity() {
+    let limiter = RateLimiter::with_config(
+        RateLimitConfig::default(),
+        Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
+    );
     let key = "127.0.0.1|reset";
     let window = Duration::from_secs(60);
 
     for _ in 0..2 {
-        assert!(limiter.allow(key, 2, window));
+        assert!(limiter.allow(key, 2, window).await);
     }
-    assert!(!limiter.allow(key, 2, window));
+    assert!(!limiter.allow(key, 2, window).await);
 
-    limiter.reset(key);
-    assert!(limiter.allow(key, 2, window));
+    limiter.reset(key).await.unwrap();
+    assert!(limiter.allow(key, 2, window).await);
 }
 
 #[test]
@@ -275,19 +319,22 @@ fn test_ratelimit_key_helper_format() {
     assert_eq!(rate_limit_key("10.0.0.1", ""), "10.0.0.1|");
 }
 
-#[test]
-fn test_ratelimit_check_rate_limit_cooldown_rejection() {
+#[tokio::test]
+async fn test_ratelimit_check_rate_limit_cooldown_rejection() {
     let config = RateLimitConfig {
         enabled: true,
         max_attempts: 2,
         window_secs: 60,
         login_cooldown_secs: 60,
     };
-    let limiter = RateLimiter::with_config(config);
-    assert!(limiter.check_rate_limit("user|cooldown").is_ok());
-    assert!(limiter.check_rate_limit("user|cooldown").is_ok());
+    let limiter = RateLimiter::with_config(
+        config,
+        Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
+    );
+    assert!(limiter.check_rate_limit("user|cooldown").await.is_ok());
+    assert!(limiter.check_rate_limit("user|cooldown").await.is_ok());
 
-    let err = limiter.check_rate_limit("user|cooldown").unwrap_err();
+    let err = limiter.check_rate_limit("user|cooldown").await.unwrap_err();
     assert_eq!(err.status_code(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(err.error_code(), ErrorCode::RateLimitExceeded);
 }
@@ -364,7 +411,7 @@ async fn test_require_auth_live_session_cookie_and_bearer_lifecycle() {
     .bind(user_id)
     .bind(&email)
     .bind("test_placeholder_hash")
-    .execute(&state.pool)
+    .execute(&pool)
     .await
     .expect("insert test user");
 

@@ -159,6 +159,7 @@ jobs:
       - run: cargo test --locked --test boot_test -- --test-threads=1
       - run: cargo test --locked --test email_test -- --test-threads=1
       - run: cargo test --locked --test env_config_test -- --test-threads=1
+      - run: cargo test --locked --test dotenv_isolation_test -- --test-threads=1
       - run: cargo test --locked --test security_tests -- --test-threads=1
       - run: cargo test --locked --test oauth_service_test -- --test-threads=1
       - run: cargo test --locked --test oauth_security_test -- --test-threads=1
@@ -173,6 +174,9 @@ jobs:
       - run: cargo test --locked --test mongo_store_test --no-default-features --features mongodb -- --test-threads=1
       - run: cargo test --locked --test mongo_e2e_test --no-default-features --features mongodb -- --test-threads=1
       - run: cargo test --locked --test boot_test --no-default-features --features mongodb -- --test-threads=1
+      - run: cargo test --locked --test backend_state_login_test -- --test-threads=1
+      - run: cargo test --locked --test backend_state_login_test --no-default-features --features mysql -- --test-threads=1
+      - run: cargo test --locked --test backend_state_login_test --no-default-features --features mongodb -- --test-threads=1
       - run: cargo test --locked --test adapter_security_test --all-features -- --test-threads=1
 
   msrv:

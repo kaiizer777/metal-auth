@@ -14,8 +14,9 @@ use crate::{
             User, VerificationToken,
         },
         store::{
-            DatabaseStore, OAuthStore, OutboxStore, SessionStore, StoreTx, TokenStore, TotpStore,
-            UserStore,
+            DatabaseStore, DualRateHitOutcome, OAuthStore, OutboxStore, RateHitOutcome,
+            RateHitSpec, SessionStore, SharedStateStore, SharedTestClock, StoreTx, TokenStore,
+            TotpStore, UserStore,
         },
     },
     error::AppError,
@@ -25,18 +26,23 @@ pub mod auth;
 pub mod oauth;
 pub mod outbox;
 pub mod session;
+pub mod shared;
 pub mod totp;
 
 /// PostgreSQL-backed implementation of [`DatabaseStore`].
 #[derive(Clone, Debug)]
 pub struct PostgresStore {
     pool: PgPool,
+    shared_test_clock: SharedTestClock,
 }
 
 impl PostgresStore {
     /// Creates a new `PostgresStore` wrapping the provided [`PgPool`].
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            shared_test_clock: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     /// Returns a reference to the wrapped [`PgPool`].
@@ -69,6 +75,10 @@ impl UserStore for PostgresStore {
 
     async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError> {
         auth::delete_user(&self.pool, user_id).await
+    }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        auth::get_password_hash_locked(&self.pool, user_id).await
     }
 }
 
@@ -144,6 +154,14 @@ impl SessionStore for PostgresStore {
     async fn delete_expired_sessions(&self) -> Result<u64, AppError> {
         session::delete_expired_sessions(&self.pool).await
     }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        session::get_session_locked(&self.pool, token_hash, user_id).await
+    }
 }
 
 #[async_trait]
@@ -187,6 +205,10 @@ impl TokenStore for PostgresStore {
     async fn delete_verification_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError> {
         auth::delete_verification_tokens_for_user(&self.pool, user_id).await
     }
+
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        auth::delete_expired_verification_tokens(&self.pool).await
+    }
 }
 
 #[async_trait]
@@ -228,6 +250,10 @@ impl OutboxStore for PostgresStore {
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
         outbox::cleanup_sent_outbox(&self.pool, retention_duration).await
+    }
+
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        outbox::cleanup_failed_outbox(&self.pool, retention_duration).await
     }
 
     async fn recover_stale_processing(&self, _stale_duration: Duration) -> Result<u64, AppError> {
@@ -324,6 +350,139 @@ impl TotpStore for PostgresStore {
     async fn prune_used_codes(&self, max_age: Duration) -> Result<u64, AppError> {
         totp::prune_used_codes(&self.pool, max_age).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        totp::is_totp_enabled_locked(&self.pool, user_id).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        totp::activate_pending_secret(&self.pool, user_id, encrypted_secret).await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        totp::consume_backup_code(&self.pool, user_id, matched_hash).await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        totp::delete_secret_and_used_codes(&mut tx, user_id).await?;
+        tx.commit().await.map_err(AppError::from)
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let recorded = totp::record_used_code_guarded(
+            &mut tx,
+            user_id,
+            code_hash,
+            used_at,
+            window_end,
+            prune_cutoff,
+        )
+        .await?;
+        tx.commit().await.map_err(AppError::from)?;
+        Ok(recorded)
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        totp::peek_two_factor_token(&self.pool, token_hash).await
+    }
+}
+
+#[async_trait]
+impl SharedStateStore for PostgresStore {
+    fn now(&self) -> DateTime<Utc> {
+        crate::db::store::test_clock_now(&self.shared_test_clock).unwrap_or_else(Utc::now)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn set_test_now(&self, now: Option<DateTime<Utc>>) {
+        if let Ok(mut guard) = self.shared_test_clock.lock() {
+            *guard = now;
+        }
+    }
+
+    async fn record_rate_hit(
+        &self,
+        key: &str,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Result<RateHitOutcome, AppError> {
+        shared::record_rate_hit(
+            &self.pool,
+            &self.shared_test_clock,
+            key,
+            window,
+            max_attempts,
+            cooldown,
+            max_entries,
+        )
+        .await
+    }
+
+    async fn record_rate_hits_dual(
+        &self,
+        first_key: &str,
+        first: RateHitSpec,
+        second_key: &str,
+        second: RateHitSpec,
+        max_entries: usize,
+    ) -> Result<DualRateHitOutcome, AppError> {
+        shared::record_rate_hits_dual(
+            &self.pool,
+            &self.shared_test_clock,
+            first_key,
+            first,
+            second_key,
+            second,
+            max_entries,
+        )
+        .await
+    }
+
+    async fn pop_rate_attempt(&self, key: &str, window: Duration) -> Result<(), AppError> {
+        shared::pop_rate_attempt(&self.pool, &self.shared_test_clock, key, window).await
+    }
+
+    async fn reset_rate_key(&self, key: &str) -> Result<(), AppError> {
+        shared::reset_rate_key(&self.pool, key).await
+    }
+
+    async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
+        shared::remaining_cooldown(&self.pool, &self.shared_test_clock, key).await
+    }
+
+    async fn prune_expired(&self) -> Result<u64, AppError> {
+        shared::prune_expired(&self.pool, &self.shared_test_clock).await
+    }
+
+    async fn claim_oauth_state(
+        &self,
+        token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        shared::claim_oauth_state(&self.pool, token_hash, expires_at).await
+    }
 }
 
 #[async_trait]
@@ -354,6 +513,10 @@ impl DatabaseStore for PostgresStore {
 
     fn totp(&self) -> &dyn TotpStore {
         self
+    }
+
+    fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+        Arc::new(self.clone())
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {
@@ -419,6 +582,12 @@ impl UserStore for PostgresTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_user(&mut **tx, user_id).await
+    }
+
+    async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::get_password_hash_locked(&mut **tx, user_id).await
     }
 }
 
@@ -512,6 +681,16 @@ impl SessionStore for PostgresTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         session::delete_expired_sessions(&mut **tx).await
     }
+
+    async fn get_session_locked(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+    ) -> Result<Option<Session>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        session::get_session_locked(&mut **tx, token_hash, user_id).await
+    }
 }
 
 #[async_trait]
@@ -567,6 +746,12 @@ impl TokenStore for PostgresTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_verification_tokens_for_user(&mut **tx, user_id).await
     }
+
+    async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::delete_expired_verification_tokens(&mut **tx).await
+    }
 }
 
 #[async_trait]
@@ -621,6 +806,12 @@ impl OutboxStore for PostgresTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         outbox::cleanup_sent_outbox(&mut **tx, retention_duration).await
+    }
+
+    async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        outbox::cleanup_failed_outbox(&mut **tx, retention_duration).await
     }
 
     async fn recover_stale_processing(&self, _stale_duration: Duration) -> Result<u64, AppError> {
@@ -750,6 +941,61 @@ impl TotpStore for PostgresTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         totp::prune_used_codes(&mut **tx, max_age).await
     }
+
+    async fn is_totp_enabled_locked(&self, user_id: Uuid) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::is_totp_enabled_locked(&mut **tx, user_id).await
+    }
+
+    async fn activate_pending_secret(
+        &self,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::activate_pending_secret(&mut **tx, user_id, encrypted_secret).await
+    }
+
+    async fn consume_backup_code(
+        &self,
+        user_id: Uuid,
+        matched_hash: &str,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::consume_backup_code(&mut **tx, user_id, matched_hash).await
+    }
+
+    async fn delete_secret_and_used_codes(&self, user_id: Uuid) -> Result<(), AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::delete_secret_and_used_codes(tx, user_id).await
+    }
+
+    async fn record_used_code_guarded(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        used_at: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        prune_cutoff: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::record_used_code_guarded(tx, user_id, code_hash, used_at, window_end, prune_cutoff)
+            .await
+    }
+
+    async fn peek_two_factor_token(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<Option<TwoFactorToken>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        totp::peek_two_factor_token(&mut **tx, token_hash).await
+    }
 }
 
 #[async_trait]
@@ -776,6 +1022,30 @@ impl StoreTx for PostgresTx {
 
     fn totp(&mut self) -> &mut dyn TotpStore {
         self
+    }
+
+    fn is_transactional(&self) -> bool {
+        true
+    }
+
+    async fn lock_totp_user(&mut self, user_id: Uuid) -> Result<(), AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(($1::uuid)::text, 0))")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map(|_| ())
+            .map_err(AppError::from)
+    }
+
+    async fn now(&mut self) -> Result<DateTime<Utc>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(AppError::from)
     }
 
     async fn commit(self: Box<Self>) -> Result<(), AppError> {

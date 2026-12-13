@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
-use metal_auth::db::models::{OUTBOX_STATUS_FAILED, OUTBOX_STATUS_PENDING, OUTBOX_STATUS_SENT};
+use metal_auth::db::models::{
+    OUTBOX_STATUS_FAILED, OUTBOX_STATUS_PENDING, OUTBOX_STATUS_PROCESSING, OUTBOX_STATUS_SENT,
+};
 use metal_auth::db::outbox::{
     claim_pending_outbox, cleanup_sent_outbox, get_outbox_by_id, insert_outbox,
     recover_stale_processing,
@@ -44,7 +46,7 @@ async fn test_outbox_atomic_rollback_on_duplicate_signup() {
         .await;
     assert_eq!(res1.status(), StatusCode::OK);
 
-    let rows1 = get_outbox_rows_for_recipient(&app.pool, &email)
+    let rows1 = get_outbox_rows_for_recipient(app.pool(), &email)
         .await
         .expect("query outbox rows");
     assert_eq!(rows1.len(), 1, "exactly one outbox row for initial signup");
@@ -61,7 +63,7 @@ async fn test_outbox_atomic_rollback_on_duplicate_signup() {
         .await;
     assert_eq!(res2.status(), StatusCode::OK);
 
-    let rows2 = get_outbox_rows_for_recipient(&app.pool, &email)
+    let rows2 = get_outbox_rows_for_recipient(app.pool(), &email)
         .await
         .expect("query outbox rows");
     assert_eq!(
@@ -72,7 +74,7 @@ async fn test_outbox_atomic_rollback_on_duplicate_signup() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE recipient = $1")
         .bind(&email)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -113,7 +115,7 @@ async fn test_outbox_record_inserted_for_password_reset() {
         .await;
     assert_eq!(reset_res.status(), StatusCode::OK);
 
-    let rows = get_outbox_rows_for_recipient(&app.pool, &email)
+    let rows = get_outbox_rows_for_recipient(app.pool(), &email)
         .await
         .expect("query outbox rows");
     let reset_rows: Vec<_> = rows
@@ -130,7 +132,7 @@ async fn test_outbox_record_inserted_for_password_reset() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE recipient = $1")
         .bind(&email)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -152,15 +154,15 @@ async fn test_outbox_concurrent_claiming_skip_locked() {
             "url": "https://example.com/verify?token=tok123",
             "expires_at": chrono::Utc::now()
         });
-        let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+        let row = insert_outbox(app.pool(), &recipient, "verification", payload)
             .await
             .expect("insert outbox");
         ids.push(row.id);
     }
 
     // Spawn 2 concurrent workers attempting to claim batches of 5
-    let pool1 = app.pool.clone();
-    let pool2 = app.pool.clone();
+    let pool1 = app.pool().clone();
+    let pool2 = app.pool().clone();
 
     let (batch1, batch2) = tokio::join!(
         tokio::spawn(
@@ -186,7 +188,7 @@ async fn test_outbox_concurrent_claiming_skip_locked() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = ANY($1)")
         .bind(&ids)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -225,7 +227,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
         "url": "https://example.com/verify?token=tok123",
         "expires_at": chrono::Utc::now()
     });
-    let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+    let row = insert_outbox(app.pool(), &recipient, "verification", payload)
         .await
         .expect("insert outbox");
 
@@ -249,7 +251,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
     .expect("batch attempt 1");
     assert!(p1 >= 1);
 
-    let updated = get_outbox_by_id(&app.pool, row.id)
+    let updated = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -266,7 +268,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
     // Advance next_retry_at to NOW() so attempt 2 is eligible
     sqlx::query("UPDATE email_outbox SET next_retry_at = NOW() WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("reset next_retry_at");
 
@@ -281,7 +283,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
     .expect("batch attempt 2");
     assert!(p2 >= 1);
 
-    let updated2 = get_outbox_by_id(&app.pool, row.id)
+    let updated2 = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -291,7 +293,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
     // Advance next_retry_at to NOW() so attempt 3 is eligible
     sqlx::query("UPDATE email_outbox SET next_retry_at = NOW() WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("reset next_retry_at");
 
@@ -306,7 +308,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
     .expect("batch attempt 3");
     assert!(p3 >= 1);
 
-    let failed = get_outbox_by_id(&app.pool, row.id)
+    let failed = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -321,7 +323,7 @@ async fn test_outbox_retry_and_exhaustion_to_failed() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -342,7 +344,7 @@ async fn test_outbox_durability_across_process_restart() {
     });
 
     // 1. Outbox entry exists in DB with status 'pending' (simulating state before sudden shutdown)
-    let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+    let row = insert_outbox(app.pool(), &recipient, "verification", payload)
         .await
         .expect("insert outbox");
     assert_eq!(row.status, OUTBOX_STATUS_PENDING);
@@ -362,7 +364,7 @@ async fn test_outbox_durability_across_process_restart() {
         "pending outbox row from prior run delivered"
     );
 
-    let sent_row = get_outbox_by_id(&app.pool, row.id)
+    let sent_row = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -376,7 +378,7 @@ async fn test_outbox_durability_across_process_restart() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -444,20 +446,20 @@ async fn test_outbox_stale_processing_lease_recovery() {
         "url": "https://example.com/verify?token=tok123",
         "expires_at": chrono::Utc::now()
     });
-    let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+    let row = insert_outbox(app.pool(), &recipient, "verification", payload)
         .await
         .expect("insert outbox");
 
     // 1. Claim row with a 1-second lease (any-match on our id: foreign rows from
     // parallel binaries may be claimed alongside ours)
-    let first = claim_own_outbox_row(&app.pool, row.id, Duration::from_secs(1))
+    let first = claim_own_outbox_row(app.pool(), row.id, Duration::from_secs(1))
         .await
         .expect("our outbox row must be claimed");
     assert_eq!(first.status, "processing");
     assert!(first.next_retry_at > chrono::Utc::now());
 
     // Verify row in DB is 'processing' with next_retry_at in the future
-    let row_in_db = get_outbox_by_id(&app.pool, row.id)
+    let row_in_db = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -466,14 +468,14 @@ async fn test_outbox_stale_processing_lease_recovery() {
 
     // 2. Immediate claim attempt while lease is active should NOT claim the row
     // (foreign due rows may still be claimed; only ours must be absent)
-    let unexpired = claim_own_outbox_row(&app.pool, row.id, Duration::from_secs(1)).await;
+    let unexpired = claim_own_outbox_row(app.pool(), row.id, Duration::from_secs(1)).await;
     assert!(unexpired.is_none(), "active lease must not be reclaimed");
 
     // 3. Wait for lease to expire
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
     // 4. Claiming again should reclaim the stale processing record
-    let reclaimed = claim_own_outbox_row(&app.pool, row.id, Duration::from_secs(60))
+    let reclaimed = claim_own_outbox_row(app.pool(), row.id, Duration::from_secs(60))
         .await
         .expect("expired lease must be reclaimed");
     assert_eq!(reclaimed.status, "processing");
@@ -484,16 +486,16 @@ async fn test_outbox_stale_processing_lease_recovery() {
         "UPDATE email_outbox SET next_retry_at = NOW() - INTERVAL '10 seconds' WHERE id = $1",
     )
     .bind(row.id)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("expire next_retry_at");
 
-    let recovered_count = recover_stale_processing(&app.pool)
+    let recovered_count = recover_stale_processing(app.pool())
         .await
         .expect("recover stale processing");
     assert!(recovered_count >= 1);
 
-    let recovered_row = get_outbox_by_id(&app.pool, row.id)
+    let recovered_row = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -501,7 +503,7 @@ async fn test_outbox_stale_processing_lease_recovery() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -520,7 +522,7 @@ async fn test_outbox_unconfigured_sender_does_not_burn_retries() {
         "url": "https://example.com/verify?token=tok123",
         "expires_at": chrono::Utc::now()
     });
-    let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+    let row = insert_outbox(app.pool(), &recipient, "verification", payload)
         .await
         .expect("insert outbox");
 
@@ -538,7 +540,7 @@ async fn test_outbox_unconfigured_sender_does_not_burn_retries() {
         "no messages claimed or processed when sender is None"
     );
 
-    let row_in_db = get_outbox_by_id(&app.pool, row.id)
+    let row_in_db = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .unwrap();
@@ -554,7 +556,7 @@ async fn test_outbox_unconfigured_sender_does_not_burn_retries() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -574,7 +576,7 @@ async fn test_outbox_retention_cleanup() {
     });
 
     // 1. Insert old sent row with sent_at = NOW() - INTERVAL '8 days'
-    let old_row = insert_outbox(&app.pool, &old_recipient, "verification", payload.clone())
+    let old_row = insert_outbox(app.pool(), &old_recipient, "verification", payload.clone())
         .await
         .expect("insert old row");
     sqlx::query(
@@ -582,46 +584,51 @@ async fn test_outbox_retention_cleanup() {
     )
     .bind(OUTBOX_STATUS_SENT)
     .bind(old_row.id)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("update old row to sent");
 
     // 2. Insert fresh sent row with sent_at = NOW()
-    let fresh_row = insert_outbox(&app.pool, &fresh_recipient, "verification", payload.clone())
-        .await
-        .expect("insert fresh row");
+    let fresh_row = insert_outbox(
+        app.pool(),
+        &fresh_recipient,
+        "verification",
+        payload.clone(),
+    )
+    .await
+    .expect("insert fresh row");
     sqlx::query("UPDATE email_outbox SET status = $1, sent_at = NOW() WHERE id = $2")
         .bind(OUTBOX_STATUS_SENT)
         .bind(fresh_row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("update fresh row to sent");
 
     // 3. Insert pending row
-    let pending_row = insert_outbox(&app.pool, &pending_recipient, "verification", payload)
+    let pending_row = insert_outbox(app.pool(), &pending_recipient, "verification", payload)
         .await
         .expect("insert pending row");
 
     // 4. Run cleanup_sent_outbox with 7-day retention window
-    let purged = cleanup_sent_outbox(&app.pool, Duration::from_secs(7 * 24 * 3600))
+    let purged = cleanup_sent_outbox(app.pool(), Duration::from_secs(7 * 24 * 3600))
         .await
         .expect("cleanup sent outbox");
     assert!(purged >= 1, "at least the old sent row must be purged");
 
     // 5. Assert old sent row is deleted
-    let old_check = get_outbox_by_id(&app.pool, old_row.id)
+    let old_check = get_outbox_by_id(app.pool(), old_row.id)
         .await
         .expect("query old row");
     assert!(old_check.is_none(), "old sent row must be purged");
 
     // 6. Assert fresh sent row remains
-    let fresh_check = get_outbox_by_id(&app.pool, fresh_row.id)
+    let fresh_check = get_outbox_by_id(app.pool(), fresh_row.id)
         .await
         .expect("query fresh row");
     assert!(fresh_check.is_some(), "fresh sent row must remain");
 
     // 7. Assert pending row remains
-    let pending_check = get_outbox_by_id(&app.pool, pending_row.id)
+    let pending_check = get_outbox_by_id(app.pool(), pending_row.id)
         .await
         .expect("query pending row");
     assert!(pending_check.is_some(), "pending row must remain");
@@ -629,7 +636,7 @@ async fn test_outbox_retention_cleanup() {
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id IN ($1, $2)")
         .bind(fresh_row.id)
         .bind(pending_row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -678,7 +685,7 @@ async fn test_outbox_error_log_redacts_echoed_token() {
         "url": format!("https://example.com/verify?token={secret}"),
         "expires_at": chrono::Utc::now()
     });
-    let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+    let row = insert_outbox(app.pool(), &recipient, "verification", payload)
         .await
         .expect("insert outbox");
 
@@ -692,7 +699,7 @@ async fn test_outbox_error_log_redacts_echoed_token() {
     .with_store(app.state.store.clone());
     let _ = dispatcher.flush_outbox().await;
 
-    let stored = get_outbox_by_id(&app.pool, row.id)
+    let stored = get_outbox_by_id(app.pool(), row.id)
         .await
         .expect("get outbox")
         .expect("own row present");
@@ -706,7 +713,7 @@ async fn test_outbox_error_log_redacts_echoed_token() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -728,7 +735,7 @@ async fn test_outbox_worker_until_stops_on_shutdown() {
             "url": "https://example.com",
             "expires_at": chrono::Utc::now()
         });
-        let row = insert_outbox(&app.pool, &recipient, "verification", payload)
+        let row = insert_outbox(app.pool(), &recipient, "verification", payload)
             .await
             .expect("insert outbox row");
         ids.push(row.id);
@@ -751,7 +758,7 @@ async fn test_outbox_worker_until_stops_on_shutdown() {
         .expect("worker join");
 
     for id in &ids {
-        let row = get_outbox_by_id(&app.pool, *id)
+        let row = get_outbox_by_id(app.pool(), *id)
             .await
             .expect("fetch row")
             .expect("seeded row present");
@@ -763,7 +770,7 @@ async fn test_outbox_worker_until_stops_on_shutdown() {
 
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = ANY($1)")
         .bind(&ids)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
 }
 
@@ -798,7 +805,7 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     )
     .bind(&email)
     .bind(password_hash)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .expect("insert user");
 
@@ -812,7 +819,7 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     .bind(user_id)
     .bind(&expired_hash[..])
     .bind("prune-fixture-credential")
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("seed expired challenge");
     sqlx::query(
@@ -822,15 +829,15 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     .bind(user_id)
     .bind(&live_hash[..])
     .bind("prune-fixture-credential")
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("seed live challenge");
     assert!(
-        two_factor_token_exists(&app.pool, &expired_hash).await,
+        two_factor_token_exists(app.pool(), &expired_hash).await,
         "the expired fixture must exist before the worker starts"
     );
     assert!(
-        two_factor_token_exists(&app.pool, &live_hash).await,
+        two_factor_token_exists(app.pool(), &live_hash).await,
         "the live fixture must exist before the worker starts"
     );
 
@@ -838,7 +845,7 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     // sent only after the startup prune has already run.
     let recipient = format!("prune_{}@example.com", uuid::Uuid::new_v4());
     let outbox_row = insert_outbox(
-        &app.pool,
+        app.pool(),
         &recipient,
         "verification",
         json!({
@@ -866,7 +873,7 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     // The startup drain is the last startup step, so the sent row proves the startup prune ran.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let delivered = get_outbox_by_id(&app.pool, outbox_row.id)
+            let delivered = get_outbox_by_id(app.pool(), outbox_row.id)
                 .await
                 .expect("get outbox row")
                 .expect("seeded outbox row present");
@@ -880,11 +887,11 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     .expect("startup drain must deliver the seeded outbox row");
 
     assert!(
-        !two_factor_token_exists(&app.pool, &expired_hash).await,
+        !two_factor_token_exists(app.pool(), &expired_hash).await,
         "the startup prune must delete a challenge whose TTL has passed"
     );
     assert!(
-        two_factor_token_exists(&app.pool, &live_hash).await,
+        two_factor_token_exists(app.pool(), &live_hash).await,
         "a challenge still inside its TTL must survive the startup prune"
     );
 
@@ -898,18 +905,18 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     .bind(user_id)
     .bind(&tick_hash[..])
     .bind("prune-fixture-credential")
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("seed expired challenge for the tick");
     assert!(
-        two_factor_token_exists(&app.pool, &tick_hash).await,
+        two_factor_token_exists(app.pool(), &tick_hash).await,
         "the tick fixture must be committed before the worker is woken"
     );
 
     notify.notify_one();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if !two_factor_token_exists(&app.pool, &tick_hash).await {
+            if !two_factor_token_exists(app.pool(), &tick_hash).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -919,7 +926,7 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
     .expect("a poll iteration must prune a challenge that expired after startup");
 
     assert!(
-        two_factor_token_exists(&app.pool, &live_hash).await,
+        two_factor_token_exists(app.pool(), &live_hash).await,
         "a challenge still inside its TTL must survive a poll iteration"
     );
 
@@ -931,14 +938,235 @@ async fn test_outbox_worker_prunes_expired_two_factor_challenges() {
 
     let _ = sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
     let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
         .bind(outbox_row.id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await;
     let _ = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
+        .await;
+}
+
+#[tokio::test]
+async fn test_outbox_worker_reaps_expired_sessions_tokens_and_failed_rows() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let password_hash = metal_auth::crypto::hash_password(&dynamic_password(), &test_auth_config())
+        .expect("hash fixture password");
+    let user_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, TRUE) \
+         RETURNING id",
+    )
+    .bind(&email)
+    .bind(password_hash)
+    .fetch_one(app.pool())
+    .await
+    .expect("insert user");
+
+    let now = chrono::Utc::now();
+    let expired_session = uuid::Uuid::new_v4();
+    let live_session = uuid::Uuid::new_v4();
+    for (id, expires) in [
+        (expired_session, now - chrono::Duration::hours(1)),
+        (live_session, now + chrono::Duration::hours(1)),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, token_hash, session_type, absolute_expires_at) \
+             VALUES ($1, $2, $3, 'cookie', $4)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(format!("reap_{id}"))
+        .bind(expires)
+        .execute(app.pool())
+        .await
+        .expect("seed session");
+    }
+
+    let expired_hash = fixture_token_hash();
+    let live_hash = fixture_token_hash();
+    for (hash, expires) in [
+        (&expired_hash, now - chrono::Duration::hours(1)),
+        (&live_hash, now + chrono::Duration::hours(1)),
+    ] {
+        sqlx::query(
+            "INSERT INTO verification_tokens (token_hash, user_id, expires_at) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(&hash[..])
+        .bind(user_id)
+        .bind(expires)
+        .execute(app.pool())
+        .await
+        .expect("seed verification token");
+    }
+
+    async fn seed_failed(
+        pool: &sqlx::PgPool,
+        user_id: uuid::Uuid,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> uuid::Uuid {
+        let recipient = format!("reap_failed_{}@example.com", uuid::Uuid::new_v4());
+        let row = insert_outbox(
+            pool,
+            &recipient,
+            "verification",
+            json!({
+                "user_id": user_id,
+                "to": recipient,
+                "token": "tok",
+                "url": "https://example.com",
+                "expires_at": chrono::Utc::now()
+            }),
+        )
+        .await
+        .expect("insert outbox row");
+        sqlx::query("UPDATE email_outbox SET status = $1, created_at = $2 WHERE id = $3")
+            .bind(OUTBOX_STATUS_FAILED)
+            .bind(created_at)
+            .bind(row.id)
+            .execute(pool)
+            .await
+            .expect("mark seeded row failed");
+        row.id
+    }
+
+    let old_failed = seed_failed(app.pool(), user_id, now - chrono::Duration::days(10)).await;
+    let fresh_failed = seed_failed(app.pool(), user_id, now).await;
+    let leased_recipient = format!("reap_leased_{}@example.com", uuid::Uuid::new_v4());
+    let leased_row = insert_outbox(
+        app.pool(),
+        &leased_recipient,
+        "verification",
+        json!({
+            "user_id": user_id,
+            "to": leased_recipient,
+            "token": "tok",
+            "url": "https://example.com",
+            "expires_at": chrono::Utc::now()
+        }),
+    )
+    .await
+    .expect("insert leased outbox row");
+    sqlx::query(
+        "UPDATE email_outbox SET status = $1, created_at = NOW() - INTERVAL '10 days', \
+         next_retry_at = NOW() + INTERVAL '1 hour' WHERE id = $2",
+    )
+    .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(leased_row.id)
+    .execute(app.pool())
+    .await
+    .expect("mark seeded row leased");
+
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(run_outbox_worker_until(
+        app.state.store.clone(),
+        Some(Arc::new(NoopEmailSender) as SharedEmailSender),
+        Duration::from_secs(5),
+        OutboxWorkerConfig::default(),
+        notify,
+        shutdown_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if get_outbox_by_id(app.pool(), old_failed)
+                .await
+                .expect("fetch old failed row")
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup maintenance must purge the old failed row");
+
+    shutdown_tx.send(true).expect("signal shutdown");
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("worker stops after shutdown signal")
+        .expect("worker join");
+
+    let session_count = |id: uuid::Uuid| {
+        let pool = app.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions")
+        }
+    };
+    assert_eq!(
+        session_count(expired_session).await,
+        0,
+        "expired session reaped"
+    );
+    assert_eq!(
+        session_count(live_session).await,
+        1,
+        "live session survives"
+    );
+
+    let token_count = |hash: Vec<u8>| {
+        let pool = app.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM verification_tokens WHERE token_hash = $1",
+            )
+            .bind(&hash[..])
+            .fetch_one(&pool)
+            .await
+            .expect("count verification tokens")
+        }
+    };
+    assert_eq!(
+        token_count(expired_hash.clone()).await,
+        0,
+        "expired verification token reaped"
+    );
+    assert_eq!(
+        token_count(live_hash.clone()).await,
+        1,
+        "live verification token survives"
+    );
+
+    assert!(
+        get_outbox_by_id(app.pool(), fresh_failed)
+            .await
+            .expect("fetch fresh failed row")
+            .is_some(),
+        "fresh failed row survives"
+    );
+    let leased = get_outbox_by_id(app.pool(), leased_row.id)
+        .await
+        .expect("fetch leased row")
+        .expect("leased row survives");
+    assert_eq!(leased.status, OUTBOX_STATUS_PROCESSING);
+
+    let _ = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(app.pool())
+        .await;
+    let _ = sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .execute(app.pool())
+        .await;
+    let _ = sqlx::query("DELETE FROM email_outbox WHERE id = ANY($1)")
+        .bind([fresh_failed, leased_row.id])
+        .execute(app.pool())
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(app.pool())
         .await;
 }

@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use metal_auth::{
-    AppState, Config, ErrorCode, ErrorResponse,
+    AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
     crypto::{argon2::hash_password, token::generate_token},
     handler::create_router,
 };
@@ -43,12 +43,21 @@ fn create_test_router() -> axum::Router {
         outbox_max_backoff: std::time::Duration::from_secs(300),
         outbox_sent_retention: std::time::Duration::from_secs(7 * 24 * 3600),
         session: metal_auth::SessionConfig::default(),
-        rate_limit: metal_auth::RateLimitConfig::default(),
+        // Lazy pool: no live store behind this router, and these cases
+        // assert validation/error semantics, not limiting. The
+        // DB-backed limiter would fail closed with 429 first.
+        rate_limit: metal_auth::RateLimitConfig {
+            enabled: false,
+            ..metal_auth::RateLimitConfig::default()
+        },
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        // Per-client rate-limit isolation via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(std::time::Duration::from_millis(500))
@@ -82,12 +91,20 @@ fn create_failing_db_router() -> axum::Router {
         outbox_max_backoff: std::time::Duration::from_secs(300),
         outbox_sent_retention: std::time::Duration::from_secs(7 * 24 * 3600),
         session: metal_auth::SessionConfig::default(),
-        rate_limit: metal_auth::RateLimitConfig::default(),
+        // Disabled so requests reach the failing DB and surface its
+        // error shape; the fail-closed limiter would mask it with 429.
+        rate_limit: metal_auth::RateLimitConfig {
+            enabled: false,
+            ..metal_auth::RateLimitConfig::default()
+        },
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        // Per-client rate-limit isolation via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
@@ -104,6 +121,7 @@ struct LiveDbTestContext {
     state: AppState,
 }
 
+#[cfg(feature = "postgres")]
 async fn setup_live_db() -> Option<LiveDbTestContext> {
     dotenvy::dotenv().ok();
     // A missing DATABASE_URL fails here: returning None would let every caller
@@ -115,6 +133,7 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
         }
         Err(e) => panic!("invalid DATABASE_URL environment variable: {e}"),
     };
+    let url = common::unique_test_database_url(&url).await;
     // Runs the embedded migrations, so a bare Postgres (CI service container) is enough.
     let pool = metal_auth::db::init_pool_with_options(
         &url,
@@ -152,8 +171,19 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        // Per-client rate-limit isolation via x-forwarded-for.
+        trust_proxy_hops: 1,
     };
-    let state = AppState::new(pool.clone(), cfg).expect("failed to create app state with live DB");
+    // Blocking dispatcher, no sender (as the default had): prevents the background
+    // worker's maintenance sweep from deleting rows seeded by a test mid-flight.
+    let dispatcher = Arc::new(
+        EmailDispatcher::new_blocking(None, cfg.email_dispatch_timeout)
+            .with_base_url(&cfg.base_url)
+            .with_outbox_config(&cfg),
+    );
+    let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
+        .expect("failed to create app state with live DB");
     let router = create_router(state.clone()).expect("failed to create router for live DB test");
     Some(LiveDbTestContext {
         router,
@@ -1998,7 +2028,7 @@ async fn test_require_email_verification_block() {
     .unwrap();
     let user_id: Uuid = row.get("id");
 
-    // Login with unverified email must return 403 Forbidden with EMAIL_NOT_VERIFIED
+    // Login with unverified email must return the generic 401 credential failure
     let req = json_request(
         Method::POST,
         "/auth/login",
@@ -2006,9 +2036,9 @@ async fn test_require_email_verification_block() {
     );
     let resp = ctx.router.clone().oneshot(req).await.unwrap();
     let (status, _, body_str) = response_json(resp).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let err: ErrorResponse = serde_json::from_str(&body_str).unwrap();
-    assert_eq!(err.code, ErrorCode::EmailNotVerified);
+    assert_eq!(err.code, ErrorCode::InvalidCredentials);
 
     // Once email is verified, login must succeed
     sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
@@ -2696,8 +2726,12 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
     // Warmup both paths to stabilise Argon2 state and OS scheduler.
     for i in 0..WARMUP {
         let ip_wrong = format!("198.51.100.{}", i * 2 + 1);
-        ctx.state.rate_limiter.reset_account(&email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_wrong}"));
+        ctx.state.rate_limiter.reset_account(&email).await.unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_wrong}"))
+            .await
+            .unwrap();
         let req = json_request_with_ip(
             Method::POST,
             "/auth/login",
@@ -2707,8 +2741,16 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
         let _ = ctx.router.clone().oneshot(req).await.unwrap();
 
         let ip_unknown = format!("198.51.100.{}", i * 2 + 2);
-        ctx.state.rate_limiter.reset_account(&unknown_email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_unknown}"));
+        ctx.state
+            .rate_limiter
+            .reset_account(&unknown_email)
+            .await
+            .unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_unknown}"))
+            .await
+            .unwrap();
         let req = json_request_with_ip(
             Method::POST,
             "/auth/login",
@@ -2724,8 +2766,12 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
 
     for i in 0..MEASURED {
         let ip_wrong = format!("198.51.100.{}", (WARMUP + i) * 2 + 1);
-        ctx.state.rate_limiter.reset_account(&email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_wrong}"));
+        ctx.state.rate_limiter.reset_account(&email).await.unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_wrong}"))
+            .await
+            .unwrap();
         let t = std::time::Instant::now();
         let req = json_request_with_ip(
             Method::POST,
@@ -2738,8 +2784,16 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         let ip_unknown = format!("198.51.100.{}", (WARMUP + i) * 2 + 2);
-        ctx.state.rate_limiter.reset_account(&unknown_email);
-        ctx.state.rate_limiter.reset(&format!("ip:{ip_unknown}"));
+        ctx.state
+            .rate_limiter
+            .reset_account(&unknown_email)
+            .await
+            .unwrap();
+        ctx.state
+            .rate_limiter
+            .reset(&format!("ip:{ip_unknown}"))
+            .await
+            .unwrap();
         let t = std::time::Instant::now();
         let req = json_request_with_ip(
             Method::POST,
@@ -2872,8 +2926,10 @@ async fn test_rotate_session_rejects_expired_session() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -2960,8 +3016,10 @@ async fn test_touch_session_rejects_expired_session() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3004,8 +3062,10 @@ async fn test_rotate_session_success_lifecycle() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3055,8 +3115,10 @@ async fn test_invalidate_all_user_sessions_spec_contract() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("sess_{}@example.com", user_id);
@@ -3099,8 +3161,10 @@ async fn test_invalidate_all_user_sessions_waits_on_user_row() {
     let Some(ctx) = setup_live_db().await else {
         return;
     };
-    let session_service =
-        metal_auth::SessionService::new(ctx.pool.clone(), Arc::new(ctx.state.config.clone()));
+    let session_service = metal_auth::SessionService::new(
+        Arc::clone(&ctx.state.store),
+        Arc::new(ctx.state.config.clone()),
+    );
 
     let user_id = Uuid::new_v4();
     let email = format!("revoke48_{}@example.com", user_id);
@@ -3140,7 +3204,7 @@ async fn test_invalidate_all_user_sessions_waits_on_user_row() {
     let deadline = Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'SELECT id FROM users%FOR NO KEY UPDATE' AND datname = current_database() AND wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))",
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'SELECT password_hash FROM users%FOR NO KEY UPDATE' AND datname = current_database() AND wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))",
         )
         .bind(guard_pid)
         .fetch_one(&ctx.pool)

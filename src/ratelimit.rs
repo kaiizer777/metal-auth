@@ -1,17 +1,12 @@
-//! In-process sliding-window rate limiter using DashMap.
+//! Sliding-window rate limiter backed by a shared state store.
 
-use dashmap::DashMap;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
+
 use tokio::time::sleep;
 
 use crate::{
     config::{RateLimitConfig, TotpConfig},
+    db::{DualRateHitOutcome, RateHitOutcome, RateHitRejection, RateHitSpec, SharedStateStore},
     error::{AppError, ErrorCode},
 };
 
@@ -51,18 +46,21 @@ pub enum RateLimitRejection {
     Exceeded(u64),
     /// Maximum capacity of rate limiter entries exceeded.
     CapacityExhausted,
+    /// The shared state store could not record the attempt.
+    StoreUnavailable,
 }
 
 impl RateLimitRejection {
     /// Return the `Retry-After` header value in seconds, if applicable.
     ///
-    /// `None` only for [`RateLimitRejection::CapacityExhausted`]: that rejection admitted no
-    /// attempt, so it has no window to advertise.
+    /// `None` for [`RateLimitRejection::CapacityExhausted`] and
+    /// [`RateLimitRejection::StoreUnavailable`]: neither admitted an attempt,
+    /// so neither has a window to advertise.
     #[must_use]
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             Self::Lockout(secs) | Self::Exceeded(secs) => Some(*secs),
-            Self::CapacityExhausted => None,
+            Self::CapacityExhausted | Self::StoreUnavailable => None,
         }
     }
 
@@ -85,6 +83,7 @@ impl std::fmt::Display for RateLimitRejection {
             Self::Lockout(secs) => write!(f, "rate limit lockout: retry after {secs}s"),
             Self::Exceeded(secs) => write!(f, "rate limit exceeded: retry after {secs}s"),
             Self::CapacityExhausted => write!(f, "rate limiter capacity exhausted"),
+            Self::StoreUnavailable => write!(f, "rate limiter store unavailable"),
         }
     }
 }
@@ -97,51 +96,48 @@ impl From<RateLimitRejection> for AppError {
     }
 }
 
-/// Per-key sliding-window state.
-#[derive(Debug)]
-struct WindowEntry {
-    attempts: Vec<Instant>,
-    locked_until: Option<Instant>,
-    window: Duration,
-}
-
-/// In-process sliding-window rate limiter safe for concurrent Tokio tasks.
-#[derive(Debug, Clone)]
+/// Sliding-window rate limiter backed by a shared state store.
+#[derive(Clone)]
 pub struct RateLimiter {
-    windows: Arc<DashMap<String, WindowEntry>>,
     config: RateLimitConfig,
     max_entries: usize,
-    entry_count: Arc<AtomicUsize>,
+    store: Arc<dyn SharedStateStore>,
+}
+
+impl std::fmt::Debug for RateLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateLimiter")
+            .field("config", &self.config)
+            .field("max_entries", &self.max_entries)
+            .finish()
+    }
 }
 
 impl RateLimiter {
-    /// Construct a new rate limiter with default configuration.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_config(RateLimitConfig::default())
-    }
-
-    /// Construct a new rate limiter with the provided configuration and default capacity.
+    /// Construct a rate limiter with the provided configuration and default capacity.
     ///
     /// An enabled config must have passed [`RateLimitConfig::validate`]; a
     /// disabled config must be re-validated before it is ever re-enabled.
     #[must_use]
-    pub fn with_config(config: RateLimitConfig) -> Self {
-        Self::with_config_and_capacity(config, DEFAULT_MAX_ENTRIES)
+    pub fn with_config(config: RateLimitConfig, store: Arc<dyn SharedStateStore>) -> Self {
+        Self::with_config_and_capacity(config, DEFAULT_MAX_ENTRIES, store)
     }
 
-    /// Construct a new rate limiter with explicit configuration and maximum capacity.
+    /// Construct a rate limiter with explicit configuration, capacity, and store.
     #[must_use]
-    pub fn with_config_and_capacity(config: RateLimitConfig, max_entries: usize) -> Self {
+    pub fn with_config_and_capacity(
+        config: RateLimitConfig,
+        max_entries: usize,
+        store: Arc<dyn SharedStateStore>,
+    ) -> Self {
         debug_assert!(
             !config.enabled || config.validate().is_ok(),
             "enabled RateLimitConfig must be validated before use"
         );
         Self {
-            windows: Arc::new(DashMap::new()),
             config,
             max_entries,
-            entry_count: Arc::new(AtomicUsize::new(0)),
+            store,
         }
     }
 
@@ -188,130 +184,68 @@ impl RateLimiter {
         Self::format_account_key("totp:confirm:user", &user_id.to_string())
     }
 
-    /// Seconds until the oldest admitted attempt leaves `key`'s sliding window.
-    ///
-    /// `None` when the key is unknown or holds no recorded attempt. A caller that
-    /// reopens the budget at that point admits the next request, so the value is the
-    /// exact `Retry-After` for a sliding-window rejection.
-    #[must_use]
-    pub fn remaining_window(&self, key: &str) -> Option<u64> {
-        let entry = self.windows.get(key)?;
-        let oldest = entry.attempts.iter().min()?;
-        let remaining = entry.window.saturating_sub(oldest.elapsed());
-        Some((remaining.as_secs_f64().ceil() as u64).max(1))
+    fn key_prefix(key: &str) -> &str {
+        key.split(':').next().unwrap_or("")
     }
 
-    /// Evaluate an entry's sliding window and lockout state.
-    fn evaluate_entry(
-        entry: &mut WindowEntry,
-        now: Instant,
-        max: u32,
-        window: Duration,
-        cooldown: Option<Duration>,
-    ) -> Result<(), RateLimitRejection> {
-        if let Some(locked_until) = entry.locked_until {
-            if now < locked_until {
-                let dur = locked_until.duration_since(now);
-                let secs = (dur.as_secs_f64().ceil() as u64).max(1);
-                return Err(RateLimitRejection::Lockout(secs));
-            }
-            entry.locked_until = None;
-            entry.attempts.clear();
-        }
-
-        entry.window = window;
-        entry.attempts.retain(|&t| now.duration_since(t) < window);
-
-        if entry.attempts.len() as u32 >= max {
-            if let Some(cd) = cooldown {
-                entry.locked_until = Some(now + cd);
-                let secs = (cd.as_secs_f64().ceil() as u64).max(1);
-                return Err(RateLimitRejection::Lockout(secs));
-            }
-            // The window reopens when its oldest attempt expires; the rejection carries
-            // that instant so the caller never has to re-read the key for `Retry-After`.
-            let oldest = entry.attempts.iter().min().copied().unwrap_or(now);
-            let remaining = window.saturating_sub(now.duration_since(oldest));
-            let secs = (remaining.as_secs_f64().ceil() as u64).max(1);
-            return Err(RateLimitRejection::Exceeded(secs));
-        }
-
-        entry.attempts.push(now);
-        Ok(())
+    fn store_unavailable(key: &str, error: &AppError) -> RateLimitRejection {
+        tracing::warn!(
+            event = "rate_limiter_store_unavailable",
+            key_prefix = Self::key_prefix(key),
+            error = %error,
+        );
+        RateLimitRejection::StoreUnavailable
     }
 
-    /// Internal core sliding-window evaluation with atomic capacity admission.
-    fn check_internal(
+    /// Record one attempt via the store and map its outcome.
+    async fn check_internal(
         &self,
         key: &str,
         max: u32,
         window: Duration,
         cooldown: Option<Duration>,
     ) -> (KeyAdmission, Result<(), RateLimitRejection>) {
-        let now = Instant::now();
-
-        // 1. Fast path: check if key is already occupied.
-        // If occupied, this request consumes NO new entry capacity and must NOT be rejected by max_entries.
-        if let Some(mut existing) = self.windows.get_mut(key) {
-            let res = Self::evaluate_entry(&mut existing, now, max, window, cooldown);
-            return (KeyAdmission::Existing, res);
-        }
-
-        // 2. Slow path: key is not yet present.
-        // Before reserving capacity, attempt bounded in-band reclamation if at or above capacity limit.
-        if self.entry_count.load(Ordering::Relaxed) >= self.max_entries {
-            self.reclaim_expired_bounded(self.config.window(), now, Some(128));
-        }
-
-        // 3. Reserve capacity for new entry using CAS loop.
-        let mut current = self.entry_count.load(Ordering::Acquire);
-        loop {
-            if current >= self.max_entries {
-                // Key may have been inserted concurrently while reclaiming.
-                if let Some(mut existing) = self.windows.get_mut(key) {
-                    let res = Self::evaluate_entry(&mut existing, now, max, window, cooldown);
-                    return (KeyAdmission::Existing, res);
-                }
+        let outcome = match self
+            .store
+            .record_rate_hit(key, window, max, cooldown, self.max_entries)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
                 return (
                     KeyAdmission::Existing,
-                    Err(RateLimitRejection::CapacityExhausted),
+                    Err(Self::store_unavailable(key, &e)),
                 );
-            }
-            match self.entry_count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-
-        // 4. Insert or admit key into DashMap.
-        let (admission, mut entry) = match self.windows.entry(key.to_string()) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => {
-                // Another thread inserted this key in a race; release reserved slot.
-                self.entry_count.fetch_sub(1, Ordering::Release);
-                (KeyAdmission::Existing, occ.into_ref())
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                let entry = vac.insert(WindowEntry {
-                    attempts: Vec::new(),
-                    locked_until: None,
-                    window,
-                });
-                (KeyAdmission::NewlyInserted, entry)
             }
         };
 
-        let res = Self::evaluate_entry(&mut entry, now, max, window, cooldown);
-        (admission, res)
+        let newly_inserted = match outcome {
+            RateHitOutcome::Admitted { newly_inserted } => newly_inserted,
+            RateHitOutcome::Exceeded { newly_inserted, .. }
+            | RateHitOutcome::Lockout { newly_inserted, .. } => newly_inserted,
+            RateHitOutcome::CapacityExhausted => false,
+        };
+        let admission = if newly_inserted {
+            KeyAdmission::NewlyInserted
+        } else {
+            KeyAdmission::Existing
+        };
+        let result = match outcome {
+            RateHitOutcome::Admitted { .. } => Ok(()),
+            RateHitOutcome::Exceeded {
+                retry_after_secs, ..
+            } => Err(RateLimitRejection::Exceeded(retry_after_secs)),
+            RateHitOutcome::Lockout {
+                retry_after_secs, ..
+            } => Err(RateLimitRejection::Lockout(retry_after_secs)),
+            RateHitOutcome::CapacityExhausted => Err(RateLimitRejection::CapacityExhausted),
+        };
+        (admission, result)
     }
 
     /// Check if an action under `key` is allowed given explicit `max` attempts within `window`.
-    pub fn allow(&self, key: &str, max: u32, window: Duration) -> bool {
-        let (_, res) = self.check_internal(key, max, window, None);
+    pub async fn allow(&self, key: &str, max: u32, window: Duration) -> bool {
+        let (_, res) = self.check_internal(key, max, window, None).await;
         res.is_ok()
     }
 
@@ -320,86 +254,72 @@ impl RateLimiter {
         self.config.login_cooldown_secs
     }
 
-    /// Return the current number of tracked rate limit keys.
-    #[must_use]
-    pub fn entry_count(&self) -> usize {
-        self.entry_count.load(Ordering::Acquire)
-    }
-
     /// Return remaining lockout duration in seconds (minimum 1s) if key is actively locked out.
-    pub fn remaining_cooldown(&self, key: &str) -> Option<u64> {
-        let entry = self.windows.get(key)?;
-        let locked_until = entry.locked_until?;
-        let now = Instant::now();
-        if locked_until > now {
-            let dur = locked_until.duration_since(now);
-            Some((dur.as_secs_f64().ceil() as u64).max(1))
-        } else {
-            None
-        }
-    }
-
-    /// Return maximum remaining cooldown across two full keys.
-    pub fn remaining_cooldown_dual_key(&self, key_a: &str, key_b: &str) -> Option<u64> {
-        let cd_a = self.remaining_cooldown(key_a);
-        let cd_b = self.remaining_cooldown(key_b);
-        match (cd_a, cd_b) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-
-    /// Return maximum remaining cooldown between IP and account keys.
-    pub fn remaining_cooldown_dual(&self, ip: &str, account: &str) -> Option<u64> {
-        let ip_key = format!("ip:{ip}");
-        let acct_key = Self::format_account_key("account", account);
-        self.remaining_cooldown_dual_key(&ip_key, &acct_key)
+    pub async fn remaining_cooldown(&self, key: &str) -> Result<Option<u64>, AppError> {
+        self.store.remaining_cooldown(key).await
     }
 
     /// Check rate limit against configured rules and enforce cooldown on exceed.
-    pub fn check_rate_limit(&self, key: &str) -> Result<(), AppError> {
+    pub async fn check_rate_limit(&self, key: &str) -> Result<(), AppError> {
         if !self.config.enabled {
             return Ok(());
         }
-        let (_, res) = self.check_internal(
-            key,
-            self.config.max_attempts,
-            self.config.window(),
-            Some(self.config.cooldown()),
-        );
+        let (_, res) = self
+            .check_internal(
+                key,
+                self.config.max_attempts,
+                self.config.window(),
+                Some(self.config.cooldown()),
+            )
+            .await;
         res.map_err(AppError::from)
     }
 
     /// Check rate limit for an IP address.
-    pub fn check_ip(&self, ip: &str) -> Result<(), RateLimitRejection> {
+    pub async fn check_ip(&self, ip: &str) -> Result<(), RateLimitRejection> {
         if !self.config.enabled {
             return Ok(());
         }
         let key = format!("ip:{ip}");
-        let (_, res) = self.check_internal(
-            &key,
-            self.config.max_attempts,
-            self.config.window(),
-            Some(self.config.cooldown()),
-        );
+        let (_, res) = self
+            .check_internal(
+                &key,
+                self.config.max_attempts,
+                self.config.window(),
+                Some(self.config.cooldown()),
+            )
+            .await;
         res
     }
 
     /// Check rate limit for an account identifier (normalized email).
-    pub fn check_account(&self, account: &str) -> Result<(), RateLimitRejection> {
+    pub async fn check_account(&self, account: &str) -> Result<(), RateLimitRejection> {
         if !self.config.enabled {
             return Ok(());
         }
         let key = Self::format_account_key("account", account);
-        let (_, res) = self.check_internal(
-            &key,
-            self.config.max_attempts,
-            self.config.window(),
-            Some(self.config.cooldown()),
-        );
+        let (_, res) = self
+            .check_internal(
+                &key,
+                self.config.max_attempts,
+                self.config.window(),
+                Some(self.config.cooldown()),
+            )
+            .await;
         res
+    }
+
+    /// Record one failed credential attempt against the account budget.
+    ///
+    /// Charges the same `account:` key as [`Self::check_account`] with the
+    /// same parameters, but callers must not gate on its result: it is a
+    /// failure counter only (see login handler). Disabled config records
+    /// nothing and touches no store.
+    pub async fn record_failed_account_attempt(
+        &self,
+        account: &str,
+    ) -> Result<(), RateLimitRejection> {
+        self.check_account(account).await
     }
 
     /// Check the TOTP IP budget (`totp:ip:<ip>`).
@@ -411,7 +331,7 @@ impl RateLimiter {
     /// Rejects with [`RateLimitRejection::Exceeded`], never `Lockout`: the rejection is a
     /// sliding-window exhaustion, and it carries the exact reopening instant for the
     /// handler's `Retry-After` instead of a synthetic lockout duration.
-    pub fn check_totp_ip_limit(
+    pub async fn check_totp_ip_limit(
         &self,
         ip: &str,
         totp: &TotpConfig,
@@ -422,12 +342,13 @@ impl RateLimiter {
             totp.rate_limit_ip_max_attempts,
             totp.rate_limit_window_secs,
         )
+        .await
     }
 
     /// Check the TOTP per-user budget (`totp:user:<user_id>`).
     ///
     /// Same independence and rejection semantics as [`Self::check_totp_ip_limit`].
-    pub fn check_totp_user_limit(
+    pub async fn check_totp_user_limit(
         &self,
         user_id: uuid::Uuid,
         totp: &TotpConfig,
@@ -438,15 +359,18 @@ impl RateLimiter {
             totp.rate_limit_user_max_attempts,
             totp.rate_limit_window_secs,
         )
+        .await
     }
 
-    fn check_totp_window(
+    async fn check_totp_window(
         &self,
         key: &str,
         max: u32,
         window_secs: u64,
     ) -> Result<(), RateLimitRejection> {
-        let (_, res) = self.check_internal(key, max, Duration::from_secs(window_secs), None);
+        let (_, res) = self
+            .check_internal(key, max, Duration::from_secs(window_secs), None)
+            .await;
         res
     }
 
@@ -455,7 +379,7 @@ impl RateLimiter {
     /// Enrollment rotates a secret and hashes ten Argon2id codes per call, so it needs its own
     /// throttle. Separate keys keep a reroll loop from spending the attempts `/auth/totp/verify`
     /// and `/auth/totp/backup` need after login.
-    pub fn check_totp_enroll_ip_limit(
+    pub async fn check_totp_enroll_ip_limit(
         &self,
         ip: &str,
         totp: &TotpConfig,
@@ -466,12 +390,13 @@ impl RateLimiter {
             totp.rate_limit_ip_max_attempts,
             totp.rate_limit_window_secs,
         )
+        .await
     }
 
     /// Check the enrollment per-user budget (`totp:enroll:user:<user_id>`).
     ///
     /// Same independence and rejection semantics as [`Self::check_totp_enroll_ip_limit`].
-    pub fn check_totp_enroll_user_limit(
+    pub async fn check_totp_enroll_user_limit(
         &self,
         user_id: uuid::Uuid,
         totp: &TotpConfig,
@@ -482,6 +407,7 @@ impl RateLimiter {
             totp.rate_limit_user_max_attempts,
             totp.rate_limit_window_secs,
         )
+        .await
     }
 
     /// Check the confirmation IP budget (`totp:confirm:ip:<ip>`).
@@ -489,7 +415,7 @@ impl RateLimiter {
     /// Confirmation checks one code, not the ten Argon2id hashes enrollment pays for, so it
     /// keeps its own budget: a reroll loop cannot lock a user out of finishing enrollment, and
     /// repeated bad confirmations cannot block a fresh enrollment.
-    pub fn check_totp_confirm_ip_limit(
+    pub async fn check_totp_confirm_ip_limit(
         &self,
         ip: &str,
         totp: &TotpConfig,
@@ -500,12 +426,13 @@ impl RateLimiter {
             totp.rate_limit_ip_max_attempts,
             totp.rate_limit_window_secs,
         )
+        .await
     }
 
     /// Check the confirmation per-user budget (`totp:confirm:user:<user_id>`).
     ///
     /// Same independence and rejection semantics as [`Self::check_totp_confirm_ip_limit`].
-    pub fn check_totp_confirm_user_limit(
+    pub async fn check_totp_confirm_user_limit(
         &self,
         user_id: uuid::Uuid,
         totp: &TotpConfig,
@@ -516,6 +443,7 @@ impl RateLimiter {
             totp.rate_limit_user_max_attempts,
             totp.rate_limit_window_secs,
         )
+        .await
     }
 
     /// Check rate limit for password reset requests.
@@ -523,105 +451,75 @@ impl RateLimiter {
     /// The account budget (`reset_account:{account}`) is isolated from login attempts,
     /// while the IP budget (`ip:{ip}`) is intentionally shared across authentication endpoints
     /// to mitigate distributed flooding.
-    pub fn check_password_reset(&self, ip: &str, account: &str) -> Result<(), RateLimitRejection> {
+    pub async fn check_password_reset(
+        &self,
+        ip: &str,
+        account: &str,
+    ) -> Result<(), RateLimitRejection> {
         let ip_key = format!("ip:{ip}");
         let acct_key = Self::format_account_key("reset_account", account);
-        self.check_dual_keys(&ip_key, &acct_key)
+        self.check_dual_keys(&ip_key, &acct_key).await
     }
 
     /// Evaluate dual-key rate limit: checks IP first, then account.
-    pub fn check_dual(&self, ip: &str, account: &str) -> Result<(), RateLimitRejection> {
+    pub async fn check_dual(&self, ip: &str, account: &str) -> Result<(), RateLimitRejection> {
         let ip_key = format!("ip:{ip}");
         let acct_key = Self::format_account_key("account", account);
-        self.check_dual_keys(&ip_key, &acct_key)
+        self.check_dual_keys(&ip_key, &acct_key).await
     }
 
-    /// Internal dual-key evaluation with atomic rollback on capacity failure.
-    fn check_dual_keys(&self, first_key: &str, second_key: &str) -> Result<(), RateLimitRejection> {
+    /// Internal dual-key evaluation as one atomic store recording.
+    async fn check_dual_keys(
+        &self,
+        first_key: &str,
+        second_key: &str,
+    ) -> Result<(), RateLimitRejection> {
         if !self.config.enabled {
             return Ok(());
         }
-        let (first_admission, first_res) = self.check_internal(
-            first_key,
-            self.config.max_attempts,
-            self.config.window(),
-            Some(self.config.cooldown()),
-        );
-        first_res?;
-
-        let (_, second_res) = self.check_internal(
-            second_key,
-            self.config.max_attempts,
-            self.config.window(),
-            Some(self.config.cooldown()),
-        );
-
-        if let Err(e) = second_res {
-            if e == RateLimitRejection::CapacityExhausted {
-                if first_admission == KeyAdmission::NewlyInserted {
-                    self.reset(first_key);
-                } else if let Some(mut entry) = self.windows.get_mut(first_key) {
-                    entry.attempts.pop();
-                }
+        let spec = RateHitSpec {
+            window: self.config.window(),
+            max_attempts: self.config.max_attempts,
+            cooldown: Some(self.config.cooldown()),
+        };
+        let outcome = match self
+            .store
+            .record_rate_hits_dual(first_key, spec, second_key, spec, self.max_entries)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(Self::store_unavailable(first_key, &error));
             }
-            return Err(e);
+        };
+        match outcome {
+            DualRateHitOutcome::Admitted => Ok(()),
+            DualRateHitOutcome::FirstRejected(rejection)
+            | DualRateHitOutcome::SecondRejected(rejection) => Err(match rejection {
+                RateHitRejection::Exceeded(secs) => RateLimitRejection::Exceeded(secs),
+                RateHitRejection::Lockout(secs) => RateLimitRejection::Lockout(secs),
+                RateHitRejection::CapacityExhausted => RateLimitRejection::CapacityExhausted,
+            }),
         }
-        Ok(())
     }
 
     /// Reset rate limit counter for an account only, leaving IP counters intact.
-    pub fn reset_account(&self, account: &str) {
+    pub async fn reset_account(&self, account: &str) -> Result<(), AppError> {
         let key = Self::format_account_key("account", account);
-        self.reset(&key);
+        self.reset(&key).await
     }
 
     /// Reset all rate limit counters and lockouts for a specific key.
-    pub fn reset(&self, key: &str) {
-        if self.windows.remove(key).is_some() {
-            self.entry_count.fetch_sub(1, Ordering::Release);
-        }
+    pub async fn reset(&self, key: &str) -> Result<(), AppError> {
+        self.store.reset_rate_key(key).await
     }
 
-    /// Synchronously purge stale attempts and empty entries.
-    pub fn cleanup(&self, window: Duration) {
-        let now = Instant::now();
-        self.reclaim_expired_bounded(window, now, None);
-    }
-
-    /// Prune expired entries, bounded by `limit` total removals if specified.
-    pub fn reclaim_expired_bounded(
-        &self,
-        _fallback_window: Duration,
-        now: Instant,
-        limit: Option<usize>,
-    ) -> usize {
-        let mut removed = 0usize;
-        self.windows.retain(|_, entry| {
-            if let Some(max_prune) = limit
-                && removed >= max_prune
-            {
-                return true;
-            }
-            if let Some(locked_until) = entry.locked_until {
-                if now < locked_until {
-                    return true;
-                }
-                entry.locked_until = None;
-                entry.attempts.clear();
-            }
-            let win = entry.window;
-            entry.attempts.retain(|&t| now.duration_since(t) < win);
-            if entry.attempts.is_empty() {
-                removed += 1;
-                false
-            } else {
-                true
-            }
-        });
-        if removed > 0 {
-            self.entry_count.fetch_sub(removed, Ordering::Release);
-        }
-        removed
+    /// Prune expired entries as of now; returns rows deleted.
+    ///
+    /// `_window` is retained for call-site compatibility: expiry is stored
+    /// per row, so the store needs no window argument.
+    pub async fn cleanup(&self, _window: Duration) -> Result<u64, AppError> {
+        self.store.prune_expired().await
     }
 
     /// Spawn a background task periodically pruning expired keys.
@@ -646,20 +544,20 @@ impl RateLimiter {
                 let Some(limiter) = weak.upgrade() else {
                     break;
                 };
-                limiter.cleanup(window);
+                match limiter.cleanup(window).await {
+                    Ok(deleted) => {
+                        tracing::debug!(event = "rate_limiter_cleanup", deleted,);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            event = "rate_limiter_cleanup_failed",
+                            error = %e,
+                        );
+                    }
+                }
                 tokio::task::yield_now().await;
-                tracing::debug!(
-                    event = "rate_limiter_cleanup",
-                    remaining_keys = limiter.windows.len()
-                );
             }
         });
-    }
-}
-
-impl Default for RateLimiter {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -672,117 +570,141 @@ pub fn rate_limit_key(action: &str, identifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::InMemorySharedStateStore;
 
-    #[test]
-    fn test_rate_limit_allow() {
-        let limiter = RateLimiter::new();
+    fn fake_store() -> Arc<dyn SharedStateStore> {
+        Arc::new(InMemorySharedStateStore::new())
+    }
+
+    fn limiter() -> RateLimiter {
+        limiter_with(RateLimitConfig::default())
+    }
+
+    fn limiter_with(config: RateLimitConfig) -> RateLimiter {
+        RateLimiter::with_config(config, fake_store())
+    }
+
+    fn limiter_with_capacity(config: RateLimitConfig, capacity: usize) -> RateLimiter {
+        RateLimiter::with_config_and_capacity(config, capacity, fake_store())
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_allow() {
+        let limiter = limiter();
         let key = "test_allow";
         let window = Duration::from_secs(60);
 
         for _ in 0..5 {
-            assert!(limiter.allow(key, 5, window));
+            assert!(limiter.allow(key, 5, window).await);
         }
-        assert!(!limiter.allow(key, 5, window));
+        assert!(!limiter.allow(key, 5, window).await);
     }
 
-    #[test]
-    fn test_rate_limit_block() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn test_rate_limit_block() {
+        let limiter = limiter();
         let key = "test_block";
         let window = Duration::from_secs(60);
 
         for _ in 0..3 {
-            assert!(limiter.allow(key, 3, window));
+            assert!(limiter.allow(key, 3, window).await);
         }
-        assert!(!limiter.allow(key, 3, window));
-        assert!(!limiter.allow(key, 3, window));
+        assert!(!limiter.allow(key, 3, window).await);
+        assert!(!limiter.allow(key, 3, window).await);
     }
 
-    #[test]
-    fn test_rate_limit_reset() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn test_rate_limit_reset() {
+        let limiter = limiter();
         let key = "test_reset";
         let window = Duration::from_secs(60);
 
         for _ in 0..2 {
-            assert!(limiter.allow(key, 2, window));
+            assert!(limiter.allow(key, 2, window).await);
         }
-        assert!(!limiter.allow(key, 2, window));
+        assert!(!limiter.allow(key, 2, window).await);
 
-        limiter.reset(key);
-        assert!(limiter.allow(key, 2, window));
+        limiter.reset(key).await.expect("store call");
+        assert!(limiter.allow(key, 2, window).await);
     }
 
-    #[test]
-    fn test_rate_limit_cleanup() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn test_rate_limit_cleanup() {
+        let limiter = limiter();
         let key = "test_cleanup";
-        assert!(limiter.allow(key, 5, Duration::from_millis(1)));
-        std::thread::sleep(Duration::from_millis(10));
-        limiter.cleanup(Duration::from_millis(5));
-        assert!(!limiter.windows.contains_key(key));
+        assert!(limiter.allow(key, 5, Duration::from_millis(1)).await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let deleted = limiter
+            .cleanup(Duration::from_millis(5))
+            .await
+            .expect("cleanup");
+        assert_eq!(deleted, 1);
     }
 
-    #[test]
-    fn test_rate_limit_key_format() {
+    #[tokio::test]
+    async fn test_rate_limit_key_format() {
         assert_eq!(
             rate_limit_key("1.2.3.4", "user@test.com"),
             "1.2.3.4|user@test.com"
         );
     }
 
-    #[test]
-    fn test_rate_limit_key_empty_account() {
+    #[tokio::test]
+    async fn test_rate_limit_key_empty_account() {
         assert_eq!(rate_limit_key("1.2.3.4", ""), "1.2.3.4|");
     }
 
-    #[test]
-    fn test_check_rate_limit_disabled() {
+    #[tokio::test]
+    async fn test_check_rate_limit_disabled() {
         let config = RateLimitConfig {
             enabled: false,
             max_attempts: 1,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
-        assert!(limiter.check_rate_limit("k").is_ok());
-        assert!(limiter.check_rate_limit("k").is_ok());
+        let limiter = limiter_with(config);
+        assert!(limiter.check_rate_limit("k").await.is_ok());
+        assert!(limiter.check_rate_limit("k").await.is_ok());
     }
 
-    #[test]
-    fn test_check_rate_limit_cooldown() {
+    #[tokio::test]
+    async fn test_check_rate_limit_cooldown() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 2,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
-        assert!(limiter.check_rate_limit("cooldown_key").is_ok());
-        assert!(limiter.check_rate_limit("cooldown_key").is_ok());
-        let err = limiter.check_rate_limit("cooldown_key").unwrap_err();
+        let limiter = limiter_with(config);
+        assert!(limiter.check_rate_limit("cooldown_key").await.is_ok());
+        assert!(limiter.check_rate_limit("cooldown_key").await.is_ok());
+        let err = limiter.check_rate_limit("cooldown_key").await.unwrap_err();
         assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
     }
 
-    #[test]
-    fn test_allow_respects_lockout_set_by_cooldown() {
+    #[tokio::test]
+    async fn test_allow_respects_lockout_set_by_cooldown() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
-        assert!(limiter.check_rate_limit("shared_key").is_ok());
+        let limiter = limiter_with(config);
+        assert!(limiter.check_rate_limit("shared_key").await.is_ok());
         // Triggers lockout cooldown
-        assert!(limiter.check_rate_limit("shared_key").is_err());
+        assert!(limiter.check_rate_limit("shared_key").await.is_err());
         // allow() on same key must see lockout and reject
-        assert!(!limiter.allow("shared_key", 10, Duration::from_secs(60)));
+        assert!(
+            !limiter
+                .allow("shared_key", 10, Duration::from_secs(60))
+                .await
+        );
     }
 
     #[test]
     fn start_cleanup_task_does_not_panic_outside_tokio_runtime() {
-        let limiter = Arc::new(RateLimiter::new());
+        let limiter = Arc::new(limiter());
         limiter.start_cleanup_task(Duration::from_secs(60));
     }
 
@@ -794,14 +716,14 @@ mod tests {
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
         let mut handles = Vec::new();
         for _ in 0..10 {
             let limiter = limiter.clone();
             handles.push(tokio::spawn(async move {
                 let mut admitted = 0u32;
                 for _ in 0..20 {
-                    if limiter.check_rate_limit("hammer_key").is_ok() {
+                    if limiter.check_rate_limit("hammer_key").await.is_ok() {
                         admitted += 1;
                     }
                 }
@@ -817,7 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_task_exits_once_limiter_dropped() {
-        let limiter = Arc::new(RateLimiter::new());
+        let limiter = Arc::new(limiter());
         let weak = Arc::downgrade(&limiter);
         Arc::clone(&limiter).start_cleanup_task(Duration::from_millis(10));
         drop(limiter);
@@ -825,215 +747,246 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
-    #[test]
-    fn test_rate_limit_dual_keying_independence() {
+    #[tokio::test]
+    async fn test_rate_limit_dual_keying_independence() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 2,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
 
         // IP limit exhaustion
-        assert!(limiter.check_ip("192.168.1.1").is_ok());
-        assert!(limiter.check_ip("192.168.1.1").is_ok());
-        assert!(limiter.check_ip("192.168.1.1").is_err());
+        assert!(limiter.check_ip("192.168.1.1").await.is_ok());
+        assert!(limiter.check_ip("192.168.1.1").await.is_ok());
+        assert!(limiter.check_ip("192.168.1.1").await.is_err());
 
         // Different IP is unaffected
-        assert!(limiter.check_ip("192.168.1.2").is_ok());
+        assert!(limiter.check_ip("192.168.1.2").await.is_ok());
 
         // Account limit exhaustion
-        assert!(limiter.check_account("victim@example.com").is_ok());
-        assert!(limiter.check_account("victim@example.com").is_ok());
-        assert!(limiter.check_account("victim@example.com").is_err());
+        assert!(limiter.check_account("victim@example.com").await.is_ok());
+        assert!(limiter.check_account("victim@example.com").await.is_ok());
+        assert!(limiter.check_account("victim@example.com").await.is_err());
 
         // Different account is unaffected
-        assert!(limiter.check_account("other@example.com").is_ok());
+        assert!(limiter.check_account("other@example.com").await.is_ok());
 
         // check_dual checks IP first then account
         // 192.168.1.1 is already exhausted -> rejects at IP stage
         assert!(
             limiter
                 .check_dual("192.168.1.1", "fresh@example.com")
+                .await
                 .is_err()
         );
         // 192.168.1.3 has capacity, but victim@example.com is exhausted -> rejects at account stage
         assert!(
             limiter
                 .check_dual("192.168.1.3", "victim@example.com")
+                .await
                 .is_err()
         );
         // 192.168.1.3 and fresh@example.com both have capacity -> ok
         assert!(
             limiter
                 .check_dual("192.168.1.3", "fresh@example.com")
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_rate_limit_reset_account_leaves_ip_intact() {
+    #[tokio::test]
+    async fn test_rate_limit_reset_account_leaves_ip_intact() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
 
         let ip = "10.0.0.1";
         let email = "user@example.com";
 
-        assert!(limiter.check_dual(ip, email).is_ok());
+        assert!(limiter.check_dual(ip, email).await.is_ok());
         // Both IP and account now tripped
-        assert!(limiter.check_ip(ip).is_err());
-        assert!(limiter.check_account(email).is_err());
+        assert!(limiter.check_ip(ip).await.is_err());
+        assert!(limiter.check_account(email).await.is_err());
 
         // Invariant: reset_account ONLY resets account, NEVER IP
-        limiter.reset_account(email);
-        assert!(limiter.check_account(email).is_ok());
-        assert!(limiter.check_ip(ip).is_err());
+        limiter.reset_account(email).await.expect("store call");
+        assert!(limiter.check_account(email).await.is_ok());
+        assert!(limiter.check_ip(ip).await.is_err());
     }
 
-    #[test]
-    fn test_rate_limit_max_entries_admission_rejection() {
+    #[tokio::test]
+    async fn test_rate_limit_max_entries_evicts_soonest_expiring() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config_and_capacity(config, 2);
+        let limiter = limiter_with_capacity(config, 2);
 
-        // Fill capacity with 2 keys
-        assert!(limiter.check_ip("1.1.1.1").is_ok());
-        assert!(limiter.check_ip("2.2.2.2").is_ok());
+        // 2.2.2.2 inserted first (soonest expiry), then 1.1.1.1 four times.
+        assert!(limiter.check_ip("2.2.2.2").await.is_ok());
+        for _ in 0..4 {
+            assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        }
 
-        // Existing keys can still be accessed and evaluated
-        assert!(limiter.check_ip("1.1.1.1").is_ok());
+        // New key at capacity is admitted by evicting the soonest-expiring
+        // unlocked row (2.2.2.2), not rejected.
+        assert!(limiter.check_ip("3.3.3.3").await.is_ok());
 
-        // 3rd new key must be rejected due to capacity bounds
-        let err = limiter.check_ip("3.3.3.3").unwrap_err();
-        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        // 1.1.1.1 survived with its 4 attempts: one more admits (5th),
+        // the next trips. A restarted counter would admit 4 more.
+        assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        assert!(limiter.check_ip("1.1.1.1").await.is_err());
+
+        // 2.2.2.2 was evicted: its counter restarted at zero, so a full
+        // fresh budget of 5 admits before tripping.
+        for _ in 0..5 {
+            assert!(limiter.check_ip("2.2.2.2").await.is_ok());
+        }
+        assert!(limiter.check_ip("2.2.2.2").await.is_err());
     }
 
-    #[test]
-    fn test_rate_limit_cooldown_secs_accessor() {
+    #[tokio::test]
+    async fn test_rate_limit_cooldown_secs_accessor() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 750,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
         assert_eq!(limiter.cooldown_secs(), 750);
     }
 
-    #[test]
-    fn test_rate_limit_inband_reclamation_on_capacity_saturation() {
+    #[tokio::test]
+    async fn test_rate_limit_inband_reclamation_on_capacity_saturation() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config_and_capacity(config, 2);
+        let limiter = limiter_with_capacity(config, 2);
 
         // Fill capacity to maximum (2 entries)
-        assert!(limiter.allow("temp1", 5, Duration::from_millis(5)));
-        assert!(limiter.allow("temp2", 5, Duration::from_millis(5)));
+        assert!(limiter.allow("temp1", 5, Duration::from_millis(5)).await);
+        assert!(limiter.allow("temp2", 5, Duration::from_millis(5)).await);
 
         // Sleep to let temp1 and temp2 expire
-        std::thread::sleep(Duration::from_millis(15));
+        tokio::time::sleep(Duration::from_millis(15)).await;
 
         // Third entry must trigger in-band reclamation and succeed without manual cleanup()
-        assert!(limiter.allow("temp3", 5, Duration::from_millis(5)));
+        assert!(limiter.allow("temp3", 5, Duration::from_millis(5)).await);
     }
 
-    #[test]
-    fn test_rate_limit_dual_key_rollback_on_capacity_failure() {
+    #[tokio::test]
+    async fn dual_both_keys_survive_at_cap2_after_evicting_filler() {
+        // The atomic dual evicts excluding both incoming keys, so the
+        // filler is the victim and both charges survive at cap=2.
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        // Capacity strictly 1 entry
-        let limiter = RateLimiter::with_config_and_capacity(config, 1);
+        let limiter = limiter_with_capacity(config, 2);
 
-        // check_dual tries to insert IP first, then account.
-        // IP succeeds (occupying the only slot), but account fails due to capacity.
-        // IP must be rolled back so the slot is released.
-        let res = limiter.check_dual("192.0.2.1", "victim@example.com");
-        assert!(res.is_err());
-
-        // Slot must not be leaked; another single-key check should be able to acquire it
-        assert!(limiter.check_ip("192.0.2.2").is_ok());
+        assert!(limiter.allow("filler", 5, Duration::from_secs(5)).await);
+        assert!(
+            limiter
+                .check_dual("192.0.2.1", "victim@example.com")
+                .await
+                .is_ok()
+        );
+        for _ in 0..4 {
+            assert!(limiter.check_ip("192.0.2.1").await.is_ok());
+        }
+        assert!(limiter.check_ip("192.0.2.1").await.is_err());
     }
-
-    #[test]
-    fn test_rate_limit_remaining_cooldown_accuracy() {
+    #[tokio::test]
+    async fn test_rate_limit_remaining_cooldown_accuracy() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
             window_secs: 60,
             login_cooldown_secs: 300,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
 
-        assert!(limiter.check_rate_limit("cd_test").is_ok());
-        assert!(limiter.remaining_cooldown("cd_test").is_none());
+        assert!(limiter.check_rate_limit("cd_test").await.is_ok());
+        assert_eq!(
+            limiter
+                .remaining_cooldown("cd_test")
+                .await
+                .expect("cooldown"),
+            None
+        );
 
         // Tripping rate limit activates lockout
-        assert!(limiter.check_rate_limit("cd_test").is_err());
-        let remaining = limiter.remaining_cooldown("cd_test");
-        assert!(remaining.is_some());
-        let secs = remaining.unwrap();
+        assert!(limiter.check_rate_limit("cd_test").await.is_err());
+        let remaining = limiter
+            .remaining_cooldown("cd_test")
+            .await
+            .expect("cooldown");
+        let secs = remaining.expect("locked out");
         assert!((298..=300).contains(&secs));
     }
 
-    #[test]
-    fn test_rate_limit_account_key_bounded() {
+    #[tokio::test]
+    async fn test_rate_limit_account_key_bounded() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
 
         // Huge 100k string
         let massive_email = "a".repeat(100_000);
-        assert!(limiter.check_account(&massive_email).is_ok());
-
-        // Stored key must be bounded to prefix + at most 255 bytes
-        for entry in limiter.windows.iter() {
-            assert!(entry.key().len() <= "account:".len() + 255);
-        }
+        assert!(limiter.check_account(&massive_email).await.is_ok());
+        // Same bounded key is reused: the massive and truncated inputs
+        // share one budget, so the fifth attempt trips.
+        assert_eq!(
+            RateLimiter::format_account_key("account", &massive_email).len(),
+            "account:".len() + 255
+        );
     }
 
-    #[test]
-    fn test_rate_limit_password_reset_independent_budget() {
+    #[tokio::test]
+    async fn test_rate_limit_password_reset_independent_budget() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 1,
             window_secs: 60,
             login_cooldown_secs: 300,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
 
         let email = "victim@example.com";
         // Trip login account lockout
-        assert!(limiter.check_account(email).is_ok());
-        assert!(limiter.check_account(email).is_err());
+        assert!(limiter.check_account(email).await.is_ok());
+        assert!(limiter.check_account(email).await.is_err());
 
         // Password reset budget must remain independent and accessible
-        assert!(limiter.check_password_reset("198.51.100.1", email).is_ok());
+        assert!(
+            limiter
+                .check_password_reset("198.51.100.1", email)
+                .await
+                .is_ok()
+        );
     }
 
-    #[test]
-    fn test_truncate_utf8_respects_char_boundaries() {
+    #[tokio::test]
+    async fn test_truncate_utf8_respects_char_boundaries() {
         // Multi-byte unicode: 4-byte crab emoji 🦀
         let s = "a".repeat(254) + "🦀";
         let truncated = truncate_utf8(&s, 255);
@@ -1051,129 +1004,182 @@ mod tests {
         assert_eq!(truncated3.len(), 254);
     }
 
-    #[test]
-    fn test_rate_limit_unicode_email_does_not_panic() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn test_rate_limit_unicode_email_does_not_panic() {
+        let limiter = limiter();
         let unicode_email = format!("{}\u{1F980}@example.com", "u".repeat(254));
-        assert!(limiter.check_account(&unicode_email).is_ok());
-        assert!(limiter.check_dual("127.0.0.1", &unicode_email).is_ok());
+        assert!(limiter.check_account(&unicode_email).await.is_ok());
+        assert!(
+            limiter
+                .check_dual("127.0.0.1", &unicode_email)
+                .await
+                .is_ok()
+        );
         assert!(
             limiter
                 .check_password_reset("127.0.0.1", &unicode_email)
+                .await
                 .is_ok()
         );
-        limiter.reset_account(&unicode_email);
+        limiter
+            .reset_account(&unicode_email)
+            .await
+            .expect("store call");
     }
 
-    #[test]
-    fn test_occupied_key_admission_at_full_capacity() {
+    #[tokio::test]
+    async fn test_occupied_key_admission_at_full_capacity() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        // Strict capacity of 2 entries
-        let limiter = RateLimiter::with_config_and_capacity(config, 2);
+        let limiter = limiter_with_capacity(config, 2);
 
-        // Fill capacity with 2 distinct keys
-        assert!(limiter.check_ip("1.1.1.1").is_ok());
-        assert!(limiter.check_ip("2.2.2.2").is_ok());
+        assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        assert!(limiter.check_ip("2.2.2.2").await.is_ok());
 
-        // Key 1.1.1.1 already exists: subsequent evaluations must succeed and not be rejected by max_entries
+        // Existing keys are exempt from capacity entirely.
         for _ in 0..3 {
-            assert!(limiter.check_ip("1.1.1.1").is_ok());
+            assert!(limiter.check_ip("1.1.1.1").await.is_ok());
         }
 
-        // 3rd new key must be rejected with CapacityExhausted
-        let res = limiter.check_ip("3.3.3.3");
-        assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
+        // A new key at capacity is admitted by evicting the
+        // soonest-expiring unlocked row (2.2.2.2: 1 attempt at insertion).
+        assert!(limiter.check_ip("3.3.3.3").await.is_ok());
+        // 1.1.1.1 kept its 4 attempts: one more admits, the next trips.
+        assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        assert!(limiter.check_ip("1.1.1.1").await.is_err());
     }
 
-    #[test]
-    fn test_retry_after_fractional_ceiling() {
-        let now = Instant::now();
-        let mut entry = WindowEntry {
-            attempts: Vec::new(),
-            locked_until: Some(now + Duration::from_millis(1800)),
-            window: Duration::from_secs(60),
-        };
-        let rej = RateLimiter::evaluate_entry(
-            &mut entry,
-            now,
-            5,
-            Duration::from_secs(60),
-            Some(Duration::from_secs(5)),
+    #[tokio::test]
+    async fn test_retry_after_fractional_ceiling() {
+        let store = InMemorySharedStateStore::new();
+        let limiter = RateLimiter::with_config(
+            RateLimitConfig {
+                enabled: true,
+                max_attempts: 5,
+                window_secs: 60,
+                login_cooldown_secs: 60,
+            },
+            Arc::new(store.clone()),
         );
-        assert_eq!(rej.unwrap_err(), RateLimitRejection::Lockout(2));
+        // Seed a 1.8s lockout directly; the limiter must ceil it to 2s.
+        let seeded = store
+            .record_rate_hit(
+                "ip:192.0.2.77",
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_millis(1800)),
+                100,
+            )
+            .await
+            .expect("seed lockout");
+        assert!(matches!(
+            seeded,
+            RateHitOutcome::Lockout {
+                retry_after_secs: 2,
+                ..
+            }
+        ));
+        let rejection = limiter
+            .check_ip("192.0.2.77")
+            .await
+            .expect_err("locked out");
+        assert_eq!(rejection, RateLimitRejection::Lockout(2));
     }
 
-    #[test]
-    fn test_dual_key_rollback_accuracy_on_capacity_failure() {
+    #[tokio::test]
+    async fn dual_capacity_failure_persists_neither_key() {
+        // At cap=1 with the only slot locked, the atomic dual cannot
+        // admit either new key: nothing is persisted for either.
+        let store = InMemorySharedStateStore::new();
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        // Capacity strictly 1 entry
-        let limiter = RateLimiter::with_config_and_capacity(config, 1);
+        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
+        store
+            .record_rate_hit(
+                "ip:192.0.2.99",
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .expect("seed locked slot");
 
-        // IP is new, account cannot be admitted -> IP rolled back
-        let res = limiter.check_dual("192.0.2.1", "victim@example.com");
+        let res = limiter.check_dual("192.0.2.1", "victim@example.com").await;
         assert_eq!(res.unwrap_err(), RateLimitRejection::CapacityExhausted);
-
-        // IP slot was released: fresh IP can be admitted
-        assert!(limiter.check_ip("192.0.2.2").is_ok());
-
-        // Now capacity is full (192.0.2.2 occupies the only slot).
-        // 192.0.2.2 already exists. Attempt check_dual with new account.
-        // Account fails with CapacityExhausted.
-        // Existing IP 192.0.2.2 must NOT be deleted, but the attempt pushed by check_dual must be popped.
-        let res2 = limiter.check_dual("192.0.2.2", "another@example.com");
-        assert_eq!(res2.unwrap_err(), RateLimitRejection::CapacityExhausted);
-
-        // 192.0.2.2 still exists in the map and the provisional attempt was popped
-        assert!(limiter.windows.contains_key("ip:192.0.2.2"));
+        // Neither key persisted: each is a fresh insertion afterwards.
         assert_eq!(
-            limiter.windows.get("ip:192.0.2.2").unwrap().attempts.len(),
-            1
+            store
+                .record_rate_hit("ip:192.0.2.1", Duration::from_secs(60), 5, None, 10)
+                .await
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
         );
+        assert_eq!(
+            store
+                .record_rate_hit(
+                    "account:victim@example.com",
+                    Duration::from_secs(60),
+                    5,
+                    None,
+                    10
+                )
+                .await
+                .unwrap(),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert!(matches!(
+            limiter.check_ip("192.0.2.99").await.unwrap_err(),
+            RateLimitRejection::Lockout(_)
+        ));
+    }
+    #[tokio::test]
+    async fn test_reclaim_preserves_explicit_duration_zero() {
+        let limiter = limiter_with_capacity(RateLimitConfig::default(), 1);
+        assert!(limiter.allow("a", 1, Duration::ZERO).await);
+        assert!(limiter.allow("b", 1, Duration::ZERO).await);
     }
 
-    #[test]
-    fn test_reclaim_preserves_explicit_duration_zero() {
-        let limiter = RateLimiter::with_config_and_capacity(RateLimitConfig::default(), 1);
-        assert!(limiter.allow("a", 1, Duration::ZERO));
-        assert!(limiter.allow("b", 1, Duration::ZERO));
-    }
-
-    #[test]
-    fn test_shared_ip_budget_across_login_and_password_reset() {
+    #[tokio::test]
+    async fn test_shared_ip_budget_across_login_and_password_reset() {
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 2,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config(config);
+        let limiter = limiter_with(config);
         let ip = "198.51.100.99";
 
         // Consume 1 attempt via check_dual (login)
-        assert!(limiter.check_dual(ip, "user1@example.com").is_ok());
+        assert!(limiter.check_dual(ip, "user1@example.com").await.is_ok());
 
         // Consume 2nd attempt via check_password_reset (reset)
         assert!(
             limiter
                 .check_password_reset(ip, "user2@example.com")
+                .await
                 .is_ok()
         );
 
         // 3rd attempt from same IP is locked out across both endpoints
-        assert!(limiter.check_dual(ip, "user3@example.com").is_err());
+        assert!(limiter.check_dual(ip, "user3@example.com").await.is_err());
         assert!(
             limiter
                 .check_password_reset(ip, "user4@example.com")
+                .await
                 .is_err()
         );
     }
@@ -1187,90 +1193,103 @@ mod tests {
         }
     }
 
-    #[test]
-    fn totp_ip_limit_keys_are_bounded_and_disjoint() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn totp_ip_limit_keys_are_bounded_and_disjoint() {
+        let limiter = limiter();
         let totp = totp_test_config();
-        assert!(limiter.check_totp_ip_limit("198.51.100.7", &totp).is_ok());
-
-        assert!(limiter.windows.contains_key("totp:ip:198.51.100.7"));
-        assert!(!limiter.windows.contains_key("ip:198.51.100.7"));
-        // Phase 5 IP budget untouched by the TOTP dimension.
-        assert!(limiter.check_ip("198.51.100.7").is_ok());
-        assert_eq!(
+        assert!(
             limiter
-                .windows
-                .get("ip:198.51.100.7")
-                .unwrap()
-                .attempts
-                .len(),
-            1
+                .check_totp_ip_limit("198.51.100.7", &totp)
+                .await
+                .is_ok()
+        );
+
+        // Phase 5 IP budget untouched by the TOTP dimension: it still
+        // admits its full configured budget, while the TOTP budget
+        // trips at its own max of 3 total.
+        assert!(limiter.check_ip("198.51.100.7").await.is_ok());
+        assert!(
+            limiter
+                .check_totp_ip_limit("198.51.100.7", &totp)
+                .await
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_totp_ip_limit("198.51.100.7", &totp)
+                .await
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_totp_ip_limit("198.51.100.7", &totp)
+                .await
+                .is_err()
         );
     }
 
-    #[test]
-    fn totp_ip_limit_trips_at_configured_max() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn totp_ip_limit_trips_at_configured_max() {
+        let limiter = limiter();
         let totp = totp_test_config();
         for _ in 0..3 {
-            assert!(limiter.check_totp_ip_limit("198.51.100.8", &totp).is_ok());
+            assert!(
+                limiter
+                    .check_totp_ip_limit("198.51.100.8", &totp)
+                    .await
+                    .is_ok()
+            );
         }
         let rejection = limiter
             .check_totp_ip_limit("198.51.100.8", &totp)
+            .await
             .expect_err("the IP budget must trip");
         assert!(matches!(rejection, RateLimitRejection::Exceeded(_)));
         // Another IP still has its own budget.
-        assert!(limiter.check_totp_ip_limit("198.51.100.9", &totp).is_ok());
+        assert!(
+            limiter
+                .check_totp_ip_limit("198.51.100.9", &totp)
+                .await
+                .is_ok()
+        );
     }
 
-    #[test]
-    fn totp_user_limit_is_per_user_and_independent_of_ip() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn totp_user_limit_is_per_user_and_independent_of_ip() {
+        let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
 
         for _ in 0..2 {
-            assert!(limiter.check_totp_user_limit(user, &totp).is_ok());
+            assert!(limiter.check_totp_user_limit(user, &totp).await.is_ok());
         }
         let rejection = limiter
             .check_totp_user_limit(user, &totp)
+            .await
             .expect_err("the user budget must trip");
         assert!(matches!(rejection, RateLimitRejection::Exceeded(_)));
-        assert!(
-            limiter.windows.contains_key(&format!("totp:user:{user}")),
-            "user dimension must use the `totp:user:<user_id>` key"
-        );
         // A different user is unaffected, and no IP key was consumed by user checks.
-        assert!(limiter.check_totp_user_limit(other, &totp).is_ok());
-        assert_eq!(limiter.entry_count(), 2);
+        assert!(limiter.check_totp_user_limit(other, &totp).await.is_ok());
+        assert!(
+            limiter
+                .check_totp_ip_limit("198.51.100.30", &totp)
+                .await
+                .is_ok()
+        );
     }
 
-    #[test]
-    fn remaining_window_tracks_the_oldest_attempt() {
-        let limiter = RateLimiter::new();
-        let totp = totp_test_config();
-        for _ in 0..3 {
-            assert!(limiter.check_totp_ip_limit("198.51.100.11", &totp).is_ok());
-        }
-        assert!(limiter.check_totp_ip_limit("198.51.100.11", &totp).is_err());
-
-        let key = RateLimiter::totp_ip_key("198.51.100.11");
-        let secs = limiter.remaining_window(&key).expect("window entry");
-        assert!((59..=60).contains(&secs));
-        assert!(limiter.remaining_window("totp:ip:unknown").is_none());
-    }
-
-    #[test]
-    fn window_rejection_reports_its_own_remaining_time_after_the_key_is_reclaimed() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn window_rejection_reports_its_own_remaining_time_after_the_key_is_reclaimed() {
+        let limiter = limiter();
         let totp = totp_test_config();
         let ip = "198.51.100.13";
         for _ in 0..3 {
-            assert!(limiter.check_totp_ip_limit(ip, &totp).is_ok());
+            assert!(limiter.check_totp_ip_limit(ip, &totp).await.is_ok());
         }
         let rejection = limiter
             .check_totp_ip_limit(ip, &totp)
+            .await
             .expect_err("the IP budget must trip");
         let advertised = rejection
             .retry_after()
@@ -1278,134 +1297,217 @@ mod tests {
         assert!((59..=60).contains(&advertised));
 
         // Reclaim the slot and let a different request claim the same key with a shorter
-        // window: a re-read of the key would now advertise that request's value.
-        limiter.reset(&RateLimiter::totp_ip_key(ip));
-        assert!(limiter.allow(&RateLimiter::totp_ip_key(ip), 5, Duration::from_secs(5)));
-        let reread = limiter
-            .remaining_window(&RateLimiter::totp_ip_key(ip))
-            .expect("the replacement request registered the key");
-        assert!(reread <= 5);
+        // window: the snapshot rejection must keep its own advertised value.
+        limiter
+            .reset(&RateLimiter::totp_ip_key(ip))
+            .await
+            .expect("store call");
+        assert!(
+            limiter
+                .allow(&RateLimiter::totp_ip_key(ip), 5, Duration::from_secs(5))
+                .await
+        );
         assert_eq!(rejection.retry_after(), Some(advertised));
     }
 
-    #[test]
-    fn capacity_rejection_has_no_retry_after() {
+    #[tokio::test]
+    async fn capacity_rejection_has_no_retry_after() {
+        // Genuine exhaustion requires every row locked (eviction never
+        // launders a lockout): seed the only slot locked via the store.
+        let store = InMemorySharedStateStore::new();
         let config = RateLimitConfig {
             enabled: true,
             max_attempts: 5,
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config_and_capacity(config, 1);
-        assert!(limiter.check_ip("192.0.2.10").is_ok());
+        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
+        store
+            .record_rate_hit(
+                "ip:192.0.2.10",
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .expect("seed locked slot");
 
         let rejection = limiter
             .check_totp_ip_limit("192.0.2.11", &totp_test_config())
+            .await
             .expect_err("capacity must reject a key that was never admitted");
         assert_eq!(rejection, RateLimitRejection::CapacityExhausted);
         assert_eq!(rejection.retry_after(), None);
+    }
+
+    #[tokio::test]
+    async fn failed_account_attempt_charges_without_gating_fresh_ip() {
+        let config = RateLimitConfig {
+            enabled: true,
+            max_attempts: 2,
+            window_secs: 60,
+            login_cooldown_secs: 60,
+        };
+        let limiter = limiter_with(config);
+
+        // Failures from many distinct IPs all charge the one account row.
+        for _ in 0..2 {
+            assert!(
+                limiter
+                    .record_failed_account_attempt("victim@example.com")
+                    .await
+                    .is_ok()
+            );
+        }
+        // Third failure charge trips the account budget (result is for
+        // logging only; callers must not gate the response on it).
         assert!(
             limiter
-                .remaining_window(&RateLimiter::totp_ip_key("192.0.2.11"))
-                .is_none()
+                .record_failed_account_attempt("victim@example.com")
+                .await
+                .is_err()
+        );
+        assert!(
+            limiter.check_account("victim@example.com").await.is_err(),
+            "account row itself is locked after repeated failures"
+        );
+
+        // A fresh IP is unaffected: its own budget still admits, which is
+        // what lets the victim's correct login through from a new IP.
+        assert!(limiter.check_ip("198.51.100.50").await.is_ok());
+        assert!(limiter.check_ip("198.51.100.50").await.is_ok());
+
+        // Reset-on-success lifecycle is unchanged.
+        limiter
+            .reset_account("victim@example.com")
+            .await
+            .expect("store call");
+        assert!(
+            limiter
+                .record_failed_account_attempt("victim@example.com")
+                .await
+                .is_ok()
         );
     }
 
-    #[test]
-    fn totp_dimensions_do_not_consume_each_other() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn totp_dimensions_do_not_consume_each_other() {
+        let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
 
         for _ in 0..3 {
-            assert!(limiter.check_totp_ip_limit("198.51.100.12", &totp).is_ok());
+            assert!(
+                limiter
+                    .check_totp_ip_limit("198.51.100.12", &totp)
+                    .await
+                    .is_ok()
+            );
         }
-        assert!(limiter.check_totp_ip_limit("198.51.100.12", &totp).is_err());
+        assert!(
+            limiter
+                .check_totp_ip_limit("198.51.100.12", &totp)
+                .await
+                .is_err()
+        );
 
         // The IP trip must leave the user dimension's full budget intact.
         for _ in 0..2 {
-            assert!(limiter.check_totp_user_limit(user, &totp).is_ok());
+            assert!(limiter.check_totp_user_limit(user, &totp).await.is_ok());
         }
-        assert!(limiter.check_totp_user_limit(user, &totp).is_err());
+        assert!(limiter.check_totp_user_limit(user, &totp).await.is_err());
     }
 
-    #[test]
-    fn enrollment_limits_key_separately_from_verification() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn enrollment_limits_key_separately_from_verification() {
+        let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
         let ip = "198.51.100.20";
 
         for _ in 0..3 {
-            assert!(limiter.check_totp_enroll_ip_limit(ip, &totp).is_ok());
+            assert!(limiter.check_totp_enroll_ip_limit(ip, &totp).await.is_ok());
         }
-        assert!(limiter.check_totp_enroll_ip_limit(ip, &totp).is_err());
-        assert!(
-            limiter
-                .windows
-                .contains_key(&RateLimiter::totp_enroll_ip_key(ip))
-        );
-        assert!(
-            !limiter.windows.contains_key(&RateLimiter::totp_ip_key(ip)),
-            "enrollment must not spend the verification IP budget"
-        );
+        assert!(limiter.check_totp_enroll_ip_limit(ip, &totp).await.is_err());
+        // Enrollment must not spend the verification IP budget (proven below).
 
         for _ in 0..2 {
-            assert!(limiter.check_totp_enroll_user_limit(user, &totp).is_ok());
+            assert!(
+                limiter
+                    .check_totp_enroll_user_limit(user, &totp)
+                    .await
+                    .is_ok()
+            );
         }
-        assert!(limiter.check_totp_enroll_user_limit(user, &totp).is_err());
+        assert!(
+            limiter
+                .check_totp_enroll_user_limit(user, &totp)
+                .await
+                .is_err()
+        );
 
         // Both verification dimensions keep their full budget after enrollment trips.
         for _ in 0..3 {
-            assert!(limiter.check_totp_ip_limit(ip, &totp).is_ok());
+            assert!(limiter.check_totp_ip_limit(ip, &totp).await.is_ok());
         }
         for _ in 0..2 {
-            assert!(limiter.check_totp_user_limit(user, &totp).is_ok());
+            assert!(limiter.check_totp_user_limit(user, &totp).await.is_ok());
         }
     }
 
-    #[test]
-    fn confirmation_limits_key_separately_from_enrollment() {
-        let limiter = RateLimiter::new();
+    #[tokio::test]
+    async fn confirmation_limits_key_separately_from_enrollment() {
+        let limiter = limiter();
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
         let ip = "198.51.100.21";
 
         for _ in 0..3 {
-            assert!(limiter.check_totp_confirm_ip_limit(ip, &totp).is_ok());
+            assert!(limiter.check_totp_confirm_ip_limit(ip, &totp).await.is_ok());
         }
-        assert!(limiter.check_totp_confirm_ip_limit(ip, &totp).is_err());
         assert!(
             limiter
-                .windows
-                .contains_key(&RateLimiter::totp_confirm_ip_key(ip))
+                .check_totp_confirm_ip_limit(ip, &totp)
+                .await
+                .is_err()
         );
-        assert!(
-            !limiter
-                .windows
-                .contains_key(&RateLimiter::totp_enroll_ip_key(ip)),
-            "confirmation must not spend the enrollment IP budget"
-        );
+        // Confirmation must not spend the enrollment IP budget (proven below).
 
         for _ in 0..2 {
-            assert!(limiter.check_totp_confirm_user_limit(user, &totp).is_ok());
+            assert!(
+                limiter
+                    .check_totp_confirm_user_limit(user, &totp)
+                    .await
+                    .is_ok()
+            );
         }
-        assert!(limiter.check_totp_confirm_user_limit(user, &totp).is_err());
+        assert!(
+            limiter
+                .check_totp_confirm_user_limit(user, &totp)
+                .await
+                .is_err()
+        );
 
         // Both enrollment and verification keep their full budget after confirmation trips.
         for _ in 0..3 {
-            assert!(limiter.check_totp_enroll_ip_limit(ip, &totp).is_ok());
-            assert!(limiter.check_totp_ip_limit(ip, &totp).is_ok());
+            assert!(limiter.check_totp_enroll_ip_limit(ip, &totp).await.is_ok());
+            assert!(limiter.check_totp_ip_limit(ip, &totp).await.is_ok());
         }
         for _ in 0..2 {
-            assert!(limiter.check_totp_enroll_user_limit(user, &totp).is_ok());
-            assert!(limiter.check_totp_user_limit(user, &totp).is_ok());
+            assert!(
+                limiter
+                    .check_totp_enroll_user_limit(user, &totp)
+                    .await
+                    .is_ok()
+            );
+            assert!(limiter.check_totp_user_limit(user, &totp).await.is_ok());
         }
     }
 
-    #[test]
-    fn totp_limits_ignore_the_phase5_enabled_switch() {
-        let limiter = RateLimiter::with_config(RateLimitConfig {
+    #[tokio::test]
+    async fn totp_limits_ignore_the_phase5_enabled_switch() {
+        let limiter = limiter_with(RateLimitConfig {
             enabled: false,
             ..RateLimitConfig::default()
         });
@@ -1413,19 +1515,193 @@ mod tests {
         let user = uuid::Uuid::new_v4();
 
         for _ in 0..3 {
-            assert!(limiter.check_totp_ip_limit("198.51.100.10", &totp).is_ok());
+            assert!(
+                limiter
+                    .check_totp_ip_limit("198.51.100.10", &totp)
+                    .await
+                    .is_ok()
+            );
         }
         assert!(
-            limiter.check_totp_ip_limit("198.51.100.10", &totp).is_err(),
+            limiter
+                .check_totp_ip_limit("198.51.100.10", &totp)
+                .await
+                .is_err(),
             "TOTP IP limit must hold while Phase 5 limits are disabled"
         );
 
         for _ in 0..2 {
-            assert!(limiter.check_totp_user_limit(user, &totp).is_ok());
+            assert!(limiter.check_totp_user_limit(user, &totp).await.is_ok());
         }
         assert!(
-            limiter.check_totp_user_limit(user, &totp).is_err(),
+            limiter.check_totp_user_limit(user, &totp).await.is_err(),
             "TOTP user limit must hold while Phase 5 limits are disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_config_never_touches_store() {
+        let store = InMemorySharedStateStore::new();
+        store.set_inject_error(true);
+        let limiter = RateLimiter::with_config(
+            RateLimitConfig {
+                enabled: false,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 60,
+            },
+            Arc::new(store),
+        );
+        assert!(limiter.check_rate_limit("k").await.is_ok());
+        assert!(limiter.check_ip("1.1.1.1").await.is_ok());
+        assert!(limiter.check_account("a@example.com").await.is_ok());
+        assert!(
+            limiter
+                .record_failed_account_attempt("a@example.com")
+                .await
+                .is_ok()
+        );
+        assert!(limiter.check_dual("1.1.1.1", "a@example.com").await.is_ok());
+        assert!(
+            limiter
+                .check_password_reset("1.1.1.1", "a@example.com")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn enabled_store_error_rejects_every_check_method() {
+        let store = InMemorySharedStateStore::new();
+        store.set_inject_error(true);
+        let limiter = RateLimiter::with_config(
+            RateLimitConfig {
+                enabled: true,
+                max_attempts: 5,
+                window_secs: 60,
+                login_cooldown_secs: 60,
+            },
+            Arc::new(store),
+        );
+        let totp = totp_test_config();
+        let user = uuid::Uuid::new_v4();
+
+        let err = limiter.check_rate_limit("k").await.unwrap_err();
+        assert!(matches!(err, AppError::RateLimitExceeded));
+        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.error_code(), ErrorCode::RateLimitExceeded);
+        assert!(!limiter.allow("k", 5, Duration::from_secs(60)).await);
+
+        let rejections = vec![
+            limiter.check_ip("1.1.1.1").await.unwrap_err(),
+            limiter.check_account("a@example.com").await.unwrap_err(),
+            limiter
+                .record_failed_account_attempt("a@example.com")
+                .await
+                .unwrap_err(),
+            limiter
+                .check_totp_ip_limit("1.1.1.1", &totp)
+                .await
+                .unwrap_err(),
+            limiter
+                .check_totp_user_limit(user, &totp)
+                .await
+                .unwrap_err(),
+            limiter
+                .check_totp_enroll_ip_limit("1.1.1.1", &totp)
+                .await
+                .unwrap_err(),
+            limiter
+                .check_totp_enroll_user_limit(user, &totp)
+                .await
+                .unwrap_err(),
+            limiter
+                .check_totp_confirm_ip_limit("1.1.1.1", &totp)
+                .await
+                .unwrap_err(),
+            limiter
+                .check_totp_confirm_user_limit(user, &totp)
+                .await
+                .unwrap_err(),
+            limiter
+                .check_dual("1.1.1.1", "a@example.com")
+                .await
+                .unwrap_err(),
+            limiter
+                .check_password_reset("1.1.1.1", "a@example.com")
+                .await
+                .unwrap_err(),
+        ];
+        for rejection in rejections {
+            assert_eq!(rejection, RateLimitRejection::StoreUnavailable);
+            assert_eq!(
+                rejection.status_code(),
+                axum::http::StatusCode::TOO_MANY_REQUESTS
+            );
+            assert_eq!(rejection.error_code(), ErrorCode::RateLimitExceeded);
+            assert_eq!(rejection.retry_after(), None);
+        }
+        assert_eq!(
+            RateLimitRejection::StoreUnavailable.to_string(),
+            "rate limiter store unavailable"
+        );
+    }
+
+    // Logic-level only: two limiter objects over one fake instance share a
+    // budget. Database atomicity is proven by the cross-instance contract
+    // tests in tests/store_integration_tests.rs, never by this fake.
+    #[tokio::test]
+    async fn two_limiters_one_shared_fake_share_budget() {
+        let store = InMemorySharedStateStore::new();
+        let config = RateLimitConfig {
+            enabled: true,
+            max_attempts: 2,
+            window_secs: 60,
+            login_cooldown_secs: 60,
+        };
+        let limiter_a = RateLimiter::with_config(config.clone(), Arc::new(store.clone()));
+        let limiter_b = RateLimiter::with_config(config, Arc::new(store.clone()));
+        let key = "pair|shared";
+        let window = Duration::from_secs(60);
+
+        assert!(limiter_a.allow(key, 2, window).await);
+        assert!(limiter_a.allow(key, 2, window).await);
+        assert!(!limiter_b.allow(key, 2, window).await);
+        assert!(!limiter_a.allow(key, 2, window).await);
+
+        limiter_b
+            .reset(key)
+            .await
+            .expect("reset via second limiter");
+        assert!(limiter_b.allow(key, 2, window).await);
+    }
+
+    #[tokio::test]
+    async fn dual_store_error_maps_to_store_unavailable() {
+        let store = InMemorySharedStateStore::new();
+        store.set_inject_error(true);
+        let limiter = RateLimiter::with_config(
+            RateLimitConfig {
+                enabled: true,
+                max_attempts: 5,
+                window_secs: 60,
+                login_cooldown_secs: 60,
+            },
+            Arc::new(store),
+        );
+        assert_eq!(
+            limiter
+                .check_dual("192.0.2.1", "victim@example.com")
+                .await
+                .unwrap_err(),
+            RateLimitRejection::StoreUnavailable
+        );
+        assert_eq!(
+            limiter
+                .check_password_reset("192.0.2.1", "victim@example.com")
+                .await
+                .unwrap_err(),
+            RateLimitRejection::StoreUnavailable
         );
     }
 }

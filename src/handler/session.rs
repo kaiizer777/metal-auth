@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     db::models::Session,
     error::AppError,
-    handler::untrusted_client_ip,
+    handler::{PeerAddr, resolve_client_ip},
     middleware::{
         auth::{AuthUser, require_auth},
         csrf_middleware,
@@ -152,13 +152,14 @@ pub async fn refresh_session(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
+    peer: PeerAddr,
 ) -> Result<Response, AppError> {
     let raw_id = read_session_cookie(&headers, &state.config.session.cookie_name)
         .or_else(|| read_bearer_token(&headers))
         .ok_or(AppError::SessionNotFound)?;
 
-    // Spoofable unless a trusted proxy strips these headers; audit use only.
-    let ip = untrusted_client_ip(&headers);
+    let ip = resolve_client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    let ip = ip.map(|ip| ip.to_string());
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -166,7 +167,7 @@ pub async fn refresh_session(
 
     let (session, new_raw_id) = state
         .session_service
-        .rotate_session(&raw_id, ip, user_agent)
+        .rotate_session(&raw_id, ip.as_deref(), user_agent)
         .await?;
 
     tracing::info!(

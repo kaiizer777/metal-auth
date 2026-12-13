@@ -18,7 +18,7 @@ macro_rules! tree {
     };
 }
 
-const PG_FILES: [(&str, &str); 7] = tree!(
+const PG_FILES: [(&str, &str); 8] = tree!(
     "",
     "20240101000000_create_users.sql",
     "20240101000001_create_sessions.sql",
@@ -27,9 +27,10 @@ const PG_FILES: [(&str, &str); 7] = tree!(
     "20240101000005_create_email_outbox.sql",
     "20240101000007_create_oauth_accounts.sql",
     "20240101000008_create_totp.sql",
+    "20240101000009_create_shared_state.sql",
 );
 
-const MYSQL_FILES: [(&str, &str); 6] = tree!(
+const MYSQL_FILES: [(&str, &str); 7] = tree!(
     "mysql/",
     "20240101000000_create_users.sql",
     "20240101000001_create_sessions.sql",
@@ -37,11 +38,13 @@ const MYSQL_FILES: [(&str, &str); 6] = tree!(
     "20240101000003_create_email_outbox.sql",
     "20240101000004_create_oauth_accounts.sql",
     "20240101000005_create_totp.sql",
+    "20240101000006_create_shared_state.sql",
 );
 
 const DECLARED_TABLES: &str =
     "users sessions verification_tokens password_reset_tokens email_outbox
-oauth_accounts totp_secrets totp_used_codes two_factor_tokens";
+oauth_accounts totp_secrets totp_used_codes two_factor_tokens
+rate_limit_windows consumed_oauth_states";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialect {
@@ -141,7 +144,9 @@ fn parse_table(dialect: Dialect, tokens: &[&str], schema: &mut Schema) {
             "UNIQUE" if word(tokens.get(1).copied(), "key") => {
                 register_index(schema, tokens[2], &table, tokens[3], true)
             }
-            "KEY" => register_index(schema, tokens[1], &table, tokens[2], false),
+            "KEY" if dialect == Dialect::MySql => {
+                register_index(schema, tokens[1], &table, tokens[2], false)
+            }
             "PRIMARY" => parsed.primary_key = column_list(tokens[2]),
             "FOREIGN" => fk(schema, &table, tokens[2], tokens[4], &tokens[3..]),
             _ => {
@@ -169,7 +174,7 @@ fn parse_column(
     table: &str,
     schema: &mut Schema,
 ) -> (Column, bool) {
-    let name = tokens[0].to_ascii_lowercase();
+    let name = tokens[0].trim_matches('`').to_ascii_lowercase();
     let mut primary = false;
     let mut column = Column {
         name: name.clone(),
@@ -545,10 +550,10 @@ fn postgres_and_mysql_trees_are_in_parity() {
             .values()
             .map(|t| t.columns.len())
             .sum::<usize>();
-        assert_eq!(schema.tables.len(), 9, "{tree} tables");
-        assert_eq!(schema.indexes.len(), 17, "{tree} indexes");
+        assert_eq!(schema.tables.len(), 11, "{tree} tables");
+        assert_eq!(schema.indexes.len(), 20, "{tree} indexes");
         assert_eq!(schema.foreign_keys.len(), 7, "{tree} foreign keys");
-        assert_eq!(columns, 55, "{tree} columns");
+        assert_eq!(columns, 61, "{tree} columns");
         // Pins the action parse: a swallowed action would also read as `NO ACTION`.
         assert!(
             schema

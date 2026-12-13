@@ -298,6 +298,33 @@ where
     Ok(result.rows_affected())
 }
 
+pub async fn get_password_hash_locked<'e, E>(
+    executor: E,
+    user_id: Uuid,
+) -> Result<Option<String>, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(AppError::from)
+}
+
+pub async fn delete_expired_verification_tokens<'e, E>(executor: E) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result =
+        sqlx::query("DELETE FROM verification_tokens WHERE expires_at <= UTC_TIMESTAMP(6)")
+            .execute(executor)
+            .await
+            .map_err(AppError::from)?;
+
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

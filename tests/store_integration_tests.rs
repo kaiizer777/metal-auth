@@ -3,14 +3,21 @@ mod common;
 use std::time::Duration;
 
 use chrono::Utc;
+#[cfg(feature = "postgres")]
 use common::setup_test_app;
-use metal_auth::{DatabaseBackend, DatabaseStore};
+use metal_auth::{
+    DatabaseBackend, DatabaseStore, DualRateHitOutcome, OAuthConfig, OAuthStateManager,
+    RateHitOutcome, RateHitRejection, RateHitSpec, RateLimitConfig, RateLimiter, SharedStateStore,
+};
 use sha2::Digest;
 use uuid::Uuid;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Generic Store Contract Assertion Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Serializes the two helpers that prune the whole shared-state table.
+static SHARED_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
     let email = format!("store_user_{}@example.com", Uuid::new_v4());
@@ -635,6 +642,883 @@ async fn assert_totp_upsert_enabled_row_rejected(store: &dyn DatabaseStore) {
     let _ = store.users().delete_user(user.id).await;
 }
 
+async fn assert_shared_state_lifecycle(store: &dyn DatabaseStore) {
+    let _guard = SHARED_STATE_LOCK.lock().await;
+    let suffix = Uuid::new_v4();
+    let key = |name: &str| format!("shared_{suffix}_{name}");
+    let base = Utc::now();
+    let at = |secs: i64| base + chrono::Duration::seconds(secs);
+    let window = Duration::from_secs(60);
+    let cooldown = Some(Duration::from_secs(300));
+
+    // Only this binary uses the shared tables; clear stale rows from prior runs.
+    let shared = store.shared_state_store();
+    shared.set_test_now(Some(at(31_536_000)));
+    shared.prune_expired().await.expect("initial prune");
+
+    // Capacity: expired rows are pruned before counting a new key.
+    let expired_key = key("expired");
+    let cap_key = key("cap");
+    let other_key = key("other");
+    shared.set_test_now(Some(at(0)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&expired_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record expired-to-be key"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(11)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&cap_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record after expired prune"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(11)));
+    // At capacity, a new key evicts the soonest-expiring unlocked row
+    // instead of being rejected: cap_key is admitted over, then re-hit
+    // as newly inserted after other_key evicted it.
+    assert_eq!(
+        shared
+            .record_rate_hit(&other_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record over capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(12)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&cap_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("re-hit evicted key"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(12)));
+    // Existing keys are exempt from capacity and still evaluated.
+    assert_eq!(
+        shared
+            .record_rate_hit(&cap_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record existing key at capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(31_536_000)));
+
+    // All-locked residue: with every row locked, a new key is genuinely
+    // exhausted and the locked row survives (never evicted).
+    shared
+        .prune_expired()
+        .await
+        .expect("clear rows for all-locked leg");
+    shared.set_test_now(Some(at(100)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&cap_key, window, 0, cooldown, 1)
+            .await
+            .expect("seed locked row"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    shared.set_test_now(Some(at(101)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&other_key, window, 5, None, 1)
+            .await
+            .expect("record over all-locked capacity"),
+        RateHitOutcome::CapacityExhausted
+    );
+    shared.set_test_now(Some(at(102)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&cap_key, window, 5, None, 1)
+            .await
+            .expect("re-hit locked row"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    shared
+        .reset_rate_key(&cap_key)
+        .await
+        .expect("clear locked row");
+
+    // Survivor selection: the soonest-expiring unlocked row is evicted,
+    // the later-expiring row survives with its counter intact.
+    let early_key = key("early");
+    let late_key = key("late");
+    let fresh_key = key("fresh");
+    shared.set_test_now(Some(at(200)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&early_key, Duration::from_secs(10), 5, None, 2)
+            .await
+            .expect("record early-expiring row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(201)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&late_key, window, 5, None, 2)
+            .await
+            .expect("record late-expiring row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(202)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&fresh_key, window, 5, None, 2)
+            .await
+            .expect("record fresh row over capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(203)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&late_key, window, 5, None, 2)
+            .await
+            .expect("re-hit surviving row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(204)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&early_key, window, 5, None, 2)
+            .await
+            .expect("re-hit evicted row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    for k in [&early_key, &late_key, &fresh_key] {
+        shared.reset_rate_key(k).await.expect("clear eviction rows");
+    }
+
+    // Admit to lockout; an active lockout records nothing.
+    let shared = store.shared_state_store();
+    let lock_key = key("lock");
+    shared.set_test_now(Some(at(100)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
+            .await
+            .expect("first hit"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.set_test_now(Some(at(101)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
+            .await
+            .expect("second hit"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(102)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
+            .await
+            .expect("lockout hit"),
+        RateHitOutcome::Lockout {
+            retry_after_secs: 300,
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(103)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
+            .await
+            .expect("locked hit"),
+        RateHitOutcome::Lockout {
+            retry_after_secs: 299,
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(104)));
+    assert_eq!(
+        shared
+            .remaining_cooldown(&lock_key)
+            .await
+            .expect("remaining cooldown"),
+        Some(298)
+    );
+    shared.set_test_now(Some(at(104)));
+    assert_eq!(
+        shared
+            .remaining_cooldown(&key("unknown"))
+            .await
+            .expect("unknown cooldown"),
+        None
+    );
+    shared.set_test_now(Some(at(403)));
+    // Expired lockout clears attempts and admits fresh.
+    assert_eq!(
+        shared
+            .record_rate_hit(&lock_key, window, 2, cooldown, 100)
+            .await
+            .expect("hit after lockout expiry"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+
+    // Pop frees one slot; pop on a missing key is a no-op.
+    let pop_key = key("pop");
+    shared.set_test_now(Some(at(500)));
+    shared
+        .record_rate_hit(&pop_key, window, 2, None, 100)
+        .await
+        .expect("pop first");
+    shared.set_test_now(Some(at(501)));
+    shared
+        .record_rate_hit(&pop_key, window, 2, None, 100)
+        .await
+        .expect("pop second");
+    shared.set_test_now(Some(at(502)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&pop_key, window, 2, None, 100)
+            .await
+            .expect("pop exceeded"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared.set_test_now(Some(at(503)));
+    shared
+        .pop_rate_attempt(&key("missing"), window)
+        .await
+        .expect("pop missing");
+    shared.set_test_now(Some(at(503)));
+    shared
+        .pop_rate_attempt(&pop_key, window)
+        .await
+        .expect("pop existing");
+    shared.set_test_now(Some(at(504)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&pop_key, window, 2, None, 100)
+            .await
+            .expect("hit after pop"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+
+    // Reset deletes the row; the next hit inserts fresh.
+    shared.reset_rate_key(&pop_key).await.expect("reset");
+    shared
+        .reset_rate_key(&key("missing"))
+        .await
+        .expect("reset missing");
+    shared.set_test_now(Some(at(505)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&pop_key, window, 2, None, 100)
+            .await
+            .expect("hit after reset"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    // Dual recording: both survive at cap=2; at cap=1 neither persists.
+    let dual_spec = |max_attempts: u32| RateHitSpec {
+        window,
+        max_attempts,
+        cooldown: None,
+    };
+    let dual_a = key("dual_a");
+    let dual_b = key("dual_b");
+    let dual_c = key("dual_c");
+    shared.set_test_now(Some(at(600)));
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_a, dual_spec(1), &dual_b, dual_spec(1), 2)
+            .await
+            .expect("dual at cap=2"),
+        DualRateHitOutcome::Admitted
+    );
+    shared.set_test_now(Some(at(601)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_a, window, 1, None, 2)
+            .await
+            .expect("dual_a re-hit"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_b, window, 1, None, 2)
+            .await
+            .expect("dual_b re-hit"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
+    shared.reset_rate_key(&dual_b).await.expect("clear dual_b");
+    shared.set_test_now(Some(at(610)));
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_a, dual_spec(5), &dual_b, dual_spec(5), 1)
+            .await
+            .expect("dual at cap=1"),
+        DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+    );
+    shared.set_test_now(Some(at(611)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&dual_a, window, 5, None, 10)
+            .await
+            .expect("dual_a after failed dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    assert_eq!(
+        shared
+            .record_rate_hit(&dual_b, window, 5, None, 10)
+            .await
+            .expect("dual_b after failed dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
+    shared.reset_rate_key(&dual_b).await.expect("clear dual_b");
+
+    // Equal keys charge once, using the first spec (second max=1 ignored).
+    let dual_eq = key("dual_eq");
+    shared.set_test_now(Some(at(615)));
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_eq, dual_spec(2), &dual_eq, dual_spec(1), 10)
+            .await
+            .expect("equal-keys dual"),
+        DualRateHitOutcome::Admitted
+    );
+    shared.set_test_now(Some(at(616)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&dual_eq, window, 2, None, 10)
+            .await
+            .expect("second charge after equal-keys dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared.set_test_now(Some(at(617)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_eq, window, 2, None, 10)
+            .await
+            .expect("third charge after equal-keys dual"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared
+        .reset_rate_key(&dual_eq)
+        .await
+        .expect("clear dual_eq");
+
+    // Evaluation precedes capacity: an at-max first key rejects as
+    // FirstRejected(Exceeded) even when the second new key cannot claim
+    // the full cap.
+    let prec_a = key("dual_prec_a");
+    let prec_b = key("dual_prec_b");
+    shared.set_test_now(Some(at(618)));
+    shared
+        .record_rate_hit(&prec_a, window, 1, None, 10)
+        .await
+        .expect("seed prec_a");
+    shared.set_test_now(Some(at(619)));
+    assert!(matches!(
+        shared
+            .record_rate_hits_dual(&prec_a, dual_spec(1), &prec_b, dual_spec(5), 1)
+            .await
+            .expect("precedence dual"),
+        DualRateHitOutcome::FirstRejected(RateHitRejection::Exceeded(_))
+    ));
+    shared.set_test_now(Some(at(619)));
+    assert_eq!(
+        shared
+            .record_rate_hit(&prec_b, window, 5, None, 10)
+            .await
+            .expect("prec_b after precedence dual"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared.reset_rate_key(&prec_a).await.expect("clear prec_a");
+    shared.reset_rate_key(&prec_b).await.expect("clear prec_b");
+
+    // A rolled-back dual cannot erase a concurrent legitimate charge:
+    // seed one attempt on dual_a, race a single charge against a dual
+    // that fails capacity on dual_c, then dual_a holds exactly two.
+    shared.set_test_now(Some(at(620)));
+    shared
+        .record_rate_hit(&dual_a, window, 10, None, 10)
+        .await
+        .expect("seed dual_a");
+    shared.set_test_now(Some(at(621)));
+    let concurrent = {
+        let shared = shared.clone();
+        let dual_a = dual_a.clone();
+        tokio::spawn(async move {
+            shared
+                .record_rate_hit(&dual_a, window, 2, None, 10)
+                .await
+                .expect("concurrent charge")
+        })
+    };
+    assert_eq!(
+        shared
+            .record_rate_hits_dual(&dual_a, dual_spec(10), &dual_c, dual_spec(10), 1)
+            .await
+            .expect("racing dual"),
+        DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+    );
+    assert!(matches!(
+        concurrent.await.expect("concurrent task"),
+        RateHitOutcome::Admitted { .. }
+    ));
+    shared.set_test_now(Some(at(622)));
+    assert!(matches!(
+        shared
+            .record_rate_hit(&dual_a, window, 2, None, 10)
+            .await
+            .expect("dual_a after race"),
+        RateHitOutcome::Exceeded { .. }
+    ));
+    shared.reset_rate_key(&dual_a).await.expect("clear dual_a");
+    shared.reset_rate_key(&dual_c).await.expect("clear dual_c");
+
+    // Claims: first wins, replay loses, an expired row can be reclaimed.
+    let hash: [u8; 32] = sha2::Sha256::digest(format!("claim_{suffix}").as_bytes()).into();
+    let future = Utc::now() + Duration::from_secs(3600);
+    assert!(shared.claim_oauth_state(hash, future).await.expect("claim"));
+    assert!(
+        !shared
+            .claim_oauth_state(hash, future)
+            .await
+            .expect("claim replay")
+    );
+    let stale_hash: [u8; 32] = sha2::Sha256::digest(format!("stale_{suffix}").as_bytes()).into();
+    let past = Utc::now() - Duration::from_secs(3600);
+    assert!(
+        !shared
+            .claim_oauth_state(stale_hash, past)
+            .await
+            .expect("claim expired incoming")
+    );
+    assert!(
+        shared
+            .claim_oauth_state(stale_hash, Utc::now() + chrono::Duration::milliseconds(100))
+            .await
+            .expect("claim stale")
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        shared
+            .claim_oauth_state(stale_hash, future)
+            .await
+            .expect("reclaim stale")
+    );
+    assert!(
+        !shared
+            .claim_oauth_state(stale_hash, future)
+            .await
+            .expect("claim after reclaim")
+    );
+
+    // Prune removes expired window and claim rows; a second prune finds none.
+    let prune_key = key("prune");
+    shared.set_test_now(Some(base - chrono::Duration::hours(1)));
+    shared
+        .record_rate_hit(&prune_key, Duration::from_secs(10), 5, None, 100)
+        .await
+        .expect("record prunable");
+    let prunable_hash: [u8; 32] =
+        sha2::Sha256::digest(format!("prunable_{suffix}").as_bytes()).into();
+    assert!(
+        shared
+            .claim_oauth_state(
+                prunable_hash,
+                Utc::now() + chrono::Duration::milliseconds(100)
+            )
+            .await
+            .expect("claim prunable")
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shared.set_test_now(None);
+    let pruned = shared.prune_expired().await.expect("prune");
+    assert!(pruned >= 2, "expected at least 2 pruned rows, got {pruned}");
+    shared.set_test_now(None);
+    assert_eq!(shared.prune_expired().await.expect("prune again"), 0);
+    shared.set_test_now(None);
+    assert_eq!(
+        shared
+            .record_rate_hit(&prune_key, window, 5, None, 100)
+            .await
+            .expect("hit after prune"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    for name in ["expired", "cap", "lock", "pop", "prune"] {
+        let _ = shared.reset_rate_key(&key(name)).await;
+    }
+}
+
+async fn assert_shared_state_cross_instance(
+    store_a: &dyn DatabaseStore,
+    store_b: &dyn DatabaseStore,
+) {
+    let _guard = SHARED_STATE_LOCK.lock().await;
+    let suffix = Uuid::new_v4();
+    let shared_a: std::sync::Arc<dyn SharedStateStore> = store_a.shared_state_store();
+    let shared_b: std::sync::Arc<dyn SharedStateStore> = store_b.shared_state_store();
+    let window = Duration::from_secs(60);
+
+    // (1) Budget sharing: spend through store A's limiter, store B rejects.
+    let config = RateLimitConfig {
+        enabled: true,
+        max_attempts: 2,
+        window_secs: 60,
+        login_cooldown_secs: 60,
+    };
+    let limiter_a = RateLimiter::with_config(config.clone(), shared_a.clone());
+    let limiter_b = RateLimiter::with_config(config, shared_b.clone());
+    let budget_key = format!("xinst_{suffix}_budget");
+    assert!(limiter_a.allow(&budget_key, 2, window).await);
+    assert!(limiter_a.allow(&budget_key, 2, window).await);
+    assert!(
+        !limiter_b.allow(&budget_key, 2, window).await,
+        "store B must see store A's spend"
+    );
+    limiter_b
+        .reset(&budget_key)
+        .await
+        .expect("reset budget key via B");
+    assert!(limiter_b.allow(&budget_key, 2, window).await);
+    limiter_b
+        .reset(&budget_key)
+        .await
+        .expect("reset budget key cleanup");
+
+    // (2) OAuth single-use across instances.
+    let oauth_cfg = OAuthConfig {
+        state_secret: "01234567890123456789012345678901".to_string(),
+        ..Default::default()
+    };
+    let mgr_a = OAuthStateManager::new(&oauth_cfg, false, shared_a.clone());
+    let mgr_b = OAuthStateManager::new(&oauth_cfg, false, shared_b.clone());
+    let (token, set_cookie) = mgr_a
+        .create_state("google", "verifier", None)
+        .expect("create state");
+    mgr_a
+        .validate(&set_cookie, &token, "google")
+        .await
+        .expect("first validate claims the state");
+    let replay_err = mgr_b
+        .validate(&set_cookie, &token, "google")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        replay_err,
+        metal_auth::AppError::OAuthStateInvalid
+    ));
+    assert!(!format!("{replay_err}").contains(&token));
+    assert!(!format!("{replay_err:?}").contains(&token));
+
+    // (3) Concurrent claim: exactly one winner across both handles.
+    let claim_hash: [u8; 32] =
+        sha2::Sha256::digest(format!("xinst_claim_{suffix}").as_bytes()).into();
+    let claim_expiry = Utc::now() + Duration::from_secs(3600);
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let shared = if i % 2 == 0 {
+            shared_a.clone()
+        } else {
+            shared_b.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            shared
+                .claim_oauth_state(claim_hash, claim_expiry)
+                .await
+                .expect("concurrent claim")
+        }));
+    }
+    let mut wins = 0u32;
+    for handle in handles {
+        if handle.await.expect("claim task") {
+            wins += 1;
+        }
+    }
+    assert_eq!(wins, 1, "exactly one concurrent claim may win");
+    shared_a.set_test_now(Some(Utc::now() + chrono::Duration::days(365)));
+
+    // (4) Capacity and prune sanity across instances (synthetic times).
+    shared_a.prune_expired().await.expect("clear shared rows");
+    let base = Utc::now();
+    let at = |secs: i64| base + chrono::Duration::seconds(secs);
+    let expired_key = format!("xinst_{suffix}_expired");
+    let cap1_key = format!("xinst_{suffix}_cap1");
+    let cap2_key = format!("xinst_{suffix}_cap2");
+    shared_a.set_test_now(Some(at(0)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&expired_key, Duration::from_secs(10), 5, None, 100)
+            .await
+            .expect("record expired row"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_b.set_test_now(Some(at(11)));
+    assert!(
+        shared_b
+            .prune_expired()
+            .await
+            .expect("cross-instance prune")
+            >= 1
+    );
+    shared_b.set_test_now(Some(at(11)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&cap1_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record cap1 at cap=1 after prune"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_a.set_test_now(Some(at(11)));
+    // Over capacity through the other instance: admitted by evicting
+    // cap1, and instance B then observes cap1 as newly inserted again.
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&cap2_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("record cap2 over capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_b.set_test_now(Some(at(12)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&cap1_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("re-hit evicted cap1 via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_a.set_test_now(Some(at(12)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&cap1_key, Duration::from_secs(10), 5, None, 1)
+            .await
+            .expect("existing cap1 via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared_a.set_test_now(Some(at(31_536_000)));
+
+    // All-locked residue across instances: no evictable row, so a new key
+    // exhausts and the locked row survives on the other instance too.
+    shared_a
+        .prune_expired()
+        .await
+        .expect("clear rows for all-locked leg");
+    shared_b.set_test_now(Some(at(100)));
+    assert!(matches!(
+        shared_b
+            .record_rate_hit(
+                &cap1_key,
+                Duration::from_secs(60),
+                0,
+                Some(Duration::from_secs(300)),
+                1,
+            )
+            .await
+            .expect("seed locked row via second instance"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    shared_a.set_test_now(Some(at(101)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&cap2_key, Duration::from_secs(60), 5, None, 1)
+            .await
+            .expect("record over all-locked capacity"),
+        RateHitOutcome::CapacityExhausted
+    );
+    shared_b.set_test_now(Some(at(102)));
+    assert!(matches!(
+        shared_b
+            .record_rate_hit(&cap1_key, Duration::from_secs(60), 5, None, 1)
+            .await
+            .expect("re-hit locked row via second instance"),
+        RateHitOutcome::Lockout { .. }
+    ));
+    shared_a.set_test_now(Some(at(31_536_000)));
+
+    // Survivor selection across instances: with two unlocked candidates
+    // at capacity, the soonest-expiring row is the victim and the
+    // later-expiring row keeps its counter.
+    shared_a
+        .prune_expired()
+        .await
+        .expect("clear rows for survivor leg");
+    let early_key = format!("xinst_{suffix}_early");
+    let late_key = format!("xinst_{suffix}_late");
+    let fresh_key = format!("xinst_{suffix}_fresh");
+    shared_a.set_test_now(Some(at(200)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&early_key, Duration::from_secs(10), 5, None, 2)
+            .await
+            .expect("record early-expiring candidate via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_b.set_test_now(Some(at(201)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&late_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record late-expiring candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_a.set_test_now(Some(at(202)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&fresh_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record fresh row over capacity via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_b.set_test_now(Some(at(203)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&late_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("re-hit surviving candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared_b.set_test_now(Some(at(204)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&early_key, Duration::from_secs(10), 5, None, 2)
+            .await
+            .expect("re-hit evicted candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_a.set_test_now(Some(at(31_536_000)));
+
+    // Tie-break: equal expiries evict the smallest key.
+    shared_a
+        .prune_expired()
+        .await
+        .expect("clear rows for tie-break leg");
+    let tie_a_key = format!("xinst_{suffix}_tie_a");
+    let tie_b_key = format!("xinst_{suffix}_tie_b");
+    let tie_fresh_key = format!("xinst_{suffix}_tie_fresh");
+    shared_b.set_test_now(Some(at(300)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&tie_b_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record tie candidate b via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_a.set_test_now(Some(at(300)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&tie_a_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record tie candidate a via first instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_a.set_test_now(Some(at(301)));
+    assert_eq!(
+        shared_a
+            .record_rate_hit(&tie_fresh_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("record fresh row over tied capacity"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+    shared_b.set_test_now(Some(at(302)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&tie_b_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("re-hit tie survivor via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: false
+        }
+    );
+    shared_b.set_test_now(Some(at(303)));
+    assert_eq!(
+        shared_b
+            .record_rate_hit(&tie_a_key, Duration::from_secs(60), 5, None, 2)
+            .await
+            .expect("re-hit evicted tie candidate via second instance"),
+        RateHitOutcome::Admitted {
+            newly_inserted: true
+        }
+    );
+
+    for key in [
+        &expired_key,
+        &cap1_key,
+        &cap2_key,
+        &early_key,
+        &late_key,
+        &fresh_key,
+        &tie_a_key,
+        &tie_b_key,
+        &tie_fresh_key,
+    ] {
+        let _ = shared_a.reset_rate_key(key).await;
+    }
+}
+
 async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
     let email = format!("store_ci_{}@example.com", Uuid::new_v4());
     let user = store
@@ -698,6 +1582,7 @@ async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
 // PostgreSQL Store Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -743,6 +1628,7 @@ async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() 
     let _ = store.users().delete_user(user.id).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_backend_and_ping() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -752,36 +1638,42 @@ async fn test_store_backend_and_ping() {
     assert!(store.ping().await.is_ok());
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_users_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_users_lifecycle(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_sessions_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_sessions_lifecycle(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_tokens_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_tokens_lifecycle(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_two_factor_token_round_trip() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_two_factor_token_round_trip(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_outbox_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_outbox_lifecycle(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_transaction_commit_and_rollback() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -820,6 +1712,8 @@ fn mysql_test_config() -> metal_auth::Config {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     }
 }
 
@@ -835,22 +1729,117 @@ async fn new_with_store_accepts_mysql_store() {
     assert_eq!(state.store().backend(), DatabaseBackend::Mysql);
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_oauth_round_trip() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_oauth_round_trip(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_totp_upsert_enabled_row_rejected() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_totp_upsert_enabled_row_rejected(app.state.store().as_ref()).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn test_store_get_user_by_email_case_insensitive() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_get_user_by_email_case_insensitive(app.state.store().as_ref()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_pg_clock_advance_during_lock_wait_cannot_shrink_lockout() {
+    let app = setup_test_app().await.expect("test app initialization");
+    let url = app.state.config.database_url.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .min_connections(1)
+        .connect(&url)
+        .await
+        .expect("postgres pool");
+    let store = metal_auth::PostgresStore::new(pool.clone());
+    let shared = store.shared_state_store();
+    let key = format!("heldlock_{}", Uuid::new_v4());
+    let base = Utc::now();
+    shared.set_test_now(Some(base));
+    shared
+        .record_rate_hit(&key, Duration::from_secs(60), 5, None, 10)
+        .await
+        .expect("seed held-lock row");
+
+    // Hold the row lock from a raw transaction; the recording below
+    // must sample its clock only after that lock is released.
+    let mut holder = pool.begin().await.expect("holder tx");
+    sqlx::query("SELECT key FROM rate_limit_windows WHERE key = $1 FOR UPDATE")
+        .bind(&key)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("holder lock");
+    let waiting = {
+        let shared = shared.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            shared
+                .record_rate_hit(
+                    &key,
+                    Duration::from_secs(60),
+                    0,
+                    Some(Duration::from_secs(300)),
+                    10,
+                )
+                .await
+                .expect("waiting hit")
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    shared.set_test_now(Some(base + chrono::Duration::seconds(100)));
+    holder.commit().await.expect("holder commit");
+    assert_eq!(
+        waiting.await.expect("waiting task"),
+        RateHitOutcome::Lockout {
+            retry_after_secs: 300,
+            newly_inserted: false
+        }
+    );
+    assert_eq!(
+        shared
+            .remaining_cooldown(&key)
+            .await
+            .expect("cooldown lookup"),
+        Some(300)
+    );
+    shared
+        .reset_rate_key(&key)
+        .await
+        .expect("clear held-lock row");
+    shared.set_test_now(None);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn test_store_shared_state_lifecycle() {
+    let app = setup_test_app().await.expect("test app initialization");
+    assert_shared_state_lifecycle(app.state.store().as_ref()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_store_shared_state_cross_instance() {
+    let app = setup_test_app().await.expect("test app initialization");
+    let store_a = app.state.store();
+    let url = app.state.config.database_url.clone();
+    let pool_b = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .min_connections(1)
+        .connect(&url)
+        .await
+        .expect("second postgres pool");
+    let store_b = metal_auth::PostgresStore::new(pool_b);
+    assert_shared_state_cross_instance(store_a.as_ref(), &store_b).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -972,6 +1961,87 @@ mod mysql_contract_tests {
             return;
         };
         assert_get_user_by_email_case_insensitive(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mysql_clock_advance_during_lock_wait_cannot_shrink_lockout() {
+        let Some(store) = get_mysql_store().await else {
+            eprintln!(
+                "skipping test_mysql_clock_advance_during_lock_wait: MYSQL_DATABASE_URL not set"
+            );
+            return;
+        };
+        let shared = store.shared_state_store();
+        let key = format!("heldlock_{}", Uuid::new_v4());
+        let base = Utc::now();
+        shared.set_test_now(Some(base));
+        shared
+            .record_rate_hit(&key, Duration::from_secs(60), 5, None, 10)
+            .await
+            .expect("seed held-lock row");
+
+        let mut holder = store.pool().begin().await.expect("holder tx");
+        sqlx::query("SELECT `key` FROM rate_limit_windows WHERE `key` = ? FOR UPDATE")
+            .bind(&key)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("holder lock");
+        let waiting = {
+            let shared = shared.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                shared
+                    .record_rate_hit(
+                        &key,
+                        Duration::from_secs(60),
+                        0,
+                        Some(Duration::from_secs(300)),
+                        10,
+                    )
+                    .await
+                    .expect("waiting hit")
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shared.set_test_now(Some(base + chrono::Duration::seconds(100)));
+        holder.commit().await.expect("holder commit");
+        assert_eq!(
+            waiting.await.expect("waiting task"),
+            RateHitOutcome::Lockout {
+                retry_after_secs: 300,
+                newly_inserted: false
+            }
+        );
+        assert_eq!(
+            shared
+                .remaining_cooldown(&key)
+                .await
+                .expect("cooldown lookup"),
+            Some(300)
+        );
+        shared
+            .reset_rate_key(&key)
+            .await
+            .expect("clear held-lock row");
+        shared.set_test_now(None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mysql_shared_state_cross_instance() {
+        let Some(store_a) = get_mysql_store().await else {
+            eprintln!(
+                "skipping test_mysql_shared_state_cross_instance: MYSQL_DATABASE_URL not set"
+            );
+            return;
+        };
+        let Some(store_b) = get_mysql_store().await else {
+            eprintln!(
+                "skipping test_mysql_shared_state_cross_instance: MYSQL_DATABASE_URL not set"
+            );
+            return;
+        };
+        assert_shared_state_lifecycle(&store_a).await;
+        assert_shared_state_cross_instance(&store_a, &store_b).await;
     }
 }
 
@@ -1121,6 +2191,690 @@ mod mongo_contract_tests {
             return;
         };
         assert_get_user_by_email_case_insensitive(&fixture.store).await;
+        fixture.teardown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_mongo_shared_state_cross_instance() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping test_mongo_shared_state_cross_instance: MONGODB_URI not set");
+            return;
+        };
+        let url = std::env::var("MONGODB_URI")
+            .or_else(|_| std::env::var("MONGODB_URL"))
+            .or_else(|_| std::env::var("MONGO_URL"))
+            .unwrap_or_else(|_| panic!("MONGODB_URI unset for the mongo target"));
+        let db_name = fixture
+            .guard
+            .database_name()
+            .expect("mongo fixture database name");
+        let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let mut client_options = mongodb::options::ClientOptions::parse(&url)
+            .await
+            .expect("mongo cross-instance: connect failed");
+        client_options.connect_timeout = Some(Duration::from_secs(3));
+        client_options.server_selection_timeout = Some(Duration::from_secs(3));
+        let client_b = mongodb::Client::with_options(client_options)
+            .expect("mongo cross-instance: client build failed");
+        let db_b = client_b.database(&db_name);
+        metal_auth::db::mongo::indexes::ensure_indexes(&db_b)
+            .await
+            .expect("mongo cross-instance: ensure indexes");
+        let store_b = metal_auth::MongoStore::new(
+            client_b,
+            &db_name,
+            fixture.store.is_replica_set(),
+            allow_standalone,
+        );
+        assert_shared_state_lifecycle(&fixture.store).await;
+        assert_shared_state_cross_instance(&fixture.store, &store_b).await;
+        fixture.teardown().await;
+    }
+
+    async fn capacity_counter_count(store: &metal_auth::MongoStore) -> Option<i64> {
+        let doc = store
+            .db()
+            .collection::<mongodb::bson::Document>(
+                metal_auth::db::mongo::indexes::RATE_LIMIT_CAPACITY_COLLECTION,
+            )
+            .find_one(mongodb::bson::doc! { "_id": "capacity" })
+            .await
+            .expect("read capacity counter");
+        doc.and_then(|doc| doc.get_i64("count").ok())
+    }
+
+    async fn physical_window_count(store: &metal_auth::MongoStore) -> u64 {
+        store
+            .db()
+            .collection::<mongodb::bson::Document>(
+                metal_auth::db::mongo::indexes::RATE_LIMIT_WINDOWS_COLLECTION,
+            )
+            .count_documents(mongodb::bson::doc! {})
+            .await
+            .expect("count window rows")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_counter_reconciles_after_prune_and_reset() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!(
+                "skipping mongo_counter_reconciles_after_prune_and_reset: MONGODB_URI not set"
+            );
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("counter_{suffix}_{name}");
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+
+        // Cap 0 before bootstrap: no counter doc, no movement, no row.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("zero"), window, 5, None, 0)
+                .await
+                .expect("cap zero hit"),
+            RateHitOutcome::CapacityExhausted
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, None);
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+
+        for name in ["k1", "k2"] {
+            shared.set_test_now(Some(at(0)));
+            assert_eq!(
+                shared
+                    .record_rate_hit(&key(name), window, 5, None, 10)
+                    .await
+                    .expect("seed row"),
+                RateHitOutcome::Admitted {
+                    newly_inserted: true
+                }
+            );
+        }
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("exp"), Duration::from_secs(10), 5, None, 10)
+                .await
+                .expect("seed expiring row"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(3));
+        assert_eq!(physical_window_count(&fixture.store).await, 3);
+
+        // Reset decrements exactly once per actual deletion.
+        shared.reset_rate_key(&key("k1")).await.expect("reset k1");
+        shared
+            .reset_rate_key(&key("k1"))
+            .await
+            .expect("reset k1 again");
+        shared
+            .reset_rate_key(&key("missing"))
+            .await
+            .expect("reset missing");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(2));
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+
+        // Simulate the TTL reaper deleting a row behind the counter's back.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("exp2"), Duration::from_secs(10), 5, None, 10)
+                .await
+                .expect("seed ttl-drift row"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        fixture
+            .store
+            .db()
+            .collection::<mongodb::bson::Document>(
+                metal_auth::db::mongo::indexes::RATE_LIMIT_WINDOWS_COLLECTION,
+            )
+            .delete_one(mongodb::bson::doc! { "_id": key("exp2") })
+            .await
+            .expect("simulate ttl delete");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(3));
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+
+        // Prune deletes the expired row and resyncs the counter downward
+        // to the physical count, correcting the TTL drift.
+        shared.set_test_now(Some(at(11)));
+        let pruned = shared.prune_expired().await.expect("prune");
+        assert!(pruned >= 1, "expected the expired row pruned, got {pruned}");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+
+        // Eviction decrements: a new key at cap 1 evicts the unlocked row.
+        shared.set_test_now(Some(at(11)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("k3"), window, 5, None, 1)
+                .await
+                .expect("record over capacity"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+
+        fixture.teardown().await;
+    }
+
+    fn outcome_inserted(outcome: &RateHitOutcome) -> bool {
+        match outcome {
+            RateHitOutcome::Admitted { newly_inserted }
+            | RateHitOutcome::Exceeded { newly_inserted, .. }
+            | RateHitOutcome::Lockout { newly_inserted, .. } => *newly_inserted,
+            RateHitOutcome::CapacityExhausted => false,
+        }
+    }
+
+    async fn barrier_first_time_hits(
+        shared: std::sync::Arc<dyn SharedStateStore>,
+        keys: Vec<String>,
+        window: Duration,
+        max_attempts: u32,
+        cooldown: Option<Duration>,
+        max_entries: usize,
+    ) -> Vec<RateHitOutcome> {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(keys.len()));
+        let mut handles = Vec::new();
+        for key in keys {
+            let shared = shared.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                shared
+                    .record_rate_hit(&key, window, max_attempts, cooldown, max_entries)
+                    .await
+                    .expect("barrier contender hit")
+            }));
+        }
+        let mut outcomes = Vec::new();
+        for handle in handles {
+            outcomes.push(handle.await.expect("contender task"));
+        }
+        outcomes
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_concurrent_first_time_keys_never_exceed_cap() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!(
+                "skipping mongo_concurrent_first_time_keys_never_exceed_cap: MONGODB_URI not set"
+            );
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+        let cooldown = Some(Duration::from_secs(300));
+
+        // Locked seeds fill the cap, so no eviction can matter: 16
+        // barrier-started first-time keys must all be refused.
+        for cap in [1_usize, 2] {
+            let seeds: Vec<String> = (0..cap)
+                .map(|i| format!("conc_{suffix}_fill{cap}_{i}"))
+                .collect();
+            for seed in &seeds {
+                shared.set_test_now(Some(at(0)));
+                assert!(matches!(
+                    shared
+                        .record_rate_hit(seed, window, 0, cooldown, 10)
+                        .await
+                        .expect("seed locked row"),
+                    RateHitOutcome::Lockout {
+                        newly_inserted: true,
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(
+                capacity_counter_count(&fixture.store).await,
+                Some(cap as i64)
+            );
+            assert_eq!(physical_window_count(&fixture.store).await, cap as u64);
+
+            let keys: Vec<String> = (0..16)
+                .map(|i| format!("conc_{suffix}_cap{cap}_{i}"))
+                .collect();
+            shared.set_test_now(Some(at(0)));
+            let outcomes =
+                barrier_first_time_hits(shared.clone(), keys.clone(), window, 5, None, cap).await;
+            let inserted = outcomes.iter().filter(|o| outcome_inserted(o)).count();
+            assert_eq!(
+                inserted, 0,
+                "cap {cap} with {cap} locked seeds admits no first-time key"
+            );
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|o| *o == RateHitOutcome::CapacityExhausted),
+                "cap {cap} contenders must all be capacity refusals: {outcomes:?}"
+            );
+            assert_eq!(physical_window_count(&fixture.store).await, cap as u64);
+            assert_eq!(
+                capacity_counter_count(&fixture.store).await,
+                Some(cap as i64)
+            );
+
+            for seed in &seeds {
+                shared.reset_rate_key(seed).await.expect("clear seed");
+            }
+            for key in &keys {
+                shared.reset_rate_key(key).await.expect("clear contender");
+            }
+            assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+            assert_eq!(physical_window_count(&fixture.store).await, 0);
+        }
+
+        // Evictable variant: unlocked seeds are evictable, but contender
+        // rows are locked on insert, so exactly the cap can land.
+        let seeds: Vec<String> = (0..2)
+            .map(|i| format!("conc_{suffix}_evictseed_{i}"))
+            .collect();
+        for seed in &seeds {
+            shared.set_test_now(Some(at(0)));
+            assert_eq!(
+                shared
+                    .record_rate_hit(seed, window, 5, None, 10)
+                    .await
+                    .expect("seed evictable row"),
+                RateHitOutcome::Admitted {
+                    newly_inserted: true
+                }
+            );
+        }
+        let keys: Vec<String> = (0..16)
+            .map(|i| format!("conc_{suffix}_evict_{i}"))
+            .collect();
+        shared.set_test_now(Some(at(0)));
+        let outcomes =
+            barrier_first_time_hits(shared.clone(), keys.clone(), window, 0, cooldown, 2).await;
+        let inserted = outcomes.iter().filter(|o| outcome_inserted(o)).count();
+        assert_eq!(inserted, 2, "exactly cap-many first-time rows may land");
+        assert!(physical_window_count(&fixture.store).await <= 2);
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+        assert_eq!(
+            capacity_counter_count(&fixture.store).await,
+            Some(physical_window_count(&fixture.store).await as i64)
+        );
+        for seed in &seeds {
+            shared.reset_rate_key(seed).await.expect("clear evict seed");
+        }
+        for key in &keys {
+            shared
+                .reset_rate_key(key)
+                .await
+                .expect("clear evict contender");
+        }
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+
+        fixture.teardown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_same_key_concurrent_no_double_evict() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_same_key_concurrent_no_double_evict: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+
+        let unrelated = format!("samekey_{suffix}_unrelated");
+        shared.set_test_now(Some(at(0)));
+        assert!(matches!(
+            shared
+                .record_rate_hit(&unrelated, window, 0, Some(Duration::from_secs(300)), 10)
+                .await
+                .expect("seed unrelated locked row"),
+            RateHitOutcome::Lockout {
+                newly_inserted: true,
+                ..
+            }
+        ));
+
+        let same_key = format!("samekey_{suffix}_hot");
+        let keys = vec![same_key.clone(); 8];
+        shared.set_test_now(Some(at(0)));
+        let outcomes = barrier_first_time_hits(shared.clone(), keys, window, 20, None, 2).await;
+        let inserted = outcomes.iter().filter(|o| outcome_inserted(o)).count();
+        assert_eq!(inserted, 1, "one row may be inserted for the hot key");
+        assert!(
+            outcomes.iter().all(|o| matches!(
+                o,
+                RateHitOutcome::Admitted { .. } | RateHitOutcome::CapacityExhausted
+            )),
+            "unexpected contender outcome: {outcomes:?}"
+        );
+        assert!(physical_window_count(&fixture.store).await <= 2);
+        assert_eq!(physical_window_count(&fixture.store).await, 2);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(2));
+
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .remaining_cooldown(&unrelated)
+                .await
+                .expect("unrelated cooldown"),
+            Some(300),
+            "the unrelated locked row must survive"
+        );
+
+        shared
+            .reset_rate_key(&same_key)
+            .await
+            .expect("reset hot key");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        shared
+            .reset_rate_key(&unrelated)
+            .await
+            .expect("reset unrelated");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+
+        fixture.teardown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_dual_cap1_and_equal_keys_claim_edges() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_dual_cap1_and_equal_keys_claim_edges: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("dualedge_{suffix}_{name}");
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let window = Duration::from_secs(60);
+        let spec = |max_attempts: u32| RateHitSpec {
+            window,
+            max_attempts,
+            cooldown: None,
+        };
+
+        // Cap 1, both keys new: neither persists and no claim leaks.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hits_dual(&key("a"), spec(5), &key("b"), spec(5), 1)
+                .await
+                .expect("dual at cap 1"),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 0);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+
+        // Equal keys charge once and claim at most one slot.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hits_dual(&key("eq"), spec(5), &key("eq"), spec(5), 1)
+                .await
+                .expect("equal-keys dual at cap 1"),
+            DualRateHitOutcome::Admitted
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        shared.reset_rate_key(&key("eq")).await.expect("clear eq");
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(0));
+
+        // Second-key eval rejection rolls back the first insert and
+        // releases its claim: only the seeded second row remains.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("second"), window, 1, None, 10)
+                .await
+                .expect("seed second key"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        shared.set_test_now(Some(at(1)));
+        assert!(matches!(
+            shared
+                .record_rate_hits_dual(&key("first"), spec(5), &key("second"), spec(1), 10)
+                .await
+                .expect("dual second rejected"),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::Exceeded(_))
+        ));
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+        shared.set_test_now(Some(at(1)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("first"), window, 5, None, 10)
+                .await
+                .expect("first key after rollback"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+
+        fixture.teardown().await;
+    }
+
+    // T3: admission is serialized through the capacity document, so a
+    // concurrent resync (prune) can never erase an in-flight claim and push
+    // the physical row count above the cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_concurrent_admission_and_resync_stays_exact() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!(
+                "skipping mongo_concurrent_admission_and_resync_stays_exact: MONGODB_URI not set"
+            );
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let window = Duration::from_secs(60);
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+
+        let seeds: Vec<String> = (0..4).map(|i| format!("resync_{suffix}_seed{i}")).collect();
+        for seed in &seeds {
+            shared.set_test_now(Some(at(0)));
+            let _ = shared
+                .record_rate_hit(seed, window, 5, None, 10)
+                .await
+                .expect("seed row");
+        }
+
+        let cap = 3_usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut pruners = Vec::new();
+        for _ in 0..2 {
+            let shared = shared.clone();
+            let stop = stop.clone();
+            pruners.push(tokio::spawn(async move {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    shared.prune_expired().await.expect("concurrent prune");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }));
+        }
+
+        let keys: Vec<String> = (0..16).map(|i| format!("resync_{suffix}_hit{i}")).collect();
+        shared.set_test_now(Some(at(0)));
+        let outcomes =
+            barrier_first_time_hits(shared.clone(), keys.clone(), window, 5, None, cap).await;
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for pruner in pruners {
+            pruner.await.expect("join pruner");
+        }
+
+        let physical = physical_window_count(&fixture.store).await;
+        assert!(
+            physical <= cap as u64,
+            "cap overshoot under concurrent resync: {physical} > {cap}"
+        );
+        assert_eq!(
+            capacity_counter_count(&fixture.store).await,
+            Some(physical as i64),
+            "counter must equal the physical count after the dust settles"
+        );
+        // Admission count is not bounded here: eviction-on-success can admit a
+        // new key by replacing an evicted one many times while the physical
+        // count stays at the cap. The cap and counter invariants above are the
+        // T3 proof.
+        assert!(
+            outcomes.iter().all(|o| matches!(
+                o,
+                RateHitOutcome::Admitted { .. } | RateHitOutcome::CapacityExhausted
+            )),
+            "first-time contenders only admit or hit capacity: {outcomes:?}"
+        );
+
+        for seed in &seeds {
+            shared.reset_rate_key(seed).await.expect("clear seed");
+        }
+        for key in &keys {
+            shared.reset_rate_key(key).await.expect("clear hit");
+        }
+        fixture.teardown().await;
+    }
+
+    // T4: the windows collection has no TTL index, and admission itself
+    // deletes an expired row and decrements the counter, so a new key is
+    // admitted at capacity instead of being falsely rejected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_expired_window_frees_slot_for_new_key() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_expired_window_frees_slot_for_new_key: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("expired_{suffix}_{name}");
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+
+        // No TTL index may exist on rate_limit_windows any more.
+        let windows = fixture.store.db().collection::<mongodb::bson::Document>(
+            metal_auth::db::mongo::indexes::RATE_LIMIT_WINDOWS_COLLECTION,
+        );
+        let mut cursor = windows.list_indexes().await.expect("list indexes");
+        while cursor.advance().await.expect("advance cursor") {
+            let model = cursor.deserialize_current().expect("deserialize index");
+            assert!(
+                model.options.and_then(|o| o.expire_after).is_none(),
+                "rate_limit_windows must not carry a TTL index"
+            );
+        }
+
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("short"), Duration::from_secs(10), 5, None, 10)
+                .await
+                .expect("seed short window"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        // Past expiry, at cap 1: the expired row is deleted and counted down
+        // by admission itself, so the new key fits.
+        shared.set_test_now(Some(at(11)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("new"), Duration::from_secs(60), 5, None, 1)
+                .await
+                .expect("new key at cap after expiry"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        shared.reset_rate_key(&key("new")).await.expect("clear new");
+        fixture.teardown().await;
+    }
+
+    // T6: a dual that cannot fit must not evict a victim on its way to the
+    // rejection. Eviction happens only after both charges admit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mongo_failed_dual_preserves_victim_window() {
+        let Some(fixture) = get_mongo_store().await else {
+            eprintln!("skipping mongo_failed_dual_preserves_victim_window: MONGODB_URI not set");
+            return;
+        };
+        let shared = fixture.store.shared_state_store();
+        let suffix = Uuid::new_v4();
+        let key = |name: &str| format!("victim_{suffix}_{name}");
+        let window = Duration::from_secs(60);
+        let base = Utc::now();
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let spec = RateHitSpec {
+            window,
+            max_attempts: 5,
+            cooldown: None,
+        };
+
+        // max_attempts 1: a second hit on the victim yields Exceeded only if
+        // its recorded attempt survived; an evicted key would insert anew.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hit(&key("v"), window, 1, None, 10)
+                .await
+                .expect("seed victim"),
+            RateHitOutcome::Admitted {
+                newly_inserted: true
+            }
+        );
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        // Cap 1, one evictable victim, two new keys: only one slot can ever
+        // exist, so the dual must refuse without evicting the victim.
+        shared.set_test_now(Some(at(0)));
+        assert_eq!(
+            shared
+                .record_rate_hits_dual(&key("a"), spec, &key("b"), spec, 1)
+                .await
+                .expect("dual cannot fit"),
+            DualRateHitOutcome::SecondRejected(RateHitRejection::CapacityExhausted)
+        );
+        assert_eq!(physical_window_count(&fixture.store).await, 1);
+        assert_eq!(capacity_counter_count(&fixture.store).await, Some(1));
+
+        shared.set_test_now(Some(at(0)));
+        assert!(
+            matches!(
+                shared
+                    .record_rate_hit(&key("v"), window, 1, None, 10)
+                    .await
+                    .expect("victim after failed dual"),
+                RateHitOutcome::Exceeded { .. }
+            ),
+            "the victim must keep its budget after a rejected dual"
+        );
+
+        shared
+            .reset_rate_key(&key("v"))
+            .await
+            .expect("clear victim");
         fixture.teardown().await;
     }
 }

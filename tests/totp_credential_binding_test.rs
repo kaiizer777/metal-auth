@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use common::{
     DB_LOCK, TestApp, challenge, count_sessions_for_user, dynamic_ip, dynamic_password,
-    enabled_user, setup_test_app, totp_code, user_id_for_email,
+    enabled_user, next_totp_code, setup_test_app, user_id_for_email,
 };
 use metal_auth::{ErrorCode, crypto::token::generate_token};
 use serde_json::json;
@@ -25,11 +25,11 @@ use uuid::Uuid;
 
 /// Reset the password through the service and return the user plus the superseded credential.
 async fn reset_password(app: &TestApp, email: &str, new_password: &str) -> (Uuid, String) {
-    let user_id = user_id_for_email(&app.pool, email).await;
+    let user_id = user_id_for_email(app.pool(), email).await;
     let pre_reset_hash: String =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("read pre-reset credential");
 
@@ -40,7 +40,7 @@ async fn reset_password(app: &TestApp, email: &str, new_password: &str) -> (Uuid
     .bind(token_hash.as_slice())
     .bind(user_id)
     .bind(Utc::now() + Duration::hours(1))
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("insert reset token");
 
@@ -65,7 +65,7 @@ async fn insert_pre_reset_challenge(app: &TestApp, user_id: Uuid, pre_reset_hash
     .bind(token_hash.as_slice())
     .bind(Utc::now() + Duration::minutes(5))
     .bind(pre_reset_hash)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("insert challenge");
 
@@ -84,7 +84,7 @@ async fn link_provider(app: &TestApp, user_id: Uuid, email: &str, provider: &str
     .bind(provider)
     .bind(format!("{provider}-uid-{}", Uuid::new_v4().simple()))
     .bind(email)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("link provider");
 }
@@ -92,7 +92,7 @@ async fn link_provider(app: &TestApp, user_id: Uuid, email: &str, provider: &str
 async fn live_credential_hash(app: &TestApp, user_id: Uuid) -> String {
     sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("read live credential")
 }
@@ -100,7 +100,7 @@ async fn live_credential_hash(app: &TestApp, user_id: Uuid) -> String {
 async fn challenge_row_count(app: &TestApp, user_id: Uuid) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM two_factor_tokens WHERE user_id = $1")
         .bind(user_id)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .expect("count challenges")
 }
@@ -117,7 +117,7 @@ async fn pre_reset_challenge_is_not_redeemable_after_a_reset() {
 
     let (user_id, pre_reset_hash) = reset_password(&app, &email, &dynamic_password()).await;
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         0,
         "the reset purges every session, so the only session a success could add is a new one"
     );
@@ -128,7 +128,7 @@ async fn pre_reset_challenge_is_not_redeemable_after_a_reset() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &ip,
         )
         .await;
@@ -141,7 +141,7 @@ async fn pre_reset_challenge_is_not_redeemable_after_a_reset() {
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TwoFactorTokenInvalid));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         0,
         "the rejected redemption must not mint a session"
     );
@@ -178,7 +178,7 @@ async fn stale_challenge_is_not_redeemable_with_a_backup_code() {
         resp.body_str
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TwoFactorTokenInvalid));
-    assert_eq!(count_sessions_for_user(&app.pool, user_id).await, 0);
+    assert_eq!(count_sessions_for_user(app.pool(), user_id).await, 0);
 }
 
 #[tokio::test]
@@ -190,11 +190,11 @@ async fn unlink_purges_pending_challenge_for_totp_code() {
     let ip = dynamic_ip();
     let (email, _password, secret, _backup_codes, _enrollment_session) =
         enabled_user(&app, &ip).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     // Password user plus two links: the guard must let one provider go.
     link_provider(&app, user_id, &email, "google").await;
     link_provider(&app, user_id, &email, "github").await;
-    let baseline = count_sessions_for_user(&app.pool, user_id).await;
+    let baseline = count_sessions_for_user(app.pool(), user_id).await;
 
     // Same snapshot an OAuth mint writes: the live hash, untouched by the unlink.
     let live_hash = live_credential_hash(&app, user_id).await;
@@ -225,7 +225,7 @@ async fn unlink_purges_pending_challenge_for_totp_code() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &ip,
         )
         .await;
@@ -237,7 +237,7 @@ async fn unlink_purges_pending_challenge_for_totp_code() {
         resp.body_str
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TwoFactorTokenInvalid));
-    assert_eq!(count_sessions_for_user(&app.pool, user_id).await, baseline);
+    assert_eq!(count_sessions_for_user(app.pool(), user_id).await, baseline);
 }
 
 #[tokio::test]
@@ -249,10 +249,10 @@ async fn unlink_purges_pending_challenge_for_backup_code() {
     let ip = dynamic_ip();
     let (email, _password, _secret, backup_codes, _enrollment_session) =
         enabled_user(&app, &ip).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     link_provider(&app, user_id, &email, "google").await;
     link_provider(&app, user_id, &email, "github").await;
-    let baseline = count_sessions_for_user(&app.pool, user_id).await;
+    let baseline = count_sessions_for_user(app.pool(), user_id).await;
 
     let live_hash = live_credential_hash(&app, user_id).await;
     let challenge_token = app
@@ -284,7 +284,7 @@ async fn unlink_purges_pending_challenge_for_backup_code() {
         resp.body_str
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TwoFactorTokenInvalid));
-    assert_eq!(count_sessions_for_user(&app.pool, user_id).await, baseline);
+    assert_eq!(count_sessions_for_user(app.pool(), user_id).await, baseline);
 }
 
 #[tokio::test]
@@ -296,14 +296,14 @@ async fn challenge_minted_for_the_live_credential_redeems() {
     let ip = dynamic_ip();
     let (email, password, secret, _backup_codes, _enrollment_session) =
         enabled_user(&app, &ip).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let baseline = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let baseline = count_sessions_for_user(app.pool(), user_id).await;
 
     let challenge_token = challenge(&app, &email, &password).await;
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &ip,
         )
         .await;
@@ -315,7 +315,7 @@ async fn challenge_minted_for_the_live_credential_redeems() {
         resp.body_str
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         baseline + 1
     );
     assert_eq!(challenge_row_count(&app, user_id).await, 0);

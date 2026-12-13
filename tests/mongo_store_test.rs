@@ -1,5 +1,7 @@
 #![cfg(feature = "mongodb")]
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -17,6 +19,7 @@ use metal_auth::{
                 EmailOutboxDoc, OAuthAccountDoc, PasswordResetTokenDoc, SessionDoc, TotpSecretDoc,
                 TotpUsedCodeDoc, TwoFactorTokenDoc, UserDoc, VerificationTokenDoc,
             },
+            outbox::claim_pending_outbox,
         },
     },
     error::DbError,
@@ -27,7 +30,7 @@ use mongodb::{
 };
 use uuid::Uuid;
 
-async fn get_test_mongo_store() -> Option<MongoStore> {
+async fn test_mongo_client() -> (Client, String) {
     dotenvy::dotenv().ok();
     let url = std::env::var("MONGODB_URI")
         .or_else(|_| std::env::var("MONGODB_URL"))
@@ -38,9 +41,6 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
         panic!("MONGODB_URI must be a mongodb:// URL for the mongo target");
     }
     let db_name = std::env::var("MONGO_DATABASE").unwrap_or_else(|_| "metal_auth_test".to_string());
-    let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
 
     let mut client_options = mongodb::options::ClientOptions::parse(&url)
         .await
@@ -49,6 +49,14 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
     client_options.server_selection_timeout = Some(Duration::from_secs(3));
     let client = Client::with_options(client_options)
         .expect("mongo_store_test: client build failed; a failure, not a skip");
+    (client, db_name)
+}
+
+async fn get_test_mongo_store() -> Option<MongoStore> {
+    let allow_standalone = std::env::var("MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let (client, db_name) = test_mongo_client().await;
     let db = client.database(&db_name);
     db.run_command(doc! { "ping": 1 })
         .await
@@ -71,6 +79,42 @@ async fn get_test_mongo_store() -> Option<MongoStore> {
 
     let store = MongoStore::new(client, &db_name, is_replica_set, allow_standalone);
     Some(store)
+}
+
+fn mongo_test_config(db_name: &str) -> Config {
+    // Full literal: Config::default() is postgres-backed and panics on its
+    // own debug_assert in mongodb-only builds, so it must not appear here.
+    let cfg = Config {
+        database_url: format!("mongodb://127.0.0.1:27017/{db_name}"),
+        backend: DatabaseBackend::Mongodb,
+        mongo: Some(MongoConfig {
+            database_name: db_name.into(),
+            allow_non_transactional_standalone: false,
+        }),
+        port: 3000,
+        allowed_origins: vec![],
+        allowed_methods: vec![],
+        allowed_headers: vec![],
+        max_connections: 30,
+        min_connections: 5,
+        base_url: "https://example.com".into(),
+        email_dispatch_timeout: Duration::from_secs(5),
+        async_email_dispatch: true,
+        outbox_poll_interval: Duration::from_millis(50),
+        outbox_batch_size: 50,
+        outbox_max_retries: 5,
+        outbox_initial_backoff: Duration::from_secs(1),
+        outbox_max_backoff: Duration::from_secs(300),
+        outbox_sent_retention: Duration::from_secs(86400),
+        session: metal_auth::SessionConfig::default(),
+        rate_limit: metal_auth::RateLimitConfig::default(),
+        oauth: metal_auth::OAuthConfig::default(),
+        totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
+    };
+    debug_assert!(cfg.validate().is_ok());
+    cfg
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -123,6 +167,8 @@ fn test_mongo_config_validation_requires_database() {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     };
     let err = cfg.validate().unwrap_err();
     assert!(matches!(
@@ -162,6 +208,7 @@ fn test_mongo_models_bson_roundtrip() {
         email_verified: false,
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let user_bson = bson::to_document(&user_doc).expect("serialize UserDoc");
     assert_eq!(user_bson.get_str("email").unwrap(), "alice@example.com");
@@ -179,6 +226,7 @@ fn test_mongo_models_bson_roundtrip() {
         created_at: bson::DateTime::from_chrono(now),
         last_active_at: bson::DateTime::from_chrono(now),
         absolute_expires_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let session_bson = bson::to_document(&session_doc).expect("serialize SessionDoc");
     let session_roundtrip: SessionDoc =
@@ -262,6 +310,7 @@ fn test_mongo_models_bson_roundtrip() {
         backup_codes: serde_json::json!(["code1", "code2"]),
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let totp_bson = bson::to_document(&totp_doc).expect("serialize TotpSecretDoc");
     let totp_roundtrip: TotpSecretDoc =
@@ -315,6 +364,7 @@ fn test_mongo_models_debug_redaction() {
         email_verified: false,
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let debug = format!("{user:?}");
     assert!(!debug.contains("super_secret_argon_hash"));
@@ -329,6 +379,7 @@ fn test_mongo_models_debug_redaction() {
         created_at: bson::DateTime::from_chrono(now),
         last_active_at: bson::DateTime::from_chrono(now),
         absolute_expires_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let debug = format!("{session:?}");
     assert!(!debug.contains("secret_token_string"));
@@ -360,6 +411,7 @@ fn test_mongo_models_debug_redaction() {
         backup_codes: serde_json::json!(["backup_code_1"]),
         created_at: bson::DateTime::from_chrono(now),
         updated_at: bson::DateTime::from_chrono(now),
+        version: 0,
     };
     let debug = format!("{totp:?}");
     assert!(!debug.contains("aes_encrypted_key"));
@@ -392,6 +444,61 @@ async fn test_mongo_standalone_opt_in_allows_pseudo_transaction() {
     assert!(begin_res.is_ok());
     let tx = begin_res.unwrap();
     assert!(tx.commit().await.is_ok());
+}
+
+#[tokio::test]
+async fn test_mongo_standalone_no_opt_in_invalidate_by_hash_falls_back_to_delete() {
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .expect("mongo_store_test: ping failed; a failure, not a skip");
+    ensure_indexes(&db)
+        .await
+        .expect("create mongo indexes for standalone fallback store");
+    // Force the standalone-no-opt-in topology regardless of the server.
+    let store = MongoStore::new(client, &db_name, false, false);
+    let email = format!("standalone_fallback_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    let token_hash = format!("standalone_fallback_{}", Uuid::new_v4());
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &token_hash,
+            "bearer",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create session");
+
+    let session_service = metal_auth::SessionService::new(
+        std::sync::Arc::new(store.clone()) as std::sync::Arc<dyn metal_auth::DatabaseStore>,
+        std::sync::Arc::new(mongo_test_config(&db_name)),
+    );
+    session_service
+        .invalidate_by_hash(&token_hash)
+        .await
+        .expect("standalone fallback delete must succeed");
+    assert!(
+        store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("read session after fallback")
+            .is_none(),
+        "session must be gone after fallback delete"
+    );
+    session_service
+        .invalidate_by_hash(&format!("standalone_missing_{}", Uuid::new_v4()))
+        .await
+        .expect("nonexistent hash is idempotent Ok");
+    let _ = store.users().delete_user(user.id).await;
 }
 
 #[test]
@@ -821,6 +928,58 @@ async fn test_mongo_outbox_lifecycle() {
         .await
         .expect("clean sent outbox");
     assert!(cleaned >= 1);
+}
+
+#[tokio::test]
+async fn claim_pending_outbox_returns_rows_claimed_before_the_budget_elapses() {
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .expect("mongo_store_test: ping failed; a failure, not a skip");
+
+    let coll = db.collection::<EmailOutboxDoc>(EMAIL_OUTBOX_COLLECTION);
+    let prefix = format!("partial_claim_{}", Uuid::new_v4());
+    let now = Utc::now();
+    let docs: Vec<EmailOutboxDoc> = (0..2000)
+        .map(|i| EmailOutboxDoc {
+            id: bson::Uuid::from(Uuid::new_v4()),
+            recipient: format!("{prefix}_{i}@example.com"),
+            email_type: "verification".into(),
+            payload: serde_json::json!({ "i": i }),
+            status: OUTBOX_STATUS_PENDING.into(),
+            retry_count: 0,
+            next_retry_at: bson::DateTime::from_chrono(now - chrono::Duration::seconds(1)),
+            created_at: bson::DateTime::from_chrono(now),
+            sent_at: None,
+            error_log: None,
+        })
+        .collect();
+    coll.insert_many(&docs)
+        .await
+        .expect("seed pending outbox rows");
+
+    let claimed = claim_pending_outbox(
+        &db,
+        None,
+        2000,
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    )
+    .await
+    .expect("an elapsed budget returns the claims made so far, not an error");
+    assert!(
+        !claimed.is_empty(),
+        "rows claimed before the budget elapsed must not be discarded"
+    );
+    assert!(
+        claimed.len() < 2000,
+        "the budget must stop the batch instead of running it unbounded"
+    );
+
+    coll.delete_many(doc! { "recipient": { "$regex": format!("^{prefix}_") } })
+        .await
+        .expect("clean up seeded rows");
 }
 
 #[tokio::test]
@@ -2267,4 +2426,799 @@ async fn test_mongo_tx_drop_aborts_transaction() {
         user_after.expect("create user with identical email after drop abort must succeed");
     assert_eq!(user_after.email, email);
     let _ = store.users().delete_user(user_after.id).await;
+}
+
+async fn hello_local_time(db: &mongodb::Database) -> chrono::DateTime<chrono::Utc> {
+    let reply = db
+        .run_command(doc! { "hello": 1 })
+        .await
+        .expect("hello command");
+    reply
+        .get_datetime("localTime")
+        .expect("hello localTime")
+        .to_chrono()
+}
+
+#[tokio::test]
+async fn test_mongo_tx_now_matches_server_hello_time() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_tx_now_matches_server_hello_time: MONGO_URL not set");
+        return;
+    };
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    let server_before = hello_local_time(&db).await;
+
+    let mut tx = match store.begin().await {
+        Ok(tx) => tx,
+        Err(AppError::TransactionNotSupported) => return,
+        Err(e) => panic!("begin tx: {e:?}"),
+    };
+    let tx_now = tx.now().await.expect("tx now from hello");
+    tx.rollback().await.expect("rollback");
+
+    let server_after = hello_local_time(&db).await;
+    assert!(
+        tx_now >= server_before - chrono::Duration::seconds(5)
+            && tx_now <= server_after + chrono::Duration::seconds(5),
+        "tx now {tx_now} must sit on the server hello clock window [{server_before}, {server_after}]"
+    );
+}
+
+#[tokio::test]
+async fn test_mongo_guarded_insert_arbitrates_on_server_time() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!(
+            "skipping test_mongo_guarded_insert_arbitrates_on_server_time: MONGO_URL not set"
+        );
+        return;
+    };
+    let (client, db_name) = test_mongo_client().await;
+    let db = client.database(&db_name);
+    let email = format!("srvtime_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    let server_now = hello_local_time(&db).await;
+    let used_at = server_now - chrono::Duration::seconds(10);
+    let prune_cutoff = used_at - chrono::Duration::seconds(120);
+
+    let expired_hash = [77u8; 32];
+    let inserted = store
+        .totp()
+        .record_used_code_guarded(
+            user.id,
+            &expired_hash,
+            used_at,
+            server_now - chrono::Duration::seconds(1),
+            prune_cutoff,
+        )
+        .await
+        .expect("guarded insert with passed window");
+    assert!(!inserted, "window ended before server time must not insert");
+    assert!(
+        !store
+            .totp()
+            .is_code_used(user.id, &expired_hash)
+            .await
+            .expect("is_code_used"),
+        "no tombstone may be written for a passed window"
+    );
+
+    let live_hash = [78u8; 32];
+    let inserted = store
+        .totp()
+        .record_used_code_guarded(
+            user.id,
+            &live_hash,
+            used_at,
+            server_now + chrono::Duration::seconds(60),
+            prune_cutoff,
+        )
+        .await
+        .expect("guarded insert with live window");
+    assert!(inserted, "window still open on server clock must insert");
+    assert!(
+        store
+            .totp()
+            .is_code_used(user.id, &live_hash)
+            .await
+            .expect("is_code_used"),
+        "tombstone present after live-window insert"
+    );
+    let _ = store.users().delete_user(user.id).await;
+}
+
+// ─── Fence conflict proofs (replica set only; fences are inert standalone) ───
+
+#[tokio::test]
+async fn test_mongo_user_fence_conflicts_concurrent_writer() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_user_fence_conflicts_concurrent_writer: MONGO_URL not set");
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping fence test: not a replica set");
+        return;
+    }
+    let email = format!("fenceu_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+
+    let mut tx_a = store.begin().await.expect("begin tx a");
+    tx_a.users()
+        .get_password_hash_locked(user.id)
+        .await
+        .expect("tx a fences user")
+        .expect("user present");
+    let email_a2 = format!("fenceu_a_{}@example.com", Uuid::new_v4());
+    tx_a.users()
+        .create_user(&email_a2, "hash")
+        .await
+        .expect("tx a writes distinct doc");
+
+    let mut tx_b = store.begin().await.expect("begin tx b");
+    let b_fenced = tx_b.users().get_password_hash_locked(user.id).await;
+    let b_result: Result<(), AppError> = async {
+        b_fenced?;
+        let email_b2 = format!("fenceu_b_{}@example.com", Uuid::new_v4());
+        tx_b.users().create_user(&email_b2, "hash").await?;
+        tx_b.commit().await
+    }
+    .await;
+
+    let a_result = tx_a.commit().await;
+    match (&a_result, &b_result) {
+        (Ok(()), Err(AppError::Database(_))) => {}
+        (Ok(()), Err(other)) => {
+            panic!("tx b must fail with a database write conflict, got {other:?}")
+        }
+        (Err(_), Ok(())) => panic!("both fence writers cannot commit; tx a lost unexpectedly"),
+        (Ok(()), Ok(())) => panic!("exactly one concurrent fence writer must fail"),
+        (Err(e), Err(other)) => panic!("exactly one must succeed: a={e:?} b={other:?}"),
+    }
+    let _ = store.users().delete_user(user.id).await;
+}
+
+#[tokio::test]
+async fn test_mongo_factor_fence_conflicts_concurrent_writer() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!(
+            "skipping test_mongo_factor_fence_conflicts_concurrent_writer: MONGO_URL not set"
+        );
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping fence test: not a replica set");
+        return;
+    }
+    let email = format!("fencef_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+    store
+        .totp()
+        .upsert_secret(user.id, &[1, 2, 3], serde_json::json!(["bc1"]))
+        .await
+        .expect("seed factor row");
+
+    let mut tx_a = store.begin().await.expect("begin tx a");
+    assert!(
+        !tx_a
+            .totp()
+            .is_totp_enabled_locked(user.id)
+            .await
+            .expect("tx a fences factor")
+    );
+    let email_a2 = format!("fencef_a_{}@example.com", Uuid::new_v4());
+    tx_a.users()
+        .create_user(&email_a2, "hash")
+        .await
+        .expect("tx a writes distinct doc");
+
+    let mut tx_b = store.begin().await.expect("begin tx b");
+    let b_fenced = tx_b.totp().is_totp_enabled_locked(user.id).await;
+    let b_result: Result<(), AppError> = async {
+        b_fenced?;
+        let email_b2 = format!("fencef_b_{}@example.com", Uuid::new_v4());
+        tx_b.users().create_user(&email_b2, "hash").await?;
+        tx_b.commit().await
+    }
+    .await;
+
+    let a_result = tx_a.commit().await;
+    match (&a_result, &b_result) {
+        (Ok(()), Err(AppError::Database(_))) => {}
+        (Ok(()), Err(other)) => {
+            panic!("tx b must fail with a database write conflict, got {other:?}")
+        }
+        (Err(_), Ok(())) => panic!("both fence writers cannot commit; tx a lost unexpectedly"),
+        (Ok(()), Ok(())) => panic!("exactly one concurrent fence writer must fail"),
+        (Err(e), Err(other)) => panic!("exactly one must succeed: a={e:?} b={other:?}"),
+    }
+    let _ = store.users().delete_user(user.id).await;
+}
+
+// A6 Arm 3 (store-level regression record): shared user-doc fence. Both
+// orderings must show exactly one Database failure surfacing at the
+// second fencer's fence op or its commit (Mongo may surface the
+// conflict at either point); the surfaced stage is logged per ordering.
+#[tokio::test]
+async fn test_mongo_a6_user_fence_probe_both_orderings() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_a6_user_fence_probe_both_orderings: MONGO_URL not set");
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping A6 Arm 3: not a replica set");
+        return;
+    }
+
+    // Ordering A: link fences first and holds; revoke pipeline fails;
+    // link commits; fresh revoke retry succeeds.
+    {
+        let email = format!("a6probea_{}@example.com", Uuid::new_v4());
+        let user = store
+            .users()
+            .create_user(&email, "hash")
+            .await
+            .expect("create user A");
+        let token_hash = format!("a6probea_{}", Uuid::new_v4());
+        let provider_user_id = format!("pid-a-{}", Uuid::new_v4());
+        store
+            .sessions()
+            .create_session(
+                user.id,
+                &token_hash,
+                "bearer",
+                None,
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .await
+            .expect("create session A");
+
+        let mut link_tx = store.begin().await.expect("begin link tx A");
+        link_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("link user fence A")
+            .expect("user present A");
+        let live = link_tx
+            .sessions()
+            .get_session_locked(&token_hash, user.id)
+            .await
+            .expect("link session fence A")
+            .is_some();
+        assert!(live, "ordering A: session live at link fence");
+        link_tx
+            .oauth()
+            .link_account(user.id, "google", &provider_user_id, &email)
+            .await
+            .expect("link write A");
+
+        let (revoke_pipeline, surface) = a6_revoke_pipeline(&store, user.id, &token_hash).await;
+        eprintln!("A6 Arm 3 ordering A: second fencer (revoke) surfaced at {surface}");
+        assert!(
+            matches!(revoke_pipeline, Err(AppError::Database(_))),
+            "ordering A: revoke pipeline must be Err(Database), got {revoke_pipeline:?}"
+        );
+
+        let link_commit = link_tx.commit().await;
+        assert!(
+            link_commit.is_ok(),
+            "ordering A: first fencer (link) commit must be Ok, got {link_commit:?}"
+        );
+
+        let (retry, _) = a6_revoke_pipeline(&store, user.id, &token_hash).await;
+        assert!(
+            retry.is_ok(),
+            "ordering A: revoke retry must succeed, got {retry:?}"
+        );
+        assert!(
+            store
+                .sessions()
+                .get_session_by_token_hash(&token_hash)
+                .await
+                .expect("read session after A retry")
+                .is_none(),
+            "ordering A: session must be gone after revoke retry"
+        );
+        assert!(
+            store
+                .oauth()
+                .get_account("google", &provider_user_id)
+                .await
+                .expect("read linked identity A")
+                .is_some(),
+            "ordering A: linked identity must be present"
+        );
+        let _ = store.users().delete_user(user.id).await;
+    }
+
+    // Ordering B: revoke fences first and holds; link pipeline fails;
+    // revoke commits; fresh link-shaped re-read sees no session and
+    // writes no identity.
+    {
+        let email = format!("a6probeb_{}@example.com", Uuid::new_v4());
+        let user = store
+            .users()
+            .create_user(&email, "hash")
+            .await
+            .expect("create user B");
+        let token_hash = format!("a6probeb_{}", Uuid::new_v4());
+        let provider_user_id = format!("pid-b-{}", Uuid::new_v4());
+        store
+            .sessions()
+            .create_session(
+                user.id,
+                &token_hash,
+                "bearer",
+                None,
+                Utc::now() + chrono::Duration::hours(1),
+            )
+            .await
+            .expect("create session B");
+
+        let mut revoke_tx = store.begin().await.expect("begin revoke tx B");
+        revoke_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("revoke user fence B")
+            .expect("user present B");
+        revoke_tx
+            .sessions()
+            .delete_by_token_hash(&token_hash)
+            .await
+            .expect("revoke delete B");
+
+        let (link_pipeline, surface) =
+            a6_link_pipeline(&store, user.id, &token_hash, &provider_user_id, &email).await;
+        eprintln!("A6 Arm 3 ordering B: second fencer (link) surfaced at {surface}");
+        assert!(
+            matches!(link_pipeline, Err(AppError::Database(_))),
+            "ordering B: link pipeline must be Err(Database), got {link_pipeline:?}"
+        );
+
+        let revoke_commit = revoke_tx.commit().await;
+        assert!(
+            revoke_commit.is_ok(),
+            "ordering B: first fencer (revoke) commit must be Ok, got {revoke_commit:?}"
+        );
+
+        let mut retry_tx = store.begin().await.expect("begin link retry B");
+        retry_tx
+            .users()
+            .get_password_hash_locked(user.id)
+            .await
+            .expect("link retry user fence B")
+            .expect("user present B");
+        let session = retry_tx
+            .sessions()
+            .get_session_locked(&token_hash, user.id)
+            .await
+            .expect("link retry session read B");
+        assert!(
+            session.is_none(),
+            "ordering B: retry session read must find no session"
+        );
+        let _ = retry_tx.rollback().await;
+        assert!(
+            store
+                .oauth()
+                .get_account("google", &provider_user_id)
+                .await
+                .expect("read linked identity B")
+                .is_none(),
+            "ordering B: no identity may be written"
+        );
+        let _ = store.users().delete_user(user.id).await;
+    }
+}
+
+// Revoke-shaped tx body (begin -> user fence -> delete -> commit),
+// returning the failing stage: a pre-commit op stage, "commit", or
+// "ok". The caller asserts the error shape and logs the stage.
+async fn a6_revoke_pipeline(
+    store: &MongoStore,
+    user_id: Uuid,
+    token_hash: &str,
+) -> (Result<(), AppError>, &'static str) {
+    let mut tx = match store.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return (Err(e), "begin"),
+    };
+    if let Err(e) = tx.users().get_password_hash_locked(user_id).await {
+        let _ = tx.rollback().await;
+        return (Err(e), "fence-op");
+    }
+    if let Err(e) = tx.sessions().delete_by_token_hash(token_hash).await {
+        let _ = tx.rollback().await;
+        return (Err(e), "delete-op");
+    }
+    match tx.commit().await {
+        Ok(()) => (Ok(()), "ok"),
+        Err(e) => (Err(e), "commit"),
+    }
+}
+
+// Link-shaped tx body (begin -> user fence -> locked session read ->
+// identity write -> commit), returning the failing stage as above.
+async fn a6_link_pipeline(
+    store: &MongoStore,
+    user_id: Uuid,
+    token_hash: &str,
+    provider_user_id: &str,
+    email: &str,
+) -> (Result<(), AppError>, &'static str) {
+    let mut tx = match store.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return (Err(e), "begin"),
+    };
+    if let Err(e) = tx.users().get_password_hash_locked(user_id).await {
+        let _ = tx.rollback().await;
+        return (Err(e), "fence-op");
+    }
+    match tx.sessions().get_session_locked(token_hash, user_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => panic!("link pipeline: session must be live in snapshot"),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return (Err(e), "session-op");
+        }
+    }
+    if let Err(e) = tx
+        .oauth()
+        .link_account(user_id, "google", provider_user_id, email)
+        .await
+    {
+        let _ = tx.rollback().await;
+        return (Err(e), "link-op");
+    }
+    match tx.commit().await {
+        Ok(()) => (Ok(()), "ok"),
+        Err(e) => (Err(e), "commit"),
+    }
+}
+
+// A6 Arms 1-2: real service bodies against a held manual rival
+// transaction. The held transaction is the barrier: it is simply not
+// committed while the real body runs to completion.
+
+#[derive(Debug)]
+struct A6MockProvider {
+    user_info: metal_auth::UserInfo,
+}
+
+#[async_trait::async_trait]
+impl metal_auth::OAuthProvider for A6MockProvider {
+    fn id(&self) -> &'static str {
+        "google"
+    }
+
+    fn auth_url(&self, state: &str, code_challenge: &str) -> String {
+        format!("https://mock.provider/auth?state={state}&code_challenge={code_challenge}")
+    }
+
+    async fn exchange_code(
+        &self,
+        _code: &str,
+        _code_verifier: &str,
+    ) -> Result<metal_auth::TokenResponse, AppError> {
+        Ok(metal_auth::TokenResponse {
+            access_token: "mock_access_token".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: None,
+            expires_in: Some(3600),
+            id_token: None,
+            raw: HashMap::new(),
+        })
+    }
+
+    async fn fetch_user_info(
+        &self,
+        _tokens: &metal_auth::TokenResponse,
+    ) -> Result<metal_auth::UserInfo, AppError> {
+        Ok(self.user_info.clone())
+    }
+}
+
+fn a6_session_service(store: &MongoStore) -> metal_auth::SessionService {
+    let store_arc: Arc<dyn DatabaseStore> = Arc::new(store.clone());
+    let cfg = mongo_test_config(store.db().name());
+    metal_auth::SessionService::new(store_arc, Arc::new(cfg))
+}
+
+fn a6_oauth_service(
+    store: &MongoStore,
+    user_info: metal_auth::UserInfo,
+) -> metal_auth::OAuthService {
+    let mut cfg = mongo_test_config(store.db().name());
+    cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
+    let cfg_arc = Arc::new(cfg);
+    let store_arc: Arc<dyn DatabaseStore> = Arc::new(store.clone());
+    let session_service = Arc::new(metal_auth::SessionService::new(
+        Arc::clone(&store_arc),
+        Arc::clone(&cfg_arc),
+    ));
+    let totp_service = Arc::new(metal_auth::TotpService::new(
+        Arc::clone(&store_arc),
+        Arc::clone(&cfg_arc),
+        Arc::new(metal_auth::AppConfig::default()),
+    ));
+    let mut providers: HashMap<String, Arc<dyn metal_auth::OAuthProvider>> = HashMap::new();
+    providers.insert("google".to_string(), Arc::new(A6MockProvider { user_info }));
+    metal_auth::OAuthService::with_providers(
+        Arc::clone(&store_arc),
+        cfg_arc,
+        session_service,
+        totp_service,
+        providers,
+        store_arc.shared_state_store(),
+    )
+}
+
+fn a6_state_token(auth_url: &str) -> String {
+    auth_url
+        .split("state=")
+        .nth(1)
+        .expect("auth url carries a state")
+        .split('&')
+        .next()
+        .expect("state value")
+        .to_string()
+}
+
+// Arm 1: real revoke vs held manual link tx. The real revoke exhausts
+// its retries with Err(Database) while the link tx is held, the
+// session stays live; after the link commits, the real revoke
+// succeeds and the identity stands.
+#[tokio::test]
+async fn test_mongo_a6_arm1_real_revoke_vs_held_link_tx() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_a6_arm1_real_revoke_vs_held_link_tx: MONGO_URL not set");
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping A6 Arm 1: not a replica set");
+        return;
+    }
+    let email = format!("a6arm1_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user Arm1");
+    let token_hash = format!("a6arm1_{}", Uuid::new_v4());
+    let provider_user_id = format!("pid-arm1-{}", Uuid::new_v4());
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &token_hash,
+            "bearer",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create session Arm1");
+
+    // Manual link tx shaped as the service body, held open.
+    let mut link_tx = store.begin().await.expect("begin manual link tx Arm1");
+    link_tx
+        .users()
+        .get_password_hash_locked(user.id)
+        .await
+        .expect("manual link user fence Arm1")
+        .expect("user present Arm1");
+    let live = link_tx
+        .sessions()
+        .get_session_locked(&token_hash, user.id)
+        .await
+        .expect("manual link session read Arm1")
+        .is_some();
+    assert!(live, "Arm1: session live at manual link fence");
+    link_tx
+        .oauth()
+        .link_account(user.id, "google", &provider_user_id, &email)
+        .await
+        .expect("manual link write Arm1");
+
+    let session_service = a6_session_service(&store);
+    let revoke = session_service.invalidate_by_hash(&token_hash).await;
+    assert!(
+        matches!(revoke, Err(AppError::Database(_))),
+        "Arm1: real revoke must exhaust with Err(Database) while link tx held, got {revoke:?}"
+    );
+    assert!(
+        store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("read session after exhausted revoke Arm1")
+            .is_some(),
+        "Arm1: session must still be live after exhausted revoke"
+    );
+
+    let link_commit = link_tx.commit().await;
+    assert!(
+        link_commit.is_ok(),
+        "Arm1: manual link commit must be Ok, got {link_commit:?}"
+    );
+
+    let revoke = session_service.invalidate_by_hash(&token_hash).await;
+    assert!(
+        revoke.is_ok(),
+        "Arm1: real revoke after link commit must be Ok, got {revoke:?}"
+    );
+    assert!(
+        store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("read session after revoke Arm1")
+            .is_none(),
+        "Arm1: session must be gone after revoke"
+    );
+    assert!(
+        store
+            .oauth()
+            .get_account("google", &provider_user_id)
+            .await
+            .expect("read linked identity Arm1")
+            .is_some(),
+        "Arm1: linked identity must be present"
+    );
+    let _ = store.users().delete_user(user.id).await;
+}
+
+// Arm 2: real link vs held manual revoke tx. While the revoke tx is
+// held the real link exhausts with Err(Database) and writes no
+// identity; after the revoke commits, a fresh-state callback fails
+// closed with OAuthStateInvalid.
+#[tokio::test]
+async fn test_mongo_a6_arm2_real_link_vs_held_revoke_tx() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!("skipping test_mongo_a6_arm2_real_link_vs_held_revoke_tx: MONGO_URL not set");
+        return;
+    };
+    if !store.is_replica_set() {
+        eprintln!("skipping A6 Arm 2: not a replica set");
+        return;
+    }
+    let email = format!("a6arm2_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user Arm2");
+    let token_hash = format!("a6arm2_{}", Uuid::new_v4());
+    let provider_user_id = format!("pid-arm2-{}", Uuid::new_v4());
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &token_hash,
+            "bearer",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create session Arm2");
+
+    // Manual revoke tx, held uncommitted.
+    let resolved = store
+        .sessions()
+        .get_session_by_token_hash(&token_hash)
+        .await
+        .expect("resolve session Arm2")
+        .expect("session present Arm2");
+    assert_eq!(resolved.user_id, user.id);
+    let mut revoke_tx = store.begin().await.expect("begin manual revoke tx Arm2");
+    revoke_tx
+        .users()
+        .get_password_hash_locked(user.id)
+        .await
+        .expect("manual revoke user fence Arm2")
+        .expect("user present Arm2");
+    revoke_tx
+        .sessions()
+        .delete_by_token_hash(&token_hash)
+        .await
+        .expect("manual revoke delete Arm2");
+
+    let oauth = a6_oauth_service(
+        &store,
+        metal_auth::UserInfo {
+            provider_id: "google".to_string(),
+            provider_user_id: provider_user_id.clone(),
+            email: Some(email.clone()),
+            email_verified: true,
+            name: None,
+            avatar_url: None,
+        },
+    );
+    let (auth_url, set_cookie) = oauth
+        .initiate_link_flow("google", user.id, None, Some(token_hash.clone()))
+        .expect("initiate link flow Arm2");
+    let state_token = a6_state_token(&auth_url);
+    let callback = oauth
+        .handle_callback_extended(
+            "google",
+            "code123",
+            &state_token,
+            Some(&set_cookie),
+            "bearer",
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(callback, Err(AppError::Database(_))),
+        "Arm2: real link must exhaust with Err(Database) while revoke tx held, got {callback:?}"
+    );
+    assert!(
+        store
+            .oauth()
+            .get_account("google", &provider_user_id)
+            .await
+            .expect("read identity after exhausted link Arm2")
+            .is_none(),
+        "Arm2: no identity may be present after exhausted link"
+    );
+
+    let revoke_commit = revoke_tx.commit().await;
+    assert!(
+        revoke_commit.is_ok(),
+        "Arm2: manual revoke commit must be Ok, got {revoke_commit:?}"
+    );
+
+    // Fresh state: the first state was consumed by validation, so
+    // reusing it would fail for the wrong reason.
+    let (auth_url, set_cookie) = oauth
+        .initiate_link_flow("google", user.id, None, Some(token_hash.clone()))
+        .expect("initiate link flow Arm2 retry");
+    let state_token = a6_state_token(&auth_url);
+    let callback = oauth
+        .handle_callback_extended(
+            "google",
+            "code123",
+            &state_token,
+            Some(&set_cookie),
+            "bearer",
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(callback, Err(AppError::OAuthStateInvalid)),
+        "Arm2: fresh-state link after committed revoke must be OAuthStateInvalid, got {callback:?}"
+    );
+    assert!(
+        store
+            .oauth()
+            .get_account("google", &provider_user_id)
+            .await
+            .expect("read identity after failed link Arm2")
+            .is_none(),
+        "Arm2: no identity may be present after failed link"
+    );
+    assert!(
+        store
+            .sessions()
+            .get_session_by_token_hash(&token_hash)
+            .await
+            .expect("read session after revoke Arm2")
+            .is_none(),
+        "Arm2: session must be gone after revoke"
+    );
+    let _ = store.users().delete_user(user.id).await;
 }

@@ -55,12 +55,12 @@ async fn test_journey_full_registration_and_login() {
     assert_eq!(token_from_url.len(), 64, "token must be 64-character hex");
 
     // Pre-verification: user must not be marked verified in database
-    let initial_user = get_user_by_id(&app.pool, email_payload.user_id)
+    let initial_user = get_user_by_id(app.pool(), email_payload.user_id)
         .await
         .expect("fetch initial user");
     assert!(!initial_user.email_verified);
     assert_eq!(
-        count_verification_tokens_for_user(&app.pool, email_payload.user_id)
+        count_verification_tokens_for_user(app.pool(), email_payload.user_id)
             .await
             .expect("fetch token count"),
         1
@@ -80,14 +80,14 @@ async fn test_journey_full_registration_and_login() {
 
     // Post-verification: user must be marked verified in database
     assert!(
-        is_email_verified(&app.pool, email_payload.user_id)
+        is_email_verified(app.pool(), email_payload.user_id)
             .await
             .expect("fetch verification status")
     );
 
     // Consumed token row must be deleted from verification_tokens table
     assert_eq!(
-        count_verification_tokens_for_user(&app.pool, email_payload.user_id)
+        count_verification_tokens_for_user(app.pool(), email_payload.user_id)
             .await
             .expect("fetch verification token count post-verify"),
         0,
@@ -95,7 +95,7 @@ async fn test_journey_full_registration_and_login() {
     );
 
     // updated_at must be mutated to a timestamp strictly after created_at
-    let verified_user = get_user_by_id(&app.pool, email_payload.user_id)
+    let verified_user = get_user_by_id(app.pool(), email_payload.user_id)
         .await
         .expect("fetch verified user");
     assert!(
@@ -162,12 +162,12 @@ async fn test_journey_login_unverified_account_forbidden() {
 
     // Database verification state check
     assert!(
-        !is_email_verified(&app.pool, user_id)
+        !is_email_verified(app.pool(), user_id)
             .await
             .expect("fetch verification status")
     );
 
-    // 2. Attempt login immediately before verifying email -> 403 Forbidden
+    // 2. Attempt login immediately before verifying email -> 401 generic failure
     let login_forbidden_res = app
         .post_json(
             ENDPOINT_LOGIN,
@@ -177,15 +177,15 @@ async fn test_journey_login_unverified_account_forbidden() {
             }),
         )
         .await;
-    assert_eq!(login_forbidden_res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(login_forbidden_res.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         login_forbidden_res.error_code(),
-        Some(ErrorCode::EmailNotVerified)
+        Some(ErrorCode::InvalidCredentials)
     );
-    assert_eq!(login_forbidden_res.json()["code"], "EMAIL_NOT_VERIFIED");
+    assert_eq!(login_forbidden_res.json()["code"], "INVALID_CREDENTIALS");
     assert_eq!(
         login_forbidden_res.json()["message"],
-        "Email address has not been verified"
+        "Invalid email or password"
     );
 
     // 3. Complete verification and confirm login succeeds
@@ -268,7 +268,7 @@ async fn test_journey_verify_email_idempotency_or_tampered() {
 
     // Pre-verification: user remains unverified
     assert!(
-        !is_email_verified(&app.pool, user_id)
+        !is_email_verified(app.pool(), user_id)
             .await
             .expect("fetch verification status")
     );
@@ -285,7 +285,7 @@ async fn test_journey_verify_email_idempotency_or_tampered() {
     assert_eq!(verify_res.status(), StatusCode::OK);
     assert_eq!(verify_res.json()["message"], "email verified");
     assert!(
-        is_email_verified(&app.pool, user_id)
+        is_email_verified(app.pool(), user_id)
             .await
             .expect("fetch verification status")
     );
@@ -304,7 +304,7 @@ async fn test_journey_verify_email_idempotency_or_tampered() {
 
     // User remains verified
     assert!(
-        is_email_verified(&app.pool, user_id)
+        is_email_verified(app.pool(), user_id)
             .await
             .expect("fetch verification status")
     );
@@ -435,13 +435,13 @@ async fn test_journey_verify_email_expired_token() {
 
     // Pre-check: user unverified in DB
     assert!(
-        !is_email_verified(&app.pool, user_id)
+        !is_email_verified(app.pool(), user_id)
             .await
             .expect("fetch verification status")
     );
 
     // 2. Expire verification token in database
-    expire_verification_tokens_for_user(&app.pool, user_id)
+    expire_verification_tokens_for_user(app.pool(), user_id)
         .await
         .expect("expire verification tokens in DB");
 
@@ -460,7 +460,7 @@ async fn test_journey_verify_email_expired_token() {
 
     // 4. Assert user remains unverified in database
     assert!(
-        !is_email_verified(&app.pool, user_id)
+        !is_email_verified(app.pool(), user_id)
             .await
             .expect("fetch verification status"),
         "user must remain unverified after expired token rejection"
@@ -468,14 +468,14 @@ async fn test_journey_verify_email_expired_token() {
 
     // Expired token row must be purged from database upon rejection
     assert_eq!(
-        count_verification_tokens_for_user(&app.pool, user_id)
+        count_verification_tokens_for_user(app.pool(), user_id)
             .await
             .expect("fetch verification token count post-expired-verify"),
         0,
         "expired verification token row must be purged from database upon rejection"
     );
 
-    // 5. Attempt login -> 403 Forbidden (EMAIL_NOT_VERIFIED)
+    // 5. Attempt login -> 401 generic failure
     let login_res = app
         .post_json(
             ENDPOINT_LOGIN,
@@ -485,8 +485,8 @@ async fn test_journey_verify_email_expired_token() {
             }),
         )
         .await;
-    assert_eq!(login_res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(login_res.error_code(), Some(ErrorCode::EmailNotVerified));
+    assert_eq!(login_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(login_res.error_code(), Some(ErrorCode::InvalidCredentials));
 }
 
 #[tokio::test]

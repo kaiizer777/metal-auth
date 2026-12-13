@@ -179,6 +179,37 @@ pub fn build_clear_cookie(sc: &impl SessionCookieSource) -> Result<HeaderValue, 
     })
 }
 
+/// Build the `Set-Cookie` that clears the browser 2FA challenge cookie.
+///
+/// Attributes mirror the ones [`crate::handler::oauth`] set on it (`Path=/`,
+/// SameSite, Secure, Domain); a mismatch leaves the cookie in place.
+///
+/// # Errors
+///
+/// Returns `AppError::Internal` when the cookie cannot be encoded.
+pub fn build_clear_totp_challenge_cookie(
+    sc: &impl SessionCookieSource,
+) -> Result<HeaderValue, AppError> {
+    let mut parts = vec![
+        format!("{}=", crate::config::TOTP_CHALLENGE_COOKIE),
+        "Max-Age=0".to_string(),
+        "Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_string(),
+        "Path=/".to_string(),
+        format!("SameSite={}", sc.cookie_same_site()),
+        "HttpOnly".to_string(),
+    ];
+    if sc.cookie_secure() {
+        parts.push("Secure".to_string());
+    }
+    if let Some(domain) = sc.cookie_domain() {
+        parts.push(format!("Domain={domain}"));
+    }
+    HeaderValue::from_str(&parts.join("; ")).map_err(|_| {
+        tracing::error!(event = "cookie_build_failed", kind = "totp_challenge_clear");
+        AppError::Internal
+    })
+}
+
 /// Build a CSRF cookie `Set-Cookie` header value, failing closed on invalid content.
 ///
 /// # Errors
@@ -347,6 +378,8 @@ mod tests {
             rate_limit: crate::config::RateLimitConfig::default(),
             oauth: crate::config::OAuthConfig::default(),
             totp: crate::config::TotpConfig::default(),
+            auth: Default::default(),
+            trust_proxy_hops: 0,
         }
     }
 
@@ -371,6 +404,19 @@ mod tests {
         // SessionConfig subset builds the identical value
         let cookie2 = set_session_cookie(&cfg.session, "rawtoken123").expect("hex token encodes");
         assert_eq!(cookie, cookie2);
+    }
+
+    #[test]
+    fn clear_totp_challenge_cookie_expires_at_root_scope() {
+        let cfg = test_config();
+        let cookie = build_clear_totp_challenge_cookie(&cfg.session).expect("encodes");
+        let s = cookie.to_str().expect("valid ascii");
+
+        assert!(s.starts_with("totp_challenge=;"), "{s}");
+        assert!(s.contains("Max-Age=0"));
+        assert!(s.contains("Path=/"));
+        assert!(s.contains("HttpOnly"));
+        assert!(s.contains("Secure"));
     }
 
     #[test]

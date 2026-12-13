@@ -2,7 +2,10 @@
 
 use bson::{DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};
-use mongodb::{ClientSession, Database};
+use mongodb::{
+    ClientSession, Database,
+    options::{FindOneAndUpdateOptions, ReturnDocument},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -34,6 +37,7 @@ pub async fn create_session(
         absolute_expires_at: BsonDateTime::from_chrono(absolute_expires_at),
         session_type: session_type.to_string(),
         csrf_token: csrf_token.map(ToString::to_string),
+        version: 0,
     };
 
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
@@ -118,16 +122,16 @@ pub async fn delete_session(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     session_id: Uuid,
-) -> Result<(), AppError> {
+) -> Result<u64, AppError> {
     let filter = doc! { "_id": bson::Uuid::from(session_id) };
     let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
-    match session.as_deref_mut() {
+    let res = match session.as_deref_mut() {
         Some(s) => coll.delete_one(filter).session(s).await,
         None => coll.delete_one(filter).await,
     }
     .map_err(AppError::from)?;
 
-    Ok(())
+    Ok(res.deleted_count)
 }
 
 pub async fn delete_by_token_hash(
@@ -227,4 +231,34 @@ pub async fn delete_expired_sessions(
     .map_err(AppError::from)?;
 
     Ok(res.deleted_count)
+}
+
+pub async fn get_session_locked(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    token_hash: &str,
+    user_id: Uuid,
+) -> Result<Option<Session>, AppError> {
+    let filter = doc! {
+        "token_hash": token_hash,
+        "user_id": bson::Uuid::from(user_id),
+    };
+    let coll = db.collection::<SessionDoc>(SESSIONS_COLLECTION);
+    // Fence as in users: tx-scoped `$inc version`; plain read without a
+    // session; absent session returns None (no upsert).
+    let options = FindOneAndUpdateOptions::builder()
+        .return_document(ReturnDocument::After)
+        .build();
+    let res = match session.as_deref_mut() {
+        Some(s) => {
+            coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
+                .with_options(options)
+                .session(s)
+                .await
+        }
+        None => coll.find_one(filter).await,
+    };
+
+    let doc = res.map_err(AppError::from)?;
+    Ok(doc.map(Session::from))
 }

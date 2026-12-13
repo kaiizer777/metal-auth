@@ -108,13 +108,17 @@ async fn setup_oauth_test_app(
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg.clone());
-    let session_service = Arc::new(SessionService::new(app.pool.clone(), Arc::clone(&cfg_arc)));
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::clone(&cfg_arc),
+    ));
     let oauth_service = Arc::new(OAuthService::with_providers(
-        app.pool.clone(),
+        Arc::clone(&app.state.store),
         cfg_arc,
         session_service.clone(),
         Arc::clone(&app.state.totp_service),
         providers,
+        app.state.store().shared_state_store(),
     ));
 
     app.state.config = cfg;
@@ -181,7 +185,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
 
     // Initiate
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -216,7 +220,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
     // Assert zero records inserted in users or oauth_accounts
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&victim_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -224,7 +228,7 @@ async fn test_security_pre_hijacking_unverified_provider_email() {
     let link_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE provider_user_id = $1")
             .bind("attacker-sub-999")
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(link_count, 0);
@@ -275,7 +279,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
     .bind(false) // UNVERIFIED local account
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -302,7 +306,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
 
     // Initiate
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -333,7 +337,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
         "SELECT id, email, password_hash, email_verified, created_at, updated_at FROM users WHERE id = $1",
     )
     .bind(victim_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .unwrap();
     assert_eq!(victim_row.password_hash, "victim_known_password_hash");
@@ -343,7 +347,7 @@ async fn test_security_pre_hijacking_collision_unverified_local_account() {
     let link_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
             .bind(victim_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(link_count, 0);
@@ -377,7 +381,7 @@ async fn test_security_anti_enumeration_unusable_password() {
     .bind(true)
     .bind(now)
     .bind(now)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .unwrap();
 
@@ -523,7 +527,7 @@ async fn test_security_oauth_state_tampering_and_fixation() {
 
     // 3. Tampered state cookie HMAC
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -606,7 +610,7 @@ async fn test_security_pkce_exchange_failure() {
     };
 
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -704,7 +708,7 @@ async fn test_security_open_redirect_attempts_rejected() {
         let client_ip = format!("192.0.2.{}", idx + 1);
         let uri = format!("/auth/oauth/google?redirect_url={}", percent_encode(target));
         let req = Request::builder()
-            .method(Method::GET)
+            .method(Method::POST)
             .uri(&uri)
             .header("x-forwarded-for", &client_ip)
             .body(Body::empty())
@@ -742,7 +746,7 @@ async fn test_security_unknown_provider_returns_404() {
     };
 
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/unknown")
         .body(Body::empty())
         .unwrap();
@@ -818,7 +822,7 @@ async fn test_security_replay_protection() {
 
     // 1. Initiate flow
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -915,7 +919,7 @@ async fn test_security_zero_secret_leakage_in_tracing_logs() {
 
     // 1. Initiate flow
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google?redirect_url=/dashboard")
         .body(Body::empty())
         .unwrap();
@@ -1050,7 +1054,7 @@ async fn test_security_link_post_body_over_limit_rejected() {
 
     // 1. Log in to obtain a session and CSRF pair.
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -1170,7 +1174,7 @@ async fn test_security_callback_post_for_non_apple_provider_processed() {
     };
 
     let req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri("/auth/oauth/google")
         .body(Body::empty())
         .unwrap();
@@ -1252,6 +1256,168 @@ async fn test_security_callback_rejects_missing_code_and_state() {
     );
 }
 
+#[tokio::test]
+async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
+    let _guard = DB_LOCK.lock().await;
+
+    let google_cfg = ProviderConfig {
+        client_id: "google-id".to_string(),
+        client_secret: "google-secret".to_string(),
+        redirect_uri: "https://example.com/auth/oauth/google/callback".to_string(),
+        scopes: vec![],
+        enabled: true,
+        team_id: None,
+        key_id: None,
+        private_key: None,
+        ..Default::default()
+    };
+    let google = GoogleProvider::with_endpoints(
+        &google_cfg,
+        reqwest::Client::new(),
+        "https://example.com/auth".to_string(),
+        "https://example.com/token".to_string(),
+        "https://example.com/userinfo".to_string(),
+    )
+    .unwrap();
+
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert("google".to_string(), Arc::new(google));
+
+    let Some(app) = setup_oauth_test_app(providers).await else {
+        return;
+    };
+
+    let user_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(dynamic_email())
+    .bind("argon2id$somehash")
+    .bind(true)
+    .execute(app.pool())
+    .await
+    .unwrap();
+
+    let session_service = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
+    let (session, session_token) = session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .unwrap();
+    let csrf = session
+        .csrf_token
+        .expect("cookie session carries a csrf token");
+    let cookie_name = &app.state.config.session.cookie_name;
+
+    // Cross-site GET navigation to link initiation is gone: 405, POST advertised, no state.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        resp.header(header::ALLOW.as_str()),
+        Some("POST"),
+        "the initiate route must advertise POST only"
+    );
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+
+    // Cross-site link initiation: victim session, no CSRF pair → rejected before minting state.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenMissing));
+    assert!(resp.header(header::LOCATION.as_str()).is_none());
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_none());
+
+    // With the session-bound pair the link flow still starts.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google/link/initiate")
+        .header("x-csrf-token", &csrf)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token={csrf}"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_some());
+
+    // Public login initiation with a live session but no CSRF pair → rejected.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header(header::COOKIE, format!("{cookie_name}={session_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Stale CSRF cookie+header without a session cannot resolve a bound token: pinned residual.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header("x-csrf-token", "stale")
+        .header(header::COOKIE, "csrf_token=stale")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+
+    // A planted pair that matches itself but not the session's stored token is rejected.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header("x-csrf-token", "planted")
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token=planted"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+
+    // The valid session-bound pair still starts login initiation while a session exists.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .header("x-csrf-token", &csrf)
+        .header(
+            header::COOKIE,
+            format!("{cookie_name}={session_token}; csrf_token={csrf}"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_some());
+
+    // Anonymous POST carries no ambient authority and still starts the flow.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/oauth/google")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.dispatch(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+}
+
 #[derive(serde::Serialize)]
 struct MsMockClaims {
     iss: String,
@@ -1266,7 +1432,7 @@ struct MsMockClaims {
 
 async fn initiate_and_callback(app: &TestApp, provider: &str, code: &str) -> TestResponse {
     let init_req = Request::builder()
-        .method(Method::GET)
+        .method(Method::POST)
         .uri(format!("/auth/oauth/{provider}"))
         .body(Body::empty())
         .unwrap();
@@ -1288,7 +1454,7 @@ async fn initiate_and_callback(app: &TestApp, provider: &str, code: &str) -> Tes
 }
 
 #[tokio::test]
-async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
+async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejected_unverified() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
 
@@ -1511,7 +1677,6 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
         ("microsoft", ms_email),
         ("discord", disc_email),
         ("x", x_email),
-        ("facebook", fb_email),
     ] {
         let resp = initiate_and_callback(&app, provider, "auth_code").await;
         assert_eq!(resp.status(), StatusCode::OK, "provider={provider}");
@@ -1522,7 +1687,7 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
             .expect("uuid user_id");
         let pw_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(uid)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
         assert_eq!(pw_hash, "$unusable$oauth$");
@@ -1532,11 +1697,29 @@ async fn test_microsoft_discord_x_facebook_callbacks_provision_and_login() {
         .bind(uid)
         .bind(provider)
         .bind(email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
         assert_eq!(linked, 1, "provider={provider}");
     }
+
+    let resp = initiate_and_callback(&app, "facebook", "auth_code").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.error_code(), Some(ErrorCode::OAuthEmailUnverified));
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
+        .bind(&fb_email)
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+    assert_eq!(user_count, 0);
+    let linked_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE email = $1")
+            .bind(&fb_email)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(linked_count, 0);
 }
 
 #[tokio::test]
@@ -1600,7 +1783,7 @@ async fn test_x_missing_and_unverified_email_aborts_before_db_touch() {
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&unverified_email)
-        .fetch_one(&app.pool)
+        .fetch_one(app.pool())
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -1674,7 +1857,10 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
 
     // 2. Enable TOTP for the OAuth-provisioned user.
     let enrollment = app.state.totp_service.enroll_totp(user_id).await.unwrap();
-    let code = totp_code(&enrollment.secret_base32);
+    let code = code_at(
+        &enrollment.secret_base32,
+        metal_auth::totp::crypto::current_totp_counter(),
+    );
     app.state
         .totp_service
         .confirm_enrollment(user_id, &code, "127.0.0.1")
@@ -1684,7 +1870,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
 
@@ -1698,7 +1884,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(sessions_after, sessions_before);
@@ -1709,7 +1895,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
             "/auth/totp/verify",
             serde_json::json!({
                 "challenge_token": challenge_token,
-                "code": totp_code(&enrollment.secret_base32),
+                "code": next_totp_code(&enrollment.secret_base32),
             }),
         )
         .await;
@@ -1718,7 +1904,7 @@ async fn test_oauth_totp_challenge_redemption_and_unusable_password_rejection() 
     let sessions_redeemed: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .unwrap();
     assert_eq!(sessions_redeemed, sessions_before + 1);

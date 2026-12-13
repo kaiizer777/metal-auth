@@ -82,12 +82,18 @@ pub async fn require_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, http::StatusCode, middleware::from_fn_with_state, routing::get};
+    use axum::http::StatusCode;
+    #[cfg(feature = "postgres")]
+    use axum::{Router, middleware::from_fn_with_state, routing::get};
+    #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
+    #[cfg(feature = "postgres")]
     use tower::ServiceExt;
 
+    #[cfg(feature = "postgres")]
     use crate::config::Config;
 
+    #[cfg(feature = "postgres")]
     fn test_app_state() -> AppState {
         let cfg = Config {
             database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
@@ -162,6 +168,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_require_auth_missing_credentials_returns_401() {
         let state = test_app_state();
         let app = Router::new()

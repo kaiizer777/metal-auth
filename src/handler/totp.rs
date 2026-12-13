@@ -1,9 +1,11 @@
 //! TOTP two-factor HTTP handlers.
 //!
 //! `enroll`, `confirm`, and `DELETE /auth/totp` are authenticated cookie
-//! mutations and sit behind `require_auth` + CSRF. `verify` and `backup`
-//! authenticate with a body-borne challenge token instead of the session
-//! cookie, so they are mounted outside the CSRF layer on purpose.
+//! mutations and sit behind `require_auth` + CSRF. `enroll` and `DELETE` also
+//! demand a fresh-auth proof in the body, so a live session alone is never
+//! authority for changing the second factor. `verify` and `backup` authenticate
+//! with a body-borne challenge token instead of the session cookie, so they are
+//! mounted outside the CSRF layer on purpose.
 
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -14,21 +16,27 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
+    config::{AppConfig, SessionConfig, TOTP_CHALLENGE_COOKIE},
+    db::{StoreTx, models::is_unusable_password_hash},
     error::AppError,
-    handler::auth::{
-        attach_login_cookies, extract_client_ip, json_rejection_response, method_not_allowed,
-        service_error_response,
+    handler::{
+        PeerAddr,
+        auth::{
+            attach_login_cookies, json_rejection_response, method_not_allowed,
+            service_error_response,
+        },
+        client_ip,
     },
     middleware::{
         auth::{AuthUser, require_auth},
         csrf_middleware,
     },
     ratelimit::RateLimitRejection,
+    session::cookie::{build_clear_totp_challenge_cookie, read_session_cookie},
     state::AppState,
     totp::service::FreshAuthProof,
 };
@@ -56,9 +64,12 @@ impl std::fmt::Debug for ConfirmTotpRequest {
 }
 
 /// `POST /auth/totp/verify` and `POST /auth/totp/backup` body.
+///
+/// `challenge_token` may be omitted by browser clients: the HttpOnly
+/// `totp_challenge` cookie set by the OAuth callback carries it instead.
 #[derive(Deserialize)]
 pub struct TwoFactorChallengeRequest {
-    pub challenge_token: String,
+    pub challenge_token: Option<String>,
     pub code: String,
 }
 
@@ -66,32 +77,46 @@ pub struct TwoFactorChallengeRequest {
 impl std::fmt::Debug for TwoFactorChallengeRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TwoFactorChallengeRequest")
-            .field("challenge_token", &"[redacted]")
+            .field(
+                "challenge_token",
+                &self.challenge_token.as_ref().map(|_| "[redacted]"),
+            )
             .field("code", &"[redacted]")
             .finish()
     }
 }
 
-/// `DELETE /auth/totp` body: exactly one fresh-auth proof.
+impl TwoFactorChallengeRequest {
+    /// Body token wins; a browser that cannot read the HttpOnly cookie falls back to it.
+    /// Returns the token and whether it came from the cookie.
+    fn challenge_token(&self, headers: &HeaderMap) -> Option<(String, bool)> {
+        match self.challenge_token.as_deref().filter(|t| !t.is_empty()) {
+            Some(token) => Some((token.to_owned(), false)),
+            None => read_session_cookie(headers, TOTP_CHALLENGE_COOKIE).map(|t| (t, true)),
+        }
+    }
+}
+
+/// Body of every identity-changing TOTP or OAuth route: exactly one fresh-auth proof.
 #[derive(Deserialize)]
-pub struct DisableTotpRequest {
+pub struct FreshProofRequest {
     pub password: Option<String>,
     pub totp_code: Option<String>,
 }
 
 // Manual `Debug`: both fields carry a live credential.
-impl std::fmt::Debug for DisableTotpRequest {
+impl std::fmt::Debug for FreshProofRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DisableTotpRequest")
+        f.debug_struct("FreshProofRequest")
             .field("password", &self.password.as_ref().map(|_| "[redacted]"))
             .field("totp_code", &self.totp_code.as_ref().map(|_| "[redacted]"))
             .finish()
     }
 }
 
-impl DisableTotpRequest {
+impl FreshProofRequest {
     /// Reject an absent, blank, or ambiguous proof before any rate-limit budget is spent.
-    fn into_proof(self) -> Result<FreshAuthProof, AppError> {
+    pub(crate) fn into_proof(self) -> Result<FreshAuthProof, AppError> {
         match (self.password, self.totp_code) {
             (Some(password), None) if !password.is_empty() => {
                 Ok(FreshAuthProof::Password(password))
@@ -104,32 +129,193 @@ impl DisableTotpRequest {
     }
 }
 
+/// Audit label for the factor that authorised a fresh proof.
+fn proof_method(proof: &FreshAuthProof) -> &'static str {
+    match proof {
+        FreshAuthProof::Password(_) => "password",
+        FreshAuthProof::TotpCode(_) => "totp_code",
+    }
+}
+
+/// Charge `totp:ip` then `totp:user` for a fresh proof.
+///
+/// Shared by the routes that act on the whole account (disable, OAuth unlink); enrollment
+/// keeps its own `totp:enroll:*` budgets. Returns the ready 429 response on rejection.
+pub(crate) async fn charge_totp_proof_budgets(
+    state: &AppState,
+    user_id: Uuid,
+    client_ip: &str,
+) -> Result<(), Box<Response>> {
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_ip_limit(client_ip, &state.config.totp)
+        .await
+    {
+        return Err(Box::new(totp_rate_limit_exceeded(
+            client_ip,
+            TOTP_KEY_PREFIX,
+            "ip",
+            rejection,
+        )));
+    }
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_user_limit(user_id, &state.config.totp)
+        .await
+    {
+        return Err(Box::new(totp_rate_limit_exceeded(
+            client_ip,
+            TOTP_KEY_PREFIX,
+            "user",
+            rejection,
+        )));
+    }
+    Ok(())
+}
+
+/// A fresh proof that verified, carrying the PHC string Argon2 accepted for a password.
+///
+/// The PHC string is a credential snapshot: it stays inside the proof plumbing, is never
+/// logged, and is compared constant-time against the row a mutation later locks.
+pub(crate) enum VerifiedProof {
+    Password(String),
+    TotpCode,
+}
+
+/// Verify a fresh proof: the current password or a live TOTP code.
+///
+/// The code branch burns the code through [`crate::totp::service::TotpService::verify_totp`],
+/// so a code spent here cannot authorise a second action. The password branch compares the
+/// stored PHC string off the executor; an absent or OAuth-provisioned (`$unusable$`) hash is
+/// `InvalidCredentials`, never a 500 from Argon2 failing to parse it.
+pub(crate) async fn verify_fresh_proof(
+    state: &AppState,
+    user_id: Uuid,
+    proof: &FreshAuthProof,
+    client_ip: &str,
+) -> Result<VerifiedProof, AppError> {
+    match proof {
+        FreshAuthProof::Password(password) => verify_password_proof(state, user_id, password)
+            .await
+            .map(VerifiedProof::Password),
+        FreshAuthProof::TotpCode(code) => {
+            state
+                .totp_service
+                .verify_totp(user_id, code, client_ip)
+                .await?;
+            Ok(VerifiedProof::TotpCode)
+        }
+    }
+}
+
+/// A parseable PHC string carrying the configured Argon2id cost.
+///
+/// Spent when the stored hash is absent or an `$unusable$` sentinel, so such a failure pays
+/// the same Argon2 work as a wrong password instead of returning early on a timing oracle
+/// for "this account has a usable password". The salt and tag are fixed filler: the result
+/// is discarded, only the cost matters.
+fn dummy_password_hash(config: &AppConfig) -> String {
+    format!(
+        "$argon2id$v=19$m={},t={},p={}$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        config.argon2_m_cost, config.argon2_t_cost, config.argon2_p_cost
+    )
+}
+
+/// Verify the password and return the PHC string that was accepted.
+async fn verify_password_proof(
+    state: &AppState,
+    user_id: Uuid,
+    password: &str,
+) -> Result<String, AppError> {
+    let stored = state
+        .store()
+        .users()
+        .get_user_by_id(user_id)
+        .await?
+        .map(|user| user.password_hash);
+
+    let (password_hash, usable) = match stored {
+        Some(hash) if !is_unusable_password_hash(&hash) => (hash, true),
+        _ => (dummy_password_hash(&state.config.auth), false),
+    };
+
+    let password = password.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::crypto::verify_password(&password, &password_hash)
+            .map(|verified| (verified, password_hash))
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "password verification task failed");
+        AppError::Internal
+    })?;
+
+    let (verified, verified_hash) = match outcome {
+        Ok(pair) => pair,
+        Err(err) if usable => return Err(err),
+        Err(_) => return Err(AppError::InvalidCredentials),
+    };
+
+    if usable && verified {
+        Ok(verified_hash)
+    } else {
+        Err(AppError::InvalidCredentials)
+    }
+}
+
 /// `POST /auth/totp/enroll`
 ///
 /// Rotates the pending secret and returns the QR URI plus the backup codes once.
-/// Refuses unverified emails and an already enabled secret. Rate-limited like every other
-/// TOTP route: enrollment spends ten Argon2id hashes on the shared blocking pool, so an
+/// Requires the current account password. A TOTP code cannot authorise enrolment: with no
+/// enabled factor there is none to verify, and an enabled one refuses re-enrolment, so the
+/// code branch is rejected as a 400 `VALIDATION_ERROR` before any budget is spent rather
+/// than burning a code on a dead path. A missing, blank, or ambiguous proof is rejected the
+/// same way. Refuses unverified emails and an already enabled secret. Rate-limited like every
+/// other TOTP route: enrollment spends ten Argon2id hashes on the shared blocking pool, so an
 /// unthrottled reroll loop is a CPU-exhaustion vector for the whole instance. Its own
 /// `totp:enroll:*` keys keep that throttle off the budget code verification needs.
 pub async fn totp_enroll(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
+    peer: PeerAddr,
+    body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection_response(rejection),
+    };
+
+    let proof = match request.into_proof() {
+        Ok(proof) => proof,
+        Err(error) => return service_error_response(error),
+    };
+    if matches!(&proof, FreshAuthProof::TotpCode(_)) {
+        return service_error_response(AppError::ValidationError(
+            "totp_code cannot authorise enrolment; provide the account password".into(),
+        ));
+    }
+
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     let user_agent = user_agent(&headers);
 
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_enroll_ip_limit(&client_ip, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_enroll_user_limit(auth_user.user_id, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "user", rejection);
+    }
+
+    if let Err(error) = verify_fresh_proof(&state, auth_user.user_id, &proof, &client_ip).await {
+        return service_error_response(error);
     }
 
     match state.totp_service.enroll_totp(auth_user.user_id).await {
@@ -156,6 +342,7 @@ pub async fn totp_confirm(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<ConfirmTotpRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -163,17 +350,19 @@ pub async fn totp_confirm(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
 
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_confirm_ip_limit(&client_ip, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, CONFIRM_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_confirm_user_limit(auth_user.user_id, &state.config.totp)
+        .await
     {
         return totp_rate_limit_exceeded(&client_ip, CONFIRM_KEY_PREFIX, "user", rejection);
     }
@@ -204,6 +393,7 @@ pub async fn totp_confirm(
 pub async fn totp_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<TwoFactorChallengeRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -211,10 +401,19 @@ pub async fn totp_backup(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = extract_client_ip(&headers);
-    let user_id = match challenge_user_id(&state, &client_ip, &request.challenge_token).await {
+    let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
+        return service_error_response(AppError::ValidationError(
+            "challenge_token is required".into(),
+        ));
+    };
+
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
-        Err(rejection) => return rejection.into_response(&client_ip),
+        Err(rejection) => {
+            let response = rejection.into_response(&client_ip);
+            return finish_challenge_response(response, from_cookie, &state.config.session);
+        }
     };
 
     let matched_hash = match state
@@ -226,16 +425,17 @@ pub async fn totp_backup(
         Err(error) => return service_error_response(error),
     };
 
-    redeem_challenge(
+    let response = redeem_challenge(
         &state,
         &headers,
         &client_ip,
         user_id,
-        &request.challenge_token,
+        &challenge_token,
         PresentedFactor::BackupCode(matched_hash),
         VerifiedFactor::BackupCode,
     )
-    .await
+    .await;
+    finish_challenge_response(response, from_cookie, &state.config.session)
 }
 
 /// `DELETE /auth/totp`
@@ -250,7 +450,8 @@ pub async fn totp_disable(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
-    body: Result<Json<DisableTotpRequest>, JsonRejection>,
+    peer: PeerAddr,
+    body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
         Ok(body) => body,
@@ -261,24 +462,12 @@ pub async fn totp_disable(
         Ok(proof) => proof,
         Err(error) => return service_error_response(error),
     };
-    let proof_method = match &proof {
-        FreshAuthProof::Password(_) => "password",
-        FreshAuthProof::TotpCode(_) => "totp_code",
-    };
+    let proof_method = proof_method(&proof);
 
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
 
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_ip_limit(&client_ip, &state.config.totp)
-    {
-        return totp_rate_limit_exceeded(&client_ip, TOTP_KEY_PREFIX, "ip", rejection);
-    }
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_user_limit(auth_user.user_id, &state.config.totp)
-    {
-        return totp_rate_limit_exceeded(&client_ip, TOTP_KEY_PREFIX, "user", rejection);
+    if let Err(response) = charge_totp_proof_budgets(&state, auth_user.user_id, &client_ip).await {
+        return *response;
     }
 
     match state
@@ -363,6 +552,25 @@ impl ChallengeRejection {
     }
 }
 
+/// Drop the browser challenge cookie once it cannot be redeemed again: success or a
+/// terminal (401) rejection. A wrong code keeps it so the user can retry.
+fn finish_challenge_response(
+    mut response: Response,
+    from_cookie: bool,
+    session: &SessionConfig,
+) -> Response {
+    let terminal = response.status().is_success() || response.status() == StatusCode::UNAUTHORIZED;
+    if from_cookie && terminal {
+        match build_clear_totp_challenge_cookie(session) {
+            Ok(cookie) => {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+            Err(error) => return service_error_response(error),
+        }
+    }
+    response
+}
+
 /// Charge the IP budget, resolve the challenge token without consuming it, then charge the
 /// user budget. Token validation sits between the dimensions so an unparsable token costs
 /// the IP budget only.
@@ -374,6 +582,7 @@ async fn challenge_user_id(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_ip_limit(client_ip, &state.config.totp)
+        .await
     {
         return Err(ChallengeRejection::RateLimited {
             dimension: "ip",
@@ -390,6 +599,7 @@ async fn challenge_user_id(
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_user_limit(user_id, &state.config.totp)
+        .await
     {
         return Err(ChallengeRejection::RateLimited {
             dimension: "user",
@@ -408,6 +618,7 @@ async fn challenge_user_id(
 pub async fn totp_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerAddr,
     body: Result<Json<TwoFactorChallengeRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -415,22 +626,32 @@ pub async fn totp_verify(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = extract_client_ip(&headers);
-    let user_id = match challenge_user_id(&state, &client_ip, &request.challenge_token).await {
-        Ok(user_id) => user_id,
-        Err(rejection) => return rejection.into_response(&client_ip),
+    let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
+        return service_error_response(AppError::ValidationError(
+            "challenge_token is required".into(),
+        ));
     };
 
-    redeem_challenge(
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
+        Ok(user_id) => user_id,
+        Err(rejection) => {
+            let response = rejection.into_response(&client_ip);
+            return finish_challenge_response(response, from_cookie, &state.config.session);
+        }
+    };
+
+    let response = redeem_challenge(
         &state,
         &headers,
         &client_ip,
         user_id,
-        &request.challenge_token,
+        &challenge_token,
         PresentedFactor::TotpCode(&request.code),
         VerifiedFactor::Totp,
     )
-    .await
+    .await;
+    finish_challenge_response(response, from_cookie, &state.config.session)
 }
 
 /// Which factor redeems the challenge.
@@ -474,77 +695,106 @@ async fn redeem_challenge(
         .is_some_and(|value| value.eq_ignore_ascii_case("bearer"));
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
-    let mut transaction = match state.pool.begin().await {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            tracing::error!(error = %error, "failed to begin challenge redemption");
-            return service_error_response(AppError::from(error));
-        }
+    enum FactorClone {
+        Code(String),
+        Backup(String),
+    }
+    let factor_owned = match factor {
+        PresentedFactor::TotpCode(code) => FactorClone::Code(code.to_owned()),
+        PresentedFactor::BackupCode(matched_hash) => FactorClone::Backup(matched_hash),
     };
+    let challenge_token_owned = challenge_token.to_owned();
 
-    let factor_use = match factor {
-        PresentedFactor::TotpCode(code) => {
-            state
+    // Whole redemption retries on transient write conflict: the aborted tx
+    // rolls back spend + consume, so a retry re-spends cleanly.
+    let redeemed = crate::db::with_write_conflict_retry(|| {
+        let factor_owned = match &factor_owned {
+            FactorClone::Code(code) => FactorClone::Code(code.clone()),
+            FactorClone::Backup(matched_hash) => FactorClone::Backup(matched_hash.clone()),
+        };
+        let challenge_token = challenge_token_owned.clone();
+        async move {
+            let mut transaction = match state.store().begin().await {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to begin challenge redemption");
+                    return Err(error);
+                }
+            };
+
+            let factor_use = match &factor_owned {
+                FactorClone::Code(code) => {
+                    state
+                        .totp_service
+                        .verify_and_record_totp(&mut *transaction, user_id, code)
+                        .await
+                }
+                FactorClone::Backup(matched_hash) => {
+                    state
+                        .totp_service
+                        .consume_backup_code(&mut *transaction, user_id, matched_hash)
+                        .await
+                }
+            };
+            if let Err(error) = factor_use {
+                let _ = transaction.rollback().await;
+                return Err(error);
+            }
+
+            let credential_snapshot = match state
                 .totp_service
-                .verify_and_record_totp(&mut transaction, user_id, code)
+                .consume_two_factor_token_in(&mut *transaction, &challenge_token)
                 .await
-        }
-        PresentedFactor::BackupCode(matched_hash) => {
-            state
-                .totp_service
-                .consume_backup_code(&mut transaction, user_id, &matched_hash)
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+
+            // The snapshot the challenge was minted against must still be the live credential.
+            // A reset that committed after the mint purges the challenge row, so this catches what
+            // a fresh read could not: the challenge was authorized by a credential that no longer
+            // exists. A reset committing *now* waits for the user row lock taken here.
+            if let Err(error) =
+                ensure_credential_matches(&mut *transaction, user_id, &credential_snapshot).await
+            {
+                let _ = transaction.rollback().await;
+                return Err(error);
+            }
+
+            let created = match state
+                .session_service
+                .create_session_in(
+                    &mut *transaction,
+                    user_id,
+                    Some(&credential_snapshot),
+                    session_type,
+                )
                 .await
+            {
+                Ok(created) => created,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            };
+
+            if let Err(error) = transaction.commit().await {
+                tracing::error!(error = %error, "failed to commit challenge redemption");
+                return Err(error);
+            }
+
+            Ok(created)
         }
+    })
+    .await;
+
+    let (session, raw_id) = match redeemed {
+        Ok(created) => created,
+        Err(error) => return service_error_response(error),
     };
-    if let Err(error) = factor_use {
-        let _ = transaction.rollback().await;
-        return service_error_response(error);
-    }
-
-    let credential_snapshot = match state
-        .totp_service
-        .consume_two_factor_token_in(&mut transaction, challenge_token)
-        .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return service_error_response(error);
-        }
-    };
-
-    // The snapshot the challenge was minted against must still be the live credential.
-    // A reset that committed after the mint purges the challenge row, so this catches what
-    // a fresh read could not: the challenge was authorized by a credential that no longer
-    // exists. A reset committing *now* waits for the user row lock taken here.
-    if let Err(error) =
-        ensure_credential_matches(&mut transaction, user_id, &credential_snapshot).await
-    {
-        let _ = transaction.rollback().await;
-        return service_error_response(error);
-    }
-
-    let (session, raw_id) = match state
-        .session_service
-        .create_session_in(
-            &mut transaction,
-            user_id,
-            Some(&credential_snapshot),
-            session_type,
-        )
-        .await
-    {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return service_error_response(error);
-        }
-    };
-
-    if let Err(error) = transaction.commit().await {
-        tracing::error!(error = %error, "failed to commit challenge redemption");
-        return service_error_response(AppError::from(error));
-    }
 
     tracing::info!(
         target: "security_event",
@@ -595,27 +845,67 @@ async fn redeem_challenge(
 /// different-length value is rejected without reaching `ct_eq`, exactly as
 /// `create_session_in` does it. The stored PHC string never leaves this function.
 async fn ensure_credential_matches(
-    transaction: &mut PgConnection,
+    transaction: &mut dyn StoreTx,
     user_id: Uuid,
     snapshot: &str,
 ) -> Result<(), AppError> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(AppError::from)?;
-    let matches = match current {
-        Some(ref stored) if stored.len() == snapshot.len() => {
-            stored.as_bytes().ct_eq(snapshot.as_bytes()).into()
-        }
-        _ => false,
-    };
-    if matches {
+    let current = transaction
+        .users()
+        .get_password_hash_locked(user_id)
+        .await?;
+    if credential_matches(current.as_deref(), snapshot) {
         Ok(())
     } else {
         Err(AppError::TwoFactorTokenInvalid)
     }
+}
+
+/// Constant-time comparison of a stored PHC string with the one Argon2 accepted.
+///
+/// The length guard keeps the constant-time compare from being the only distinction: a
+/// different-length value is rejected without reaching `ct_eq`, exactly as
+/// `create_session_in` does it.
+fn credential_matches(stored: Option<&str>, expected: &str) -> bool {
+    match stored {
+        Some(stored) if stored.len() == expected.len() => {
+            stored.as_bytes().ct_eq(expected.as_bytes()).into()
+        }
+        _ => false,
+    }
+}
+
+/// Re-check a verified password proof under the `users` row lock before a mutation.
+///
+/// The parity target is `disable_totp`, which compares the verified PHC inside the very
+/// transaction that mutates. `OAuthService::unlink_account` owns that transaction and its
+/// signature is fixed by direct callers, so the handler cannot hand it the PHC. This is the
+/// strongest check the handler boundary allows: taking the lock waits out an in-flight
+/// reset and rejects a credential superseded while Argon2 ran. The residual window is the
+/// gap between this commit and unlink acquiring the row lock.
+pub(crate) async fn ensure_password_proof_current(
+    state: &AppState,
+    user_id: Uuid,
+    verified_hash: &str,
+) -> Result<(), AppError> {
+    let store = state.store().clone();
+    let verified_hash = verified_hash.to_owned();
+    crate::db::with_write_conflict_retry(|| {
+        let store = store.clone();
+        let verified_hash = verified_hash.clone();
+        async move {
+            let mut transaction = store.begin().await?;
+            let current = transaction
+                .users()
+                .get_password_hash_locked(user_id)
+                .await?;
+            if !credential_matches(current.as_deref(), &verified_hash) {
+                let _ = transaction.rollback().await;
+                return Err(AppError::InvalidCredentials);
+            }
+            transaction.commit().await
+        }
+    })
+    .await
 }
 
 /// Which factor redeemed the challenge, and therefore which audit event fires.

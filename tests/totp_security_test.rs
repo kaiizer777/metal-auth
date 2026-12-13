@@ -81,15 +81,15 @@ async fn expired_challenge_token_is_rejected() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     let token = challenge(&app, &email, &password).await;
     let expired = sqlx::query(
         "UPDATE two_factor_tokens SET expires_at = NOW() - INTERVAL '1 minute' WHERE user_id = $1",
     )
     .bind(user_id)
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("expire the challenge token");
     assert_eq!(
@@ -101,7 +101,7 @@ async fn expired_challenge_token_is_rejected() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -114,7 +114,7 @@ async fn expired_challenge_token_is_rejected() {
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TwoFactorTokenExpired));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "an expired challenge must not issue a session"
     );
@@ -130,17 +130,16 @@ async fn replayed_totp_code_is_rejected() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     let first_token = challenge(&app, &email, &password).await;
-    let second_token = challenge(&app, &email, &password).await;
     // One step ahead keeps the code inside the ±1 acceptance window across both requests
     // and off the 30-second boundary that would move it out of range.
     let counter = metal_auth::totp::crypto::current_totp_counter();
     let code = code_at(&secret, counter + 1);
-    // Never presented: a rejection of this code can only be the consumed token.
-    let fresh_code = code_at(&secret, counter);
+    // Never presented and out of the window: a rejection can only be the consumed token.
+    let fresh_code = code_at(&secret, counter + 2);
 
     let first = app
         .post_json_with_ip(
@@ -151,7 +150,7 @@ async fn replayed_totp_code_is_rejected() {
         .await;
     assert_eq!(first.status(), StatusCode::OK, "body: {}", first.body_str);
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1,
         "the first presentation must issue one session"
     );
@@ -175,11 +174,13 @@ async fn replayed_totp_code_is_rejected() {
         Some(ErrorCode::TwoFactorTokenInvalid)
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1,
         "a consumed challenge token must not mint a second session"
     );
 
+    // A challenge is single-live, so the replay attempt needs a freshly minted one.
+    let second_token = challenge(&app, &email, &password).await;
     let second = app
         .post_json_with_ip(
             "/auth/totp/verify",
@@ -196,7 +197,7 @@ async fn replayed_totp_code_is_rejected() {
     );
     assert_eq!(second.error_code(), Some(ErrorCode::TotpCodeReplayed));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1,
         "a replayed code must not mint a second session"
     );
@@ -212,8 +213,8 @@ async fn unknown_backup_code_is_rejected_without_state_change() {
 
     let (email, password, _secret, backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
     let token = challenge(&app, &email, &password).await;
 
     // Ten base32 characters, the issued shape (`BACKUP_CODE_LEN`), but not one of the codes.
@@ -239,17 +240,17 @@ async fn unknown_backup_code_is_rejected_without_state_change() {
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TotpBackupCodeInvalid));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "a rejected backup code must not issue a session"
     );
     assert_eq!(
-        backup_code_count(&app.pool, user_id).await,
+        backup_code_count(app.pool(), user_id).await,
         10,
         "a rejected backup code must not consume a stored hash"
     );
     assert_eq!(
-        pending_challenge_count(&app.pool, user_id).await,
+        pending_challenge_count(app.pool(), user_id).await,
         1,
         "a rejected backup code must leave the challenge retryable"
     );
@@ -265,8 +266,8 @@ async fn reused_backup_code_is_rejected() {
 
     let (email, password, _secret, backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
     let code = backup_codes[1].clone();
 
     let token = challenge(&app, &email, &password).await;
@@ -279,7 +280,7 @@ async fn reused_backup_code_is_rejected() {
         .await;
     assert_eq!(first.status(), StatusCode::OK, "body: {}", first.body_str);
     assert_eq!(
-        backup_code_count(&app.pool, user_id).await,
+        backup_code_count(app.pool(), user_id).await,
         9,
         "a successful use must delete exactly one stored hash"
     );
@@ -301,12 +302,12 @@ async fn reused_backup_code_is_rejected() {
     );
     assert_eq!(second.error_code(), Some(ErrorCode::TotpBackupCodeInvalid));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1,
         "the reuse must not mint a second session"
     );
     assert_eq!(
-        backup_code_count(&app.pool, user_id).await,
+        backup_code_count(app.pool(), user_id).await,
         9,
         "the rejected reuse must not consume another hash"
     );
@@ -322,8 +323,8 @@ async fn consumed_challenge_token_is_rejected_by_backup_path() {
 
     let (email, password, _secret, backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
     let token = challenge(&app, &email, &password).await;
 
     let first = app
@@ -335,7 +336,7 @@ async fn consumed_challenge_token_is_rejected_by_backup_path() {
         .await;
     assert_eq!(first.status(), StatusCode::OK, "body: {}", first.body_str);
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1,
         "a backup login must issue exactly one session"
     );
@@ -356,12 +357,12 @@ async fn consumed_challenge_token_is_rejected_by_backup_path() {
     );
     assert_eq!(reused.error_code(), Some(ErrorCode::TwoFactorTokenInvalid));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1,
         "a consumed challenge token must not mint a second session"
     );
     assert_eq!(
-        backup_code_count(&app.pool, user_id).await,
+        backup_code_count(app.pool(), user_id).await,
         9,
         "a consumed challenge token must not consume another backup code"
     );
@@ -377,8 +378,8 @@ async fn unenrolled_user_verify_is_rejected() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     // A fabricated token dies at validation (401 TWO_FACTOR_TOKEN_INVALID) before the
     // secret is ever read, so the only executable form of this scenario is a genuine
@@ -386,12 +387,12 @@ async fn unenrolled_user_verify_is_rejected() {
     let token = challenge(&app, &email, &password).await;
     let deleted = sqlx::query("DELETE FROM totp_secrets WHERE user_id = $1")
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("remove the enrollment");
     assert_eq!(deleted.rows_affected(), 1, "the enrollment must exist");
     assert_eq!(
-        pending_challenge_count(&app.pool, user_id).await,
+        pending_challenge_count(app.pool(), user_id).await,
         1,
         "the challenge must still be live"
     );
@@ -399,7 +400,7 @@ async fn unenrolled_user_verify_is_rejected() {
     let resp = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -412,7 +413,7 @@ async fn unenrolled_user_verify_is_rejected() {
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::TotpNotEnrolled));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "an unenrolled verify must not issue a session"
     );
@@ -428,7 +429,7 @@ async fn disable_without_a_fresh_proof_is_a_validation_error() {
 
     let (email, _password, _secret, _backup_codes, session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
 
     let absent = app
         .dispatch(empty_request_with_headers(
@@ -464,7 +465,7 @@ async fn disable_without_a_fresh_proof_is_a_validation_error() {
     assert_eq!(empty.error_code(), Some(ErrorCode::ValidationError));
 
     assert_eq!(
-        enrollment_count(&app.pool, user_id).await,
+        enrollment_count(app.pool(), user_id).await,
         1,
         "a missing proof must leave 2fa enabled"
     );
@@ -480,7 +481,7 @@ async fn disable_with_a_wrong_password_is_rejected() {
 
     let (email, _password, _secret, _backup_codes, session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
 
     let resp = app
         .dispatch(session_request(
@@ -501,7 +502,7 @@ async fn disable_with_a_wrong_password_is_rejected() {
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
     assert_eq!(
-        enrollment_count(&app.pool, user_id).await,
+        enrollment_count(app.pool(), user_id).await,
         1,
         "a rejected proof must leave 2fa enabled"
     );
@@ -519,10 +520,10 @@ async fn unverified_email_enrollment_is_rejected() {
     // is unverified underneath it — the state the enrollment guard must catch.
     let (email, password) = create_verified_user(&app).await;
     let session = login(&app, &email, &password).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     sqlx::query("UPDATE users SET email_verified = false WHERE id = $1")
         .bind(user_id)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("unverify the email");
 
@@ -531,7 +532,7 @@ async fn unverified_email_enrollment_is_rejected() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &dynamic_ip(),
         ))
@@ -545,7 +546,7 @@ async fn unverified_email_enrollment_is_rejected() {
     );
     assert_eq!(resp.error_code(), Some(ErrorCode::EmailNotVerified));
     assert_eq!(
-        enrollment_count(&app.pool, user_id).await,
+        enrollment_count(app.pool(), user_id).await,
         0,
         "a rejected enrollment must not create a secret row"
     );
@@ -579,7 +580,7 @@ async fn user_budget_admits_exactly_three_attempts_then_returns_429() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let token = challenge(&app, &email, &password).await;
     // Three steps out survives a step rollover mid-request and stays outside the ±1 window,
     // unlike a literal that can collide with the live code.
@@ -592,7 +593,9 @@ async fn user_budget_admits_exactly_three_attempts_then_returns_429() {
     // three, not whatever the enrollment flow left behind.
     app.state
         .rate_limiter
-        .reset(&RateLimiter::totp_user_key(user_id));
+        .reset(&RateLimiter::totp_user_key(user_id))
+        .await
+        .unwrap();
 
     for attempt in 0..3 {
         let resp = app
@@ -641,8 +644,8 @@ async fn login_with_2fa_returns_only_a_challenge() {
 
     let (email, password, _secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     let token = challenge(&app, &email, &password).await;
     assert_eq!(token.len(), 64, "the challenge token is 32-byte hex");
@@ -672,7 +675,7 @@ async fn login_with_2fa_returns_only_a_challenge() {
         "a 2FA login must not set any cookie"
     );
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before,
         "a 2FA login must not create a session row"
     );
@@ -688,10 +691,10 @@ async fn used_backup_code_is_purged_from_storage() {
 
     let (email, password, _secret, backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let code = backup_codes[2].clone();
 
-    let before = stored_backup_hashes(&app.pool, user_id).await;
+    let before = stored_backup_hashes(app.pool(), user_id).await;
     assert_eq!(before.len(), 10, "enrollment must store ten hashes");
 
     let token = challenge(&app, &email, &password).await;
@@ -711,7 +714,7 @@ async fn used_backup_code_is_purged_from_storage() {
     let mut expected = before;
     expected.remove(used_index);
 
-    let after = stored_backup_hashes(&app.pool, user_id).await;
+    let after = stored_backup_hashes(app.pool(), user_id).await;
     assert_eq!(
         after, expected,
         "exactly the hash matching the used code must be removed"
@@ -740,10 +743,10 @@ fn concurrent_replay_admits_exactly_one_request() {
 
         let ip = dynamic_ip();
         let (email, password, secret, _backup_codes, _session) = enabled_user(&app, &ip).await;
-        let user_id = user_id_for_email(&app.pool, &email).await;
-        let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+        let user_id = user_id_for_email(app.pool(), &email).await;
+        let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
         let token = challenge(&app, &email, &password).await;
-        let code = totp_code(&secret);
+        let code = next_totp_code(&secret);
 
         let barrier = Arc::new(tokio::sync::Barrier::new(5));
         let mut tasks = Vec::with_capacity(5);
@@ -803,12 +806,15 @@ fn concurrent_replay_admits_exactly_one_request() {
         let used: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM totp_used_codes WHERE user_id = $1")
                 .bind(user_id)
-                .fetch_one(&app.pool)
+                .fetch_one(app.pool())
                 .await
                 .expect("count used codes");
-        assert_eq!(used, 1, "the replay log must hold exactly one row");
         assert_eq!(
-            count_sessions_for_user(&app.pool, user_id).await,
+            used, 2,
+            "the enrolment tombstone plus exactly one replay row"
+        );
+        assert_eq!(
+            count_sessions_for_user(app.pool(), user_id).await,
             sessions_before + 1,
             "the race must issue exactly one new session"
         );
@@ -851,7 +857,9 @@ async fn out_of_window_response(
         // Retries are not the behaviour under test, so they must not spend the user budget.
         app.state
             .rate_limiter
-            .reset(&RateLimiter::totp_user_key(user_id));
+            .reset(&RateLimiter::totp_user_key(user_id))
+            .await
+            .unwrap();
     }
     panic!("the totp step rolled over during every out-of-window probe");
 }
@@ -866,8 +874,8 @@ async fn clock_drift_accepts_the_next_step_and_rejects_two_steps_out() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
-    let sessions_before = count_sessions_for_user(&app.pool, user_id).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
+    let sessions_before = count_sessions_for_user(app.pool(), user_id).await;
 
     // `T-1` can decay to `T-2` across a 30-second boundary, so the accepted case uses the
     // forward drift direction where the code only moves deeper into the window.
@@ -917,7 +925,7 @@ async fn clock_drift_accepts_the_next_step_and_rejects_two_steps_out() {
     );
 
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         sessions_before + 1 + ahead_slips + behind_slips,
         "only the in-window presentation may issue a session ({ahead_slips} and \
          {behind_slips} out-of-window probes were accepted on a step rollover)"
@@ -1004,9 +1012,9 @@ async fn totp_audit_events_leak_no_secret_material() {
 
     let ip = dynamic_ip();
     let (email, password) = create_verified_user(&app).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
     let session = login(&app, &email, &password).await;
-    let enrollment = enroll(&app, &session, &ip).await;
+    let enrollment = enroll(&app, &session, &ip, &password).await;
     let secret = enrollment["secret_base32"]
         .as_str()
         .expect("secret_base32")
@@ -1016,8 +1024,10 @@ async fn totp_audit_events_leak_no_secret_material() {
         .expect("backup code")
         .to_string();
 
-    let confirm_code = totp_code(&secret);
-    let confirmed = confirm(&app, &session, &secret, &ip).await;
+    // Submit the current step explicitly and audit that exact value: the helper
+    // computes it internally, so asserting on a different step would be vacuous.
+    let confirm_code = code_at(&secret, metal_auth::totp::crypto::current_totp_counter());
+    let confirmed = confirm_with_code(&app, &session, &confirm_code, &ip).await;
     assert_eq!(
         confirmed.status(),
         StatusCode::OK,
@@ -1031,7 +1041,7 @@ async fn totp_audit_events_leak_no_secret_material() {
         "SELECT encode(encrypted_secret, 'hex') FROM totp_secrets WHERE user_id = $1",
     )
     .bind(user_id)
-    .fetch_one(&app.pool)
+    .fetch_one(app.pool())
     .await
     .expect("stored encrypted secret");
     assert_eq!(
@@ -1143,7 +1153,11 @@ async fn ip_budget_admits_exactly_ten_attempts_then_returns_429() {
 
     let ip = dynamic_ip();
     // No enrollment: the token fails validation, so only the IP dimension is charged.
-    app.state.rate_limiter.reset(&RateLimiter::totp_ip_key(&ip));
+    app.state
+        .rate_limiter
+        .reset(&RateLimiter::totp_ip_key(&ip))
+        .await
+        .unwrap();
 
     for attempt in 0..10 {
         // Distinct tokens per attempt: reusing one token could not tell an IP budget from a
@@ -1195,7 +1209,7 @@ async fn password_reset_purges_the_pending_challenge() {
 
     let (email, password, secret, _backup_codes, _session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let user_id = user_id_for_email(&app.pool, &email).await;
+    let user_id = user_id_for_email(app.pool(), &email).await;
 
     let challenge_token = challenge(&app, &email, &password).await;
     // The two rows below are seeded by hand, so they carry the binding a real mint writes:
@@ -1203,7 +1217,7 @@ async fn password_reset_purges_the_pending_challenge() {
     let pre_reset_hash: String =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user_id)
-            .fetch_one(&app.pool)
+            .fetch_one(app.pool())
             .await
             .expect("read the live credential");
     // Two extra rows: a purge limited to one row must not pass, and the second
@@ -1218,19 +1232,19 @@ async fn password_reset_purges_the_pending_challenge() {
         .bind(token_hash.as_slice())
         .bind(Utc::now() + Duration::hours(1))
         .bind(&pre_reset_hash)
-        .execute(&app.pool)
+        .execute(app.pool())
         .await
         .expect("seed extra challenge row");
     }
-    assert_eq!(pending_challenge_count(&app.pool, user_id).await, 3);
+    assert_eq!(pending_challenge_count(app.pool(), user_id).await, 3);
 
     let (other_email, other_password, _other_secret, _other_backups, _other_session) =
         enabled_user(&app, &dynamic_ip()).await;
-    let other_user_id = user_id_for_email(&app.pool, &other_email).await;
+    let other_user_id = user_id_for_email(app.pool(), &other_email).await;
     challenge(&app, &other_email, &other_password).await;
-    assert_eq!(pending_challenge_count(&app.pool, other_user_id).await, 1);
+    assert_eq!(pending_challenge_count(app.pool(), other_user_id).await, 1);
 
-    let sessions_before_reset = count_sessions_for_user(&app.pool, user_id).await;
+    let sessions_before_reset = count_sessions_for_user(app.pool(), user_id).await;
     assert!(
         sessions_before_reset > 0,
         "the fixture must hold a live session before the reset"
@@ -1243,7 +1257,7 @@ async fn password_reset_purges_the_pending_challenge() {
     .bind(reset_hash.as_slice())
     .bind(user_id)
     .bind(Utc::now() + Duration::hours(1))
-    .execute(&app.pool)
+    .execute(app.pool())
     .await
     .expect("seed reset token");
 
@@ -1261,12 +1275,12 @@ async fn password_reset_purges_the_pending_challenge() {
         reset.body_str
     );
     assert_eq!(
-        pending_challenge_count(&app.pool, user_id).await,
+        pending_challenge_count(app.pool(), user_id).await,
         0,
         "a committed reset must purge every outstanding challenge token"
     );
     assert_eq!(
-        pending_challenge_count(&app.pool, other_user_id).await,
+        pending_challenge_count(app.pool(), other_user_id).await,
         1,
         "the purge must not reach another user's challenge rows"
     );
@@ -1274,7 +1288,7 @@ async fn password_reset_purges_the_pending_challenge() {
     let verify = app
         .post_json_with_ip(
             "/auth/totp/verify",
-            json!({ "challenge_token": challenge_token, "code": totp_code(&secret) }),
+            json!({ "challenge_token": challenge_token, "code": next_totp_code(&secret) }),
             &dynamic_ip(),
         )
         .await;
@@ -1286,7 +1300,7 @@ async fn password_reset_purges_the_pending_challenge() {
     );
     assert_eq!(verify.error_code(), Some(ErrorCode::TwoFactorTokenInvalid));
     assert_eq!(
-        count_sessions_for_user(&app.pool, user_id).await,
+        count_sessions_for_user(app.pool(), user_id).await,
         0,
         "a pre-reset challenge must not issue a session: {} live sessions were purged by the reset",
         sessions_before_reset

@@ -1,12 +1,7 @@
-## Description
+## Summary
 
-<!-- 1–3 sentences explaining what was changed and why -->
+<!-- One paragraph: what changed and why. Lead with the effect, not a file list. -->
 
-## Checklist
+## Changes
 
-- [ ] Code follows modern Rust module conventions (no `mod.rs` files).
-- [ ] `src/lib.rs` remains a thin facade (no business logic in `lib.rs`).
-- [ ] Ran `cargo fmt --check`.
-- [ ] Ran `cargo clippy --all-targets -- -D warnings`.
-- [ ] Ran `cargo test --all-targets`.
-- [ ] Added/updated tests for new or modified behavior.
+<!-- One bullet per distinct change, naming the concrete types, modules or files touched. Add further sections only when the content cannot fit these two. -->

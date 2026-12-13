@@ -1,3 +1,4 @@
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::str::FromStr;
 
 use axum::{
@@ -5,11 +6,15 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::Utc;
+#[cfg(feature = "postgres")]
+use metal_auth::{AppConfig, EmailDispatcher, ProviderConfig};
 use metal_auth::{
-    AppConfig, AppError, AppState, Auth, Config, ConfigError, EmailDispatcher, ErrorCode,
-    ErrorResponse, PasswordResetToken, ProviderConfig, Session, User, UserResponse,
+    AppError, AppState, Auth, Config, ConfigError, PasswordResetToken, Session, User, UserResponse,
     VerificationToken,
 };
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use metal_auth::{ErrorCode, ErrorResponse};
+#[cfg(feature = "postgres")]
 use sqlx::PgPool;
 use tower::Service;
 use uuid::Uuid;
@@ -35,16 +40,25 @@ fn test_config() -> Config {
         outbox_max_backoff: std::time::Duration::from_secs(300),
         outbox_sent_retention: std::time::Duration::from_secs(7 * 24 * 3600),
         session: metal_auth::SessionConfig::default(),
-        rate_limit: metal_auth::RateLimitConfig::default(),
+        // These fixtures never touch a live database (lazy pools); the
+        // DB-backed limiter would fail closed on the unreachable store.
+        // Boot/routing assertions do not exercise limiting.
+        rate_limit: metal_auth::RateLimitConfig {
+            enabled: false,
+            ..metal_auth::RateLimitConfig::default()
+        },
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
+        auth: Default::default(),
+        trust_proxy_hops: 0,
     }
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_facade_rejects_keyless_totp_config() {
     let mut cfg = test_config();
     cfg.totp.encryption_key = None;
@@ -65,6 +79,7 @@ async fn test_auth_facade_rejects_keyless_totp_config() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_keyed_config_serves_the_totp_verification_route() {
     let cfg = test_config();
 
@@ -162,6 +177,7 @@ async fn mongo_store_builds_router() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_facade_and_router_boot() {
     let cfg = test_config();
 
@@ -230,6 +246,7 @@ async fn test_auth_facade_and_router_boot() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_gracefully_on_invalid_db() {
     let cfg = Config {
         database_url: "postgres://invalid_user:invalid_pass@127.0.0.1:54329/nonexistent".into(),
@@ -291,6 +308,7 @@ fn test_facade_re_exported_models_contract() {
     assert_eq!(r_token.token_hash.len(), 32);
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 #[test]
 fn test_facade_re_exported_error_contract() {
     use std::error::Error;
@@ -360,6 +378,7 @@ fn test_facade_re_exported_error_contract() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_fails_fast_on_invalid_cors() {
     let cfg = Config {
         allowed_origins: vec!["invalid\norigin".into()],
@@ -375,6 +394,7 @@ async fn test_auth_boot_fails_fast_on_invalid_cors() {
     ));
 }
 
+#[cfg(feature = "postgres")]
 fn oauth_enabled_test_config() -> Config {
     let mut cfg = test_config();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
@@ -396,6 +416,7 @@ fn oauth_enabled_test_config() -> Config {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_with_oauth_enabled_serves_initiate() {
     let cfg = oauth_enabled_test_config();
 
@@ -405,7 +426,7 @@ async fn test_auth_boot_with_oauth_enabled_serves_initiate() {
 
     let req = Request::builder()
         .uri("/auth/oauth/google")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
 
@@ -414,6 +435,44 @@ async fn test_auth_boot_with_oauth_enabled_serves_initiate() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
+async fn test_oauth_initiate_rejects_get_on_both_mounts() {
+    let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
+        .expect("lazy pool creation");
+    let state = AppState::new(pool, oauth_enabled_test_config()).unwrap();
+    let mut auth = Auth::from_state(state).unwrap();
+
+    for path in ["/auth/oauth/google", "/api/auth/oauth/google"] {
+        let req = Request::builder()
+            .uri(path)
+            .method(Method::GET)
+            .body(Body::empty())
+            .unwrap();
+        let resp = auth.router.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "path {path}");
+        assert_eq!(
+            resp.headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("POST"),
+            "path {path} must advertise POST only"
+        );
+        assert!(
+            resp.headers().get(header::LOCATION).is_none(),
+            "path {path}"
+        );
+        assert!(
+            resp.headers().get_all(header::SET_COOKIE).iter().all(|v| v
+                .to_str()
+                .map(|s| !s.starts_with("oauth_state="))
+                .unwrap_or(true)),
+            "path {path} must not issue a state cookie"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_initiate_sets_state_cookie_attributes() {
     let cfg = oauth_enabled_test_config();
     assert!(cfg.session.cookie_secure, "precondition: secure cookies");
@@ -424,7 +483,7 @@ async fn test_oauth_initiate_sets_state_cookie_attributes() {
 
     let req = Request::builder()
         .uri("/auth/oauth/google")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(req).await.unwrap();
@@ -453,6 +512,7 @@ async fn test_oauth_initiate_sets_state_cookie_attributes() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_routes_emit_no_store_on_both_mounts() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");
@@ -462,7 +522,7 @@ async fn test_oauth_routes_emit_no_store_on_both_mounts() {
     for path in ["/auth/oauth/google", "/api/auth/oauth/google"] {
         let req = Request::builder()
             .uri(path)
-            .method(Method::GET)
+            .method(Method::POST)
             .body(Body::empty())
             .unwrap();
         let resp = auth.router.call(req).await.unwrap();
@@ -477,6 +537,7 @@ async fn test_oauth_routes_emit_no_store_on_both_mounts() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_preflight_options_on_oauth_route() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");
@@ -487,7 +548,7 @@ async fn test_oauth_preflight_options_on_oauth_route() {
         .uri("/auth/oauth/google")
         .method(Method::OPTIONS)
         .header(header::ORIGIN, "https://app.example.com")
-        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
         .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
         .body(Body::empty())
         .unwrap();
@@ -506,7 +567,7 @@ async fn test_oauth_preflight_options_on_oauth_route() {
         .uri("/auth/oauth/google")
         .method(Method::OPTIONS)
         .header(header::ORIGIN, "https://unauthorized-origin.com")
-        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(denied).await.unwrap();
@@ -518,6 +579,7 @@ async fn test_oauth_preflight_options_on_oauth_route() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_oauth_initiate_rejects_oversized_redirect_url() {
     let pool = PgPool::connect_lazy("postgres://user:pass@localhost:5432/metal_auth_test")
         .expect("lazy pool creation");
@@ -527,7 +589,7 @@ async fn test_oauth_initiate_rejects_oversized_redirect_url() {
     let oversized = format!("/{}", "a".repeat(4096));
     let req = Request::builder()
         .uri(format!("/auth/oauth/google?redirect_url={oversized}"))
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(req).await.unwrap();
@@ -540,7 +602,7 @@ async fn test_oauth_initiate_rejects_oversized_redirect_url() {
     // A short redirect still flows through to the provider.
     let req = Request::builder()
         .uri("/auth/oauth/google?redirect_url=%2Fdashboard")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
     let resp = auth.router.call(req).await.unwrap();
@@ -548,6 +610,7 @@ async fn test_oauth_initiate_rejects_oversized_redirect_url() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_with_oauth_disabled_fails_oauth_route_per_request() {
     let cfg = test_config();
 
@@ -557,7 +620,7 @@ async fn test_auth_boot_with_oauth_disabled_fails_oauth_route_per_request() {
 
     let req = Request::builder()
         .uri("/auth/oauth/google")
-        .method(Method::GET)
+        .method(Method::POST)
         .body(Body::empty())
         .unwrap();
 
@@ -570,6 +633,7 @@ async fn test_auth_boot_with_oauth_disabled_fails_oauth_route_per_request() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_fails_fast_on_invalid_oauth_secret() {
     let mut cfg = test_config();
     cfg.oauth.state_secret = "short".to_string();
@@ -598,6 +662,7 @@ async fn test_auth_boot_fails_fast_on_invalid_oauth_secret() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_boot_rejects_sync_email_dispatch() {
     let cfg = Config {
         async_email_dispatch: false,
@@ -616,6 +681,7 @@ async fn test_auth_boot_rejects_sync_email_dispatch() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_fast_on_invalid_cors_before_db() {
     let cfg = Config {
         database_url: "postgres://localhost/test".into(),
@@ -631,6 +697,7 @@ async fn test_auth_new_fails_fast_on_invalid_cors_before_db() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_auth_new_fails_with_database_error_on_malformed_url() {
     let cfg = Config {
         database_url: "postgres://localhost/test?sslmode=bogus".into(),
@@ -659,56 +726,57 @@ async fn test_auth_new_fails_with_config_error_on_missing_scheme() {
 }
 
 #[tokio::test]
-async fn test_state_with_auth_config_propagates_error() {
+#[cfg(feature = "postgres")]
+async fn state_auth_config_is_derived_from_config() {
     let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
-    let cfg = test_config();
-    let state = AppState::new(pool.clone(), cfg.clone()).unwrap();
-
-    let valid_config = std::sync::Arc::new(AppConfig::default());
-    assert!(state.clone().with_auth_config(valid_config.clone()).is_ok());
-
-    let invalid_config = std::sync::Arc::new(AppConfig {
-        argon2_m_cost: 100,
-        ..Default::default()
-    });
-    let err = state.with_auth_config(invalid_config.clone());
-    assert!(matches!(err, Err(AppError::Config(_))));
-
-    let dispatcher = std::sync::Arc::new(EmailDispatcher::new(None, cfg.email_dispatch_timeout));
-
-    // Test with_dispatcher fallibility
-    assert!(
-        AppState::with_dispatcher(
-            pool.clone(),
-            cfg.clone(),
-            valid_config.clone(),
-            dispatcher.clone()
-        )
-        .is_ok()
-    );
-    let err_disp = AppState::with_dispatcher(
-        pool.clone(),
-        cfg.clone(),
-        invalid_config.clone(),
-        dispatcher.clone(),
-    );
-    assert!(matches!(err_disp, Err(AppError::Config(_))));
-
-    // Test with_configs_and_dispatcher fallibility
-    assert!(
-        AppState::with_configs_and_dispatcher(
-            pool.clone(),
-            cfg.clone(),
-            valid_config,
-            Some(dispatcher),
-        )
-        .is_ok()
-    );
-    let err_cfgs = AppState::with_configs_and_dispatcher(pool, cfg, invalid_config, None);
-    assert!(matches!(err_cfgs, Err(AppError::Config(_))));
+    let auth = AppConfig {
+        argon2_m_cost: 19456,
+        argon2_t_cost: 2,
+        argon2_p_cost: 1,
+        ..AppConfig::default()
+    };
+    let cfg = Config {
+        auth: auth.clone(),
+        ..test_config()
+    };
+    let state = AppState::new(pool.clone(), cfg).expect("valid AppState");
+    assert_eq!(state.auth_config().as_ref(), &auth);
+    assert_eq!(state.auth_config().as_ref(), &state.config.auth);
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
+async fn invalid_auth_config_is_rejected_by_every_constructor() {
+    let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+    let invalid = || Config {
+        auth: AppConfig {
+            argon2_m_cost: 100,
+            ..AppConfig::default()
+        },
+        ..test_config()
+    };
+
+    assert!(matches!(
+        AppState::new(pool.clone(), invalid()),
+        Err(AppError::Config(_))
+    ));
+    assert!(matches!(
+        AppState::with_configs_and_dispatcher(pool.clone(), invalid(), None),
+        Err(AppError::Config(_))
+    ));
+
+    let dispatcher = std::sync::Arc::new(EmailDispatcher::new(
+        None,
+        std::time::Duration::from_secs(1),
+    ));
+    assert!(matches!(
+        AppState::with_dispatcher(pool, invalid(), dispatcher),
+        Err(AppError::Config(_))
+    ));
+}
+
+#[tokio::test]
+#[cfg(feature = "postgres")]
 async fn new_with_store_rejects_store_backend_mismatch() {
     let mut cfg = test_config();
     cfg.database_url = "mysql://user:pass@localhost:3306/metal_auth_test".into();
@@ -756,6 +824,7 @@ async fn new_with_store_accepts_mongo_store() {
 }
 
 #[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_migration_applies_on_fresh_db_schema() {
     dotenvy::dotenv().ok();
     // A missing DATABASE_URL fails here: returning early would report a

@@ -1,6 +1,6 @@
 //! Core auth service business logic.
 //!
-//! All six operations: signup, login, logout (stub), verify_email,
+//! All six operations: signup, login, logout, verify_email,
 //! request_password_reset, reset_password.
 //!
 //! Security invariants enforced here (non-exhaustive):
@@ -12,10 +12,12 @@
 //! - reset_password deletes ALL reset tokens and pending 2FA challenges for the user
 //! - email dispatch is detached from the response path (mailer latency is never observable)
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use chrono::Utc;
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::{
@@ -25,7 +27,7 @@ use crate::{
         argon2::{generate_dummy_hash, hash_password, verify_password},
         token::{generate_token, hash_token},
     },
-    db::models::is_unusable_password_hash,
+    db::{DatabaseStore, models::is_unusable_password_hash},
     email::{EmailDispatcher, PasswordResetEmailPayload, VerificationEmailPayload},
     error::{AppError, AppResult},
 };
@@ -61,13 +63,17 @@ impl std::fmt::Debug for AuthenticatedLogin {
 }
 
 pub struct AuthServiceImpl {
-    pool: PgPool,
+    store: Arc<dyn DatabaseStore>,
     pub config: Arc<AppConfig>,
     /// Pre-computed dummy PHC string used on login when no user row is found.
     /// Hashed at construction with the SAME Argon2 params as `config` — a param
     /// mismatch would still leak existence via timing delta.
     dummy_hash: String,
     dispatcher: Arc<EmailDispatcher>,
+    // Test-only proof of dummy reset-work invocation; never in Debug/logs/responses.
+    dummy_reset_count: AtomicUsize,
+    // Test-only proof of dummy reset-work rollback completion; never in Debug/logs/responses.
+    dummy_reset_completed_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -83,7 +89,7 @@ impl AuthServiceImpl {
     ///
     /// Fails fast if config params are invalid or Argon2 construction fails.
     pub fn new(
-        pool: PgPool,
+        store: Arc<dyn DatabaseStore>,
         config: Arc<AppConfig>,
         dispatcher: Arc<EmailDispatcher>,
     ) -> Result<Self, AppError> {
@@ -91,16 +97,17 @@ impl AuthServiceImpl {
         let dummy_hash = generate_dummy_hash(&config)?;
         dispatcher.ensure_worker_started();
         Ok(Self {
-            pool,
+            store,
             config,
             dummy_hash,
             dispatcher,
+            dummy_reset_count: AtomicUsize::new(0),
+            dummy_reset_completed_count: AtomicUsize::new(0),
         })
     }
 
-    /// Borrow the shared pool so sibling services reuse the same connections.
-    pub(crate) fn pool(&self) -> &PgPool {
-        &self.pool
+    pub(crate) fn store(&self) -> &Arc<dyn DatabaseStore> {
+        &self.store
     }
 
     // ─── Signup ──────────────────────────────────────────────────────────────
@@ -121,46 +128,40 @@ impl AuthServiceImpl {
 
         let normalized_email = email.trim().to_lowercase();
 
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let mut tx = self.store.begin().await?;
 
-        // Attempt insert; detect duplicate via UNIQUE constraint violation
-        let result =
-            sqlx::query("INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id")
-                .bind(&normalized_email)
-                .bind(&password_hash)
-                .fetch_one(&mut *tx)
-                .await;
-
-        let user_id: Uuid = match result {
-            Ok(row) => row.get("id"),
-            Err(sqlx::Error::Database(ref db_err)) if db_err.code().as_deref() == Some("23505") => {
+        // Attempt insert; detect duplicate via the store's typed error.
+        let user = match tx
+            .users()
+            .create_user(&normalized_email, &password_hash)
+            .await
+        {
+            Ok(user) => user,
+            Err(AppError::EmailAlreadyExists) => {
                 let _ = tx.rollback().await;
                 tracing::info!(email = %normalized_email, "signup attempt on existing account");
                 return Ok(());
             }
             Err(e) => {
                 let _ = tx.rollback().await;
-                return Err(AppError::from(e));
+                return Err(e);
             }
         };
+        let user_id = user.id;
 
         // Generate and store verification token inside same transaction
         let (raw_token, token_hash) = generate_token();
         let ttl = self.config.verification_token_ttl_secs as i64;
         let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
 
-        let insert_res = sqlx::query(
-            "INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
-        )
-        .bind(&token_hash[..])
-        .bind(user_id)
-        .bind(expires_at)
-        .execute(&mut *tx)
-        .await;
+        let insert_res = tx
+            .tokens()
+            .create_verification_token(user_id, &token_hash, expires_at)
+            .await;
 
         if let Err(e) = insert_res {
             let _ = tx.rollback().await;
-            return Err(AppError::from(e));
+            return Err(e);
         }
 
         let url = EmailDispatcher::build_verification_url(
@@ -179,20 +180,21 @@ impl AuthServiceImpl {
             AppError::Internal
         })?;
 
-        let outbox_res = crate::db::outbox::insert_outbox(
-            &mut *tx,
-            &normalized_email,
-            crate::db::models::EMAIL_TYPE_VERIFICATION,
-            payload_json,
-        )
-        .await;
+        let outbox_res = tx
+            .outbox()
+            .insert_outbox(
+                &normalized_email,
+                crate::db::models::EMAIL_TYPE_VERIFICATION,
+                payload_json,
+            )
+            .await;
 
         if let Err(e) = outbox_res {
             let _ = tx.rollback().await;
-            return Err(AppError::from(e));
+            return Err(e);
         }
 
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
 
         self.dispatcher.on_outbox_committed().await;
 
@@ -212,6 +214,48 @@ impl AuthServiceImpl {
         .await
         {
             tracing::debug!(err = %join_err, "dummy password verify task failed");
+        }
+    }
+
+    /// Best-effort dummy reset work for an unregistered email: mirrors the
+    /// registered transaction's lock-select, prior-token delete, and outbox
+    /// insert against a fresh random user id, then rolls back. The token
+    /// INSERT cannot mirror (FK to a nonexistent user) — the one accepted
+    /// residual delta. Failures are logged at debug and never change `Ok(())`.
+    async fn run_dummy_reset_work(
+        &self,
+        normalized_email: &str,
+        dummy_user_id: Uuid,
+        payload_json: serde_json::Value,
+    ) {
+        self.dummy_reset_count.fetch_add(1, Ordering::SeqCst);
+
+        let work = async {
+            let mut tx = self.store.begin().await?;
+
+            tx.users().get_password_hash_locked(dummy_user_id).await?;
+
+            tx.tokens()
+                .delete_user_password_reset_tokens(dummy_user_id)
+                .await?;
+
+            tx.outbox()
+                .insert_outbox(
+                    normalized_email,
+                    crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                    payload_json,
+                )
+                .await?;
+
+            tx.rollback().await?;
+            self.dummy_reset_completed_count
+                .fetch_add(1, Ordering::SeqCst);
+            Ok::<(), AppError>(())
+        }
+        .await;
+
+        if let Err(err) = work {
+            tracing::debug!(err = %err, "dummy reset work failed");
         }
     }
 
@@ -236,13 +280,11 @@ impl AuthServiceImpl {
     ) -> AppResult<AuthenticatedLogin> {
         let normalized_email = email.trim().to_lowercase();
 
-        let maybe_user = sqlx::query(
-            "SELECT id, password_hash, email_verified FROM users WHERE LOWER(email) = LOWER($1)",
-        )
-        .bind(&normalized_email)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        let maybe_user = self
+            .store
+            .users()
+            .get_user_by_email(&normalized_email)
+            .await?;
 
         match maybe_user {
             None => {
@@ -252,10 +294,10 @@ impl AuthServiceImpl {
                 self.verify_dummy_password(password).await;
                 Err(AppError::InvalidCredentials)
             }
-            Some(row) => {
-                let user_id: Uuid = row.get("id");
-                let hash: String = row.get("password_hash");
-                let email_verified: bool = row.get("email_verified");
+            Some(user) => {
+                let user_id = user.id;
+                let hash = user.password_hash.clone();
+                let email_verified = user.email_verified;
 
                 // Accounts created via OAuth have an empty or unusable password sentinel.
                 // Execute dummy Argon2id verification to eliminate timing differences.
@@ -277,7 +319,7 @@ impl AuthServiceImpl {
                 }
 
                 if self.config.require_email_verification && !email_verified {
-                    return Err(AppError::EmailNotVerified);
+                    return Err(AppError::InvalidCredentials);
                 }
 
                 Ok(AuthenticatedLogin {
@@ -288,13 +330,30 @@ impl AuthServiceImpl {
         }
     }
 
-    // ─── Logout (Phase 3 stub) ────────────────────────────────────────────────
+    // ─── Logout ───────────────────────────────────────────────────────────────
 
     /// Invalidate the server-side session for `session_id`.
     ///
-    /// Phase 3 stub — session store is wired in Phase 4.
-    pub async fn logout(&self, _session_id: &str) -> AppResult<()> {
-        Ok(())
+    /// Reuses the session service's fenced, idempotent revocation primitive so
+    /// there is exactly one revocation implementation. An absent or already
+    /// revoked token is `Ok`; store failures propagate.
+    pub async fn logout(&self, session_id: &str) -> AppResult<()> {
+        self.revoke_session(session_id).await
+    }
+
+    /// Revocation is store-only: it needs no `Config`, so a non-Postgres build
+    /// cannot trip over a default config for a backend it does not have.
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+    async fn revoke_session(&self, session_id: &str) -> AppResult<()> {
+        let token_hash = crate::session::SessionService::hash_raw_id(session_id);
+        crate::session::SessionService::revoke_by_hash(&self.store, &token_hash).await
+    }
+
+    /// No session backend is compiled in, so the shared revocation primitive is
+    /// unavailable: fail closed instead of reporting a revocation that did not happen.
+    #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "mongodb")))]
+    async fn revoke_session(&self, _session_id: &str) -> AppResult<()> {
+        Err(AppError::Internal)
     }
 
     // ─── Verify email ─────────────────────────────────────────────────────────
@@ -308,145 +367,167 @@ impl AuthServiceImpl {
     /// On success, updates user's `email_verified = true` and `updated_at = NOW()`.
     pub async fn verify_email(&self, token: &str) -> AppResult<()> {
         let token_hash = hash_token(token)?;
+        let store = self.store.clone();
 
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        // Whole tx body retries on transient write conflict: the aborted
+        // tx rolls back the token consume, so a retry re-consumes it.
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            async move {
+                let mut tx = store.begin().await?;
 
-        let maybe_row = sqlx::query(
-            "DELETE FROM verification_tokens WHERE token_hash = $1 RETURNING user_id, expires_at",
-        )
-        .bind(&token_hash[..])
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(AppError::from)?;
+                let consumed = tx.tokens().consume_verification_token(&token_hash).await?;
 
-        let row = match maybe_row {
-            None => {
-                let _ = tx.rollback().await;
-                return Err(AppError::InvalidToken);
+                let consumed = match consumed {
+                    None => {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::InvalidToken);
+                    }
+                    Some(token) => token,
+                };
+
+                let user_id = consumed.user_id;
+
+                if consumed.expires_at < Utc::now() {
+                    tx.commit().await?;
+                    return Err(AppError::TokenExpired);
+                }
+
+                // Existence-check under the user lock; a missing user rolls back,
+                // which restores the just-consumed token.
+                if tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::InvalidToken);
+                }
+
+                if let Err(e) = tx.users().set_email_verified(user_id, true).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
+                tx.commit().await?;
+                Ok(())
             }
-            Some(r) => r,
-        };
-
-        let expires_at: chrono::DateTime<Utc> = row.get("expires_at");
-        let user_id: Uuid = row.get("user_id");
-
-        if expires_at < Utc::now() {
-            tx.commit().await.map_err(AppError::from)?;
-            return Err(AppError::TokenExpired);
-        }
-
-        let update_res =
-            sqlx::query("UPDATE users SET email_verified = true, updated_at = NOW() WHERE id = $1")
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
-
-        if update_res.rows_affected() != 1 {
-            let _ = tx.rollback().await;
-            return Err(AppError::InvalidToken);
-        }
-
-        tx.commit().await.map_err(AppError::from)?;
-        Ok(())
+        })
+        .await
     }
 
     // ─── Request password reset ───────────────────────────────────────────────
 
     /// Initiate a password reset flow.
     ///
-    /// Anti-enumeration: always queries DB and always returns `Ok(())` regardless
-    /// of whether the email exists.
+    /// Anti-enumeration: always queries DB, always prepares the same token and
+    /// payload, and always returns `Ok(())` regardless of whether the email
+    /// exists. Unregistered requests run rolled-back dummy work instead.
     pub async fn request_password_reset(&self, email: &str) -> AppResult<()> {
         validate_email(email)?;
         let normalized_email = email.trim().to_lowercase();
 
         // Always run the same SELECT — round-trip cost is structurally identical
-        let maybe_user = sqlx::query("SELECT id, email FROM users WHERE LOWER(email) = LOWER($1)")
-            .bind(&normalized_email)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(AppError::from)?;
+        let maybe_user = self
+            .store
+            .users()
+            .get_user_by_email(&normalized_email)
+            .await?;
+
+        // Shared preparation for both populations; unregistered artefacts discarded.
+        let payload_user_id = maybe_user
+            .as_ref()
+            .map(|user| user.id)
+            .unwrap_or_else(Uuid::new_v4);
+        let (raw_token, token_hash) = generate_token();
+        let ttl = self.config.reset_token_ttl_secs as i64;
+        let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+
+        let url =
+            EmailDispatcher::build_reset_url(self.dispatcher.base_url().unwrap_or(""), &raw_token);
+        let payload = PasswordResetEmailPayload {
+            user_id: payload_user_id,
+            to: normalized_email.clone(),
+            token: raw_token,
+            url,
+            expires_at,
+        };
+        let payload_json = serde_json::to_value(&payload).map_err(|e| {
+            tracing::error!(err = %e, "failed to serialize password reset payload");
+            AppError::Internal
+        })?;
 
         if let Some(user) = maybe_user {
-            let user_id: Uuid = user.get("id");
-            let (raw_token, token_hash) = generate_token();
-            let ttl = self.config.reset_token_ttl_secs as i64;
-            let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+            let user_id = user.id;
+            let store = self.store.clone();
 
-            let url = EmailDispatcher::build_reset_url(
-                self.dispatcher.base_url().unwrap_or(""),
-                &raw_token,
-            );
-            let payload = PasswordResetEmailPayload {
-                user_id,
-                to: normalized_email.clone(),
-                token: raw_token,
-                url,
-                expires_at,
-            };
-            let payload_json = serde_json::to_value(&payload).map_err(|e| {
-                tracing::error!(err = %e, "failed to serialize password reset payload");
-                AppError::Internal
-            })?;
+            // Tx section only (token/payload precomputed above stay outside):
+            // a conflict retry re-runs delete-then-insert, preserving the
+            // single-live-token policy.
+            crate::db::with_write_conflict_retry(|| {
+                let store = store.clone();
+                let normalized_email = normalized_email.clone();
+                let payload_json = payload_json.clone();
+                async move {
+                    let mut tx = store.begin().await?;
 
-            let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+                    // Serialize concurrent issuance for this user: the row lock orders
+                    // racing requests so the second DELETE observes the first INSERT,
+                    // preserving the single-live-token policy. Held through commit.
+                    if tx
+                        .users()
+                        .get_password_hash_locked(user_id)
+                        .await?
+                        .is_none()
+                    {
+                        let _ = tx.rollback().await;
+                        return Ok(());
+                    }
 
-            // Serialize concurrent issuance for this user: the row lock orders
-            // racing requests so the second DELETE observes the first INSERT,
-            // preserving the single-live-token policy. Held through commit.
-            let locked = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
-            if locked.is_none() {
-                let _ = tx.rollback().await;
-                return Ok(());
-            }
+                    // Single-live-token policy: revoke all prior tokens for this user
+                    // before issuing a fresh one, so N rapid requests leave exactly one
+                    // valid token instead of N simultaneously valid live tokens.
+                    if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
 
-            // Single-live-token policy: revoke all prior tokens for this user
-            // before issuing a fresh one, so N rapid requests leave exactly one
-            // valid token instead of N simultaneously valid live tokens.
-            if let Err(e) = sqlx::query("DELETE FROM password_reset_tokens WHERE user_id = $1")
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-            {
-                let _ = tx.rollback().await;
-                return Err(AppError::from(e));
-            }
+                    let insert_res = tx
+                        .tokens()
+                        .create_password_reset_token(user_id, &token_hash, expires_at)
+                        .await;
 
-            let insert_res = sqlx::query(
-                "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
-            )
-            .bind(&token_hash[..])
-            .bind(user_id)
-            .bind(expires_at)
-            .execute(&mut *tx)
-            .await;
+                    if let Err(e) = insert_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
 
-            if let Err(e) = insert_res {
-                let _ = tx.rollback().await;
-                return Err(AppError::from(e));
-            }
+                    let outbox_res = tx
+                        .outbox()
+                        .insert_outbox(
+                            &normalized_email,
+                            crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                            payload_json,
+                        )
+                        .await;
 
-            let outbox_res = crate::db::outbox::insert_outbox(
-                &mut *tx,
-                &normalized_email,
-                crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
-                payload_json,
-            )
-            .await;
+                    if let Err(e) = outbox_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
 
-            if let Err(e) = outbox_res {
-                let _ = tx.rollback().await;
-                return Err(AppError::from(e));
-            }
+                    tx.commit().await?;
 
-            tx.commit().await.map_err(AppError::from)?;
+                    Ok(())
+                }
+            })
+            .await?;
 
             self.dispatcher.on_outbox_committed().await;
+        } else {
+            self.run_dummy_reset_work(&normalized_email, payload_user_id, payload_json)
+                .await;
         }
 
         Ok(())
@@ -464,23 +545,20 @@ impl AuthServiceImpl {
         validate_password(new_password, &self.config)?;
         let token_hash = hash_token(token)?;
 
-        let maybe_row = sqlx::query(
-            "DELETE FROM password_reset_tokens WHERE token_hash = $1 RETURNING user_id, expires_at",
-        )
-        .bind(&token_hash[..])
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(AppError::from)?;
+        let consumed = self
+            .store
+            .tokens()
+            .consume_password_reset_token(&token_hash)
+            .await?;
 
-        let row = match maybe_row {
+        let consumed = match consumed {
             None => return Err(AppError::InvalidToken),
-            Some(r) => r,
+            Some(token) => token,
         };
 
-        let expires_at: chrono::DateTime<Utc> = row.get("expires_at");
-        let user_id: Uuid = row.get("user_id");
+        let user_id = consumed.user_id;
 
-        if expires_at < Utc::now() {
+        if consumed.expires_at < Utc::now() {
             return Err(AppError::TokenExpired);
         }
 
@@ -491,65 +569,63 @@ impl AuthServiceImpl {
             .await
             .map_err(|_| AppError::Internal)??;
 
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+        let store = self.store.clone();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let new_hash = new_hash.clone();
+            async move {
+                let mut tx = store.begin().await?;
 
-        // Before the `users` lock: redemption takes the challenge row first and the
-        // `users` row second, so this order keeps reset and an in-flight verify from
-        // deadlocking on the same two resources.
-        sqlx::query("DELETE FROM two_factor_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+                // Before the `users` lock: redemption takes the challenge row first and the
+                // `users` row second, so this order keeps reset and an in-flight verify from
+                // deadlocking on the same two resources.
+                if let Err(e) = tx.totp().delete_two_factor_tokens_for_user(user_id).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        // Serialize concurrent resets for this user: the lock orders two
-        // simultaneously consumed tokens deterministically instead of racing
-        // the final `UPDATE users` (last-writer-wins on identical cost).
-        let locked = sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
-        if locked.is_none() {
-            let _ = tx.rollback().await;
-            return Err(AppError::InvalidToken);
-        }
+                // Serialize concurrent resets for this user: the lock orders two
+                // simultaneously consumed tokens deterministically instead of racing
+                // the final `UPDATE users` (last-writer-wins on identical cost).
+                // The locked read also proves the user still exists.
+                if tx
+                    .users()
+                    .get_password_hash_locked(user_id)
+                    .await?
+                    .is_none()
+                {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::InvalidToken);
+                }
 
-        let update_res =
-            sqlx::query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2")
-                .bind(&new_hash)
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::from)?;
+                if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        if update_res.rows_affected() != 1 {
-            let _ = tx.rollback().await;
-            return Err(AppError::InvalidToken);
-        }
+                // Invalidate ALL remaining reset tokens for this user
+                if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        // Invalidate ALL remaining reset tokens for this user
-        sqlx::query("DELETE FROM password_reset_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+                // Invalidate ALL sessions for this user upon password change
+                if let Err(e) = tx.sessions().delete_user_sessions(user_id).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
 
-        // Invalidate ALL sessions for this user upon password change
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(AppError::from)?;
+                tracing::info!(
+                    event = "all_sessions_invalidated",
+                    user_id = %user_id,
+                    triggered_by = "password_change",
+                );
 
-        tracing::info!(
-            event = "all_sessions_invalidated",
-            user_id = %user_id,
-            triggered_by = "password_change",
-        );
-
-        tx.commit().await.map_err(AppError::from)?;
-        Ok(())
+                tx.commit().await?;
+                Ok(())
+            }
+        })
+        .await
     }
 }
 
@@ -583,10 +659,16 @@ impl AuthService for AuthServiceImpl {
 mod tests {
     use super::*;
     use crate::email::EmailSender;
+    #[cfg(feature = "postgres")]
+    use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+    #[cfg(feature = "postgres")]
     use std::sync::Mutex;
 
+    #[cfg(feature = "postgres")]
     fn create_test_service() -> AuthServiceImpl {
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let config = Arc::new(AppConfig {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
@@ -599,12 +681,15 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        AuthServiceImpl::new(pool, config, dispatcher).expect("test service")
+        AuthServiceImpl::new(store, config, dispatcher).expect("test service")
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_auth_service_new_rejects_invalid_config() {
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool.clone()));
         let invalid_config = Arc::new(AppConfig {
             argon2_m_cost: 1000,
             ..Default::default()
@@ -613,7 +698,7 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        let res = AuthServiceImpl::new(pool, invalid_config, dispatcher);
+        let res = AuthServiceImpl::new(store, invalid_config, dispatcher);
         assert!(matches!(res, Err(AppError::Config(_))));
     }
 
@@ -629,6 +714,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
+    #[cfg(feature = "postgres")]
     struct ArcCapturingSender {
         verification_calls: Arc<Mutex<Vec<VerificationEmailPayload>>>,
         reset_calls: Arc<Mutex<Vec<PasswordResetEmailPayload>>>,
@@ -637,6 +723,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    #[cfg(feature = "postgres")]
     impl EmailSender for ArcCapturingSender {
         async fn send_verification_email(
             &self,
@@ -705,6 +792,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     struct DbTestContext {
         service: AuthServiceImpl,
         pool: PgPool,
@@ -712,6 +800,7 @@ mod tests {
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(feature = "postgres")]
     impl DbTestContext {
         /// Awaits a delivery signal, reporting the outbox batch error that made delivery
         /// impossible instead of only the elapsed deadline.
@@ -727,10 +816,12 @@ mod tests {
     }
 
     // Unique generated password per call: no hard-coded credential material in tests.
+    #[cfg(feature = "postgres")]
     fn fixture_password() -> String {
         format!("Fixture-{}-Aa1!", Uuid::new_v4().simple())
     }
 
+    #[cfg(feature = "postgres")]
     async fn setup_db_context() -> Option<DbTestContext> {
         let guard = crate::db::DB_TEST_LOCK.lock().await;
         dotenvy::dotenv().ok();
@@ -765,9 +856,9 @@ mod tests {
                 Some(Arc::new(sender.clone())),
                 std::time::Duration::from_secs(10),
             )
-            .with_store(store),
+            .with_store(Arc::clone(&store)),
         );
-        let service = AuthServiceImpl::new(pool.clone(), config, dispatcher).ok()?;
+        let service = AuthServiceImpl::new(Arc::clone(&store), config, dispatcher).ok()?;
         Some(DbTestContext {
             service,
             pool,
@@ -778,6 +869,7 @@ mod tests {
 
     /// Returns `DATABASE_URL`, or skips loudly. In CI the variable is mandatory, so a
     /// missing value fails the run instead of silently reporting green.
+    #[cfg(feature = "postgres")]
     fn db_test_url() -> Option<String> {
         match std::env::var("DATABASE_URL") {
             Ok(url) => Some(url),
@@ -828,6 +920,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_accepts_valid_passwords() {
         let service = create_test_service();
         assert!(validate_password("correct-horse-battery-staple", &service.config).is_ok());
@@ -835,6 +928,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_counts_unicode_code_points() {
         let service = create_test_service();
         assert!(validate_password("🦀🦀🦀🦀🦀🦀🦀🦀", &service.config).is_ok());
@@ -849,6 +943,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_enforces_max_length_128() {
         let service = create_test_service();
         let exact_128 = "a".repeat(128);
@@ -871,6 +966,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn validate_password_rejects_common_passwords() {
         let service = create_test_service();
         assert!(matches!(
@@ -892,15 +988,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_auth_service_trait_object_or_generic() {
-        let service = create_test_service();
-        async fn assert_trait<T: AuthService>(svc: &T) {
-            assert!(svc.logout("sess-123").await.is_ok());
+    #[cfg(feature = "postgres")]
+    async fn logout_revokes_the_session_and_is_idempotent() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("logout_{}@example.com", Uuid::new_v4());
+        ctx.service
+            .signup(&email, &fixture_password())
+            .await
+            .expect("signup");
+        let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("user row");
+
+        let sessions = crate::session::SessionService::new(
+            Arc::clone(ctx.service.store()),
+            Arc::new(crate::config::Config::default()),
+        );
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let token_hash = crate::session::SessionService::hash_raw_id(&raw_id);
+
+        async fn logout_through_trait<T: AuthService>(svc: &T, raw_id: &str) {
+            svc.logout(raw_id).await.expect("logout");
         }
-        assert_trait(&service).await;
+        logout_through_trait(&ctx.service, &raw_id).await;
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_one(&ctx.pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(remaining, 0, "logout must delete the session row");
+
+        ctx.service
+            .logout(&raw_id)
+            .await
+            .expect("second logout is idempotent");
+        ctx.service
+            .logout("")
+            .await
+            .expect("an empty token is an absent session");
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_propagates_store_error() {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let service = AuthServiceImpl::new(
+            store,
+            Arc::new(AppConfig {
+                argon2_m_cost: 19456,
+                argon2_t_cost: 2,
+                argon2_p_cost: 1,
+                ..Default::default()
+            }),
+            Arc::new(EmailDispatcher::new_blocking(
+                None,
+                std::time::Duration::from_secs(10),
+            )),
+        )
+        .expect("test service");
+
+        assert!(service.logout("deadbeef").await.is_err());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_token_replay_prevention() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -942,6 +1107,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_double_consume_verification_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -988,6 +1154,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_double_consume_reset_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1047,6 +1214,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_dual_reset_tokens_leave_one_password_and_no_live_tokens() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1125,6 +1293,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_token_expiry_rejection() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1176,6 +1345,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_unverified_email_login_block() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1197,11 +1367,11 @@ mod tests {
         .unwrap();
         let user_id: Uuid = row.get("id");
 
-        // Login must fail because email is unverified
+        // Correct password on unverified account: generic credential failure.
         let res = ctx.service.login(&email, password).await;
         assert!(
-            matches!(res, Err(AppError::EmailNotVerified)),
-            "login must be blocked when unverified: {:?}",
+            matches!(res, Err(AppError::InvalidCredentials)),
+            "login must fail generically when unverified: {:?}",
             res
         );
 
@@ -1218,6 +1388,79 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_failures_are_indistinguishable() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        let email = format!("oracle_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let config = Arc::clone(&ctx.service.config);
+        let password_hash = hash_password(&password, &config).unwrap();
+
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, false) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let user_id: Uuid = row.get("id");
+
+        let unusable_email = format!("oauth_{}@example.com", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true)",
+        )
+        .bind(&unusable_email)
+        .bind(crate::db::models::OAUTH_UNUSABLE_PASSWORD_HASH)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+        // No proof is minted for the formerly-correct-password case.
+        let proof = ctx.service.login_with_proof(&email, &password).await;
+        assert!(matches!(proof, Err(AppError::InvalidCredentials)));
+
+        let shape = |res: &AppResult<Uuid>| match res {
+            Err(err) => (err.status_code(), err.error_code(), err.response_message()),
+            Ok(_) => panic!("login must fail: {res:?}"),
+        };
+
+        let wrong_password = fixture_password();
+        let correct_unverified = ctx.service.login(&email, &password).await;
+        let wrong = ctx.service.login(&email, &wrong_password).await;
+        let unknown = ctx
+            .service
+            .login(&format!("nobody_{}@example.com", Uuid::new_v4()), &password)
+            .await;
+        let unusable = ctx.service.login(&unusable_email, &password).await;
+
+        let expected = shape(&correct_unverified);
+        assert_eq!(shape(&wrong), expected, "wrong password must match");
+        assert_eq!(shape(&unknown), expected, "unknown email must match");
+        assert_eq!(shape(&unusable), expected, "unusable hash must match");
+        assert!(matches!(
+            &correct_unverified,
+            Err(AppError::InvalidCredentials)
+        ));
+
+        // Verified: the same correct password succeeds, padded/mixed-case too.
+        sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+            .bind(user_id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        let padded = format!("  {}  ", email.to_uppercase());
+        assert_eq!(
+            ctx.service.login(&padded, &password).await.unwrap(),
+            user_id
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_anti_enumeration_signup_and_reset() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1246,6 +1489,127 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn unregistered_reset_equalises_work_without_side_effects() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        // Unregistered: dummy work runs once, nothing persists or sends.
+        let ghost_email = format!("ghost_{}@example.com", Uuid::new_v4());
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service
+            .request_password_reset(&ghost_email)
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "unregistered reset must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "unregistered reset must complete the equalising work once"
+        );
+        assert_eq!(
+            ctx.sender.reset_calls.lock().unwrap().len(),
+            0,
+            "unregistered reset must send no mail"
+        );
+        let outbox_row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM email_outbox WHERE recipient = $1")
+                .bind(&ghost_email)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox_row.get::<i64, _>("cnt"),
+            0,
+            "dummy outbox row must be rolled back"
+        );
+
+        // Mixed-case unregistered request equalises identically.
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service
+            .request_password_reset(&ghost_email.to_uppercase())
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "mixed-case unregistered reset must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "mixed-case unregistered reset must complete the equalising work once"
+        );
+
+        // Registered: no dummy work, exactly one token and one dispatch.
+        let email = format!("real_reset_{}@example.com", Uuid::new_v4());
+        let config = Arc::clone(&ctx.service.config);
+        let password_hash = hash_password(&fixture_password(), &config).unwrap();
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let user_id: Uuid = row.get("id");
+
+        let counter_before = ctx.service.dummy_reset_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_reset_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service.request_password_reset(&email).await.unwrap();
+        ctx.await_delivery(
+            "registered reset email must be dispatched",
+            ctx.sender.sent.notified(),
+        )
+        .await;
+        assert_eq!(
+            ctx.service.dummy_reset_count.load(Ordering::SeqCst) - counter_before,
+            0,
+            "registered reset must not run dummy work"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_reset_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            0,
+            "registered reset must not complete dummy work"
+        );
+        let token_row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM password_reset_tokens WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(token_row.get::<i64, _>("cnt"), 1);
+        assert_eq!(ctx.sender.reset_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_password_reset_revokes_all_tokens() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1317,6 +1681,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_replaces_prior_live_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1388,6 +1753,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_reset_issuance_leaves_single_live_token() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1429,6 +1795,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_verify_email_rejects_missing_user() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1481,6 +1848,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_reset_password_rejects_missing_user() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1536,6 +1904,7 @@ mod tests {
     }
 
     /// Builds a service whose dispatcher blocks inside the mailer until released.
+    #[cfg(feature = "postgres")]
     fn gated_service(ctx: &DbTestContext, sender: &GatedSender) -> AuthServiceImpl {
         let store: Arc<dyn crate::db::DatabaseStore> =
             Arc::new(crate::db::postgres::PostgresStore::new(ctx.pool.clone()));
@@ -1544,14 +1913,9 @@ mod tests {
                 Some(Arc::new(sender.clone())),
                 std::time::Duration::from_secs(10),
             )
-            .with_store(store),
+            .with_store(Arc::clone(&store)),
         );
-        AuthServiceImpl::new(
-            ctx.pool.clone(),
-            Arc::clone(&ctx.service.config),
-            dispatcher,
-        )
-        .unwrap()
+        AuthServiceImpl::new(store, Arc::clone(&ctx.service.config), dispatcher).unwrap()
     }
 
     /// Waits for the detached delivery task to reach the mailer.
@@ -1575,6 +1939,7 @@ mod tests {
     ///
     /// The mailer returns before the worker marks the row, and ending the test right there
     /// drops that task: the row stays leased until the next test's dispatcher claims it.
+    #[cfg(feature = "postgres")]
     async fn wait_outbox_sent(pool: &PgPool, recipient: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -1599,6 +1964,7 @@ mod tests {
     /// Regression guard for the signup request path: returning before the mailer does is
     /// the whole point. Re-awaiting the dispatch handle blocks past the 5 s guard.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_returns_before_delivery() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1628,6 +1994,7 @@ mod tests {
 
     /// Same guard for the password-reset request path.
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_returns_before_delivery() {
         let Some(ctx) = setup_db_context().await else {
             return;
@@ -1668,6 +2035,7 @@ mod tests {
     // ─── Group B: no-DB early-return guard tests ─────────────────────────────
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_invalid_email_returns_before_db() {
         let service = create_test_service();
         let valid_password = format!("Val1d_{}", Uuid::new_v4());
@@ -1676,6 +2044,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_short_password_returns_before_db() {
         let service = create_test_service();
         // default password_min_len == 8; dynamic string with length 5 < 8
@@ -1685,6 +2054,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn request_password_reset_invalid_email_returns_before_db() {
         let service = create_test_service();
         let res = service.request_password_reset("not-an-email").await;
@@ -1692,6 +2062,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_short_new_password_returns_before_db() {
         let service = create_test_service();
         // validate_password fires before hash_token; short pw → early return
@@ -1702,6 +2073,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn reset_password_malformed_token_returns_before_db() {
         let service = create_test_service();
         // validate_password passes; hash_token rejects malformed token → InvalidToken
@@ -1747,6 +2119,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn login_and_reset_case_insensitive_lookup() {
         let Some(ctx) = setup_db_context().await else {
             return;

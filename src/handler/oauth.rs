@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::{
     Form, Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -14,7 +14,15 @@ use crate::{
     auth::models::LoginResponse,
     db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
-    handler::{PeerAddr, client_ip, resolve_client_ip},
+    handler::{
+        PeerAddr,
+        auth::{json_rejection_response, service_error_response},
+        client_ip, resolve_client_ip,
+        totp::{
+            FreshProofRequest, VerifiedProof, charge_totp_proof_budgets,
+            ensure_password_proof_current, verify_fresh_proof,
+        },
+    },
     middleware::{AuthUser, csrf_middleware, require_auth},
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
@@ -668,15 +676,49 @@ pub async fn link_account(
 
 /// POST /auth/oauth/{provider}/unlink (and /api/auth/oauth/{provider}/unlink)
 ///
-/// Unlinks an external identity, preventing lockout if no password remains.
+/// Unlinks an external identity, preventing lockout if no password remains. Requires a
+/// fresh-auth proof (the current password or a live TOTP code) and charges the shared
+/// `totp:ip`/`totp:user` budgets, so a stolen session cookie alone cannot remove a sign-in
+/// method. The proof is checked before the service's last-factor guard runs, and a password
+/// proof is re-checked against the live credential under the `users` row lock so a reset
+/// that committed while Argon2 ran cannot authorise the unlink. The residual window is the
+/// gap between that check and the service's own row lock: closing it needs the verified PHC
+/// threaded into `OAuthService::unlink_account`, which is outside this handler boundary.
 pub async fn unlink_account(
     State(state): State<AppState>,
     AuthUser { user_id, .. }: AuthUser,
     Path(provider): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection_response(rejection),
+    };
+    let proof = match request.into_proof() {
+        Ok(proof) => proof,
+        Err(error) => return service_error_response(error),
+    };
+
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
     }
+
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    if let Err(response) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
+        return *response;
+    }
+    let verified = match verify_fresh_proof(&state, user_id, &proof, &client_ip).await {
+        Ok(verified) => verified,
+        Err(error) => return service_error_response(error),
+    };
+    if let VerifiedProof::Password(verified_hash) = &verified
+        && let Err(error) = ensure_password_proof_current(&state, user_id, verified_hash).await
+    {
+        return service_error_response(error);
+    }
+
     if let Err(e) = state.oauth_service.unlink_account(user_id, &provider).await {
         return oauth_error_response(&state, &provider, e);
     }
@@ -700,7 +742,8 @@ pub fn routes(state: AppState) -> Router {
         )
         .route(
             "/oauth/{provider}/unlink",
-            axum::routing::post(unlink_account),
+            axum::routing::post(unlink_account)
+                .layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

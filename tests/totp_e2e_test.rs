@@ -68,7 +68,7 @@ async fn journey_1_enroll_then_verify_2fa_and_reach_a_protected_route() {
     let enroll_session = login(&app, &email, &password).await;
 
     // Enroll and confirm with a code derived from the returned secret.
-    let enrollment = enroll(&app, &enroll_session, &ip).await;
+    let enrollment = enroll(&app, &enroll_session, &ip, &password).await;
     let secret = enrollment["secret_base32"]
         .as_str()
         .expect("secret_base32")

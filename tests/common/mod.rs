@@ -1206,13 +1206,18 @@ pub async fn challenge(app: &TestApp, email: &str, password: &str) -> String {
         .to_string()
 }
 
-pub async fn enroll(app: &TestApp, session: &Session, ip: &str) -> serde_json::Value {
+pub async fn enroll(
+    app: &TestApp,
+    session: &Session,
+    ip: &str,
+    password: &str,
+) -> serde_json::Value {
     let resp = app
         .dispatch(session_request(
             app,
             Method::POST,
             "/auth/totp/enroll",
-            serde_json::json!({}),
+            serde_json::json!({ "password": password }),
             session,
             ip,
         ))
@@ -1249,7 +1254,7 @@ pub async fn enabled_user(
 ) -> (String, String, String, Vec<String>, Session) {
     let (email, password) = create_verified_user(app).await;
     let session = login(app, &email, &password).await;
-    let enrollment = enroll(app, &session, ip).await;
+    let enrollment = enroll(app, &session, ip, &password).await;
     let secret = enrollment["secret_base32"]
         .as_str()
         .expect("secret_base32")

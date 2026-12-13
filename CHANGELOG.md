@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return `Response` instead of `Result<_, AppError>`. They build their error responses internally so
   a failed call can also clear the provider-scoped `oauth_state` cookie; router registration is
   unchanged.
+- **Breaking:** `POST /auth/totp/enroll` now requires the account password, and
+  `POST /auth/oauth/{provider}/unlink` takes the same fresh-auth proof body as `DELETE /auth/totp`
+  (exactly one of `password` or `totp_code`), so a live session alone can no longer rotate a pending
+  TOTP secret or remove a linked provider. A `totp_code` sent to enrolment is a `VALIDATION_ERROR`
+  before any budget is spent: no factor exists to verify before enrolment, and an enabled factor
+  refuses re-enrolment. Unlink also charges the shared `totp:ip`/`totp:user` budgets, enforces
+  `OAUTH_BODY_LIMIT` like link, and re-checks a verified password against the live credential under
+  the users-row lock.
+- An OAuth-only account (no usable password, no TOTP factor) cannot satisfy that proof, so it can
+  neither enrol TOTP nor unlink a provider. This is a known capability regression of the
+  proof-only contract above.
 - **Breaking:** building a router without a TOTP encryption key now fails at startup. `create_router`,
   `routes_with_app_state`, `routes_with_state`, and `totp::routes`/`totp_routes` all reject a keyless
   configuration, and the three that previously returned a bare `Router` now return

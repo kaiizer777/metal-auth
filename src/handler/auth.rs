@@ -23,7 +23,7 @@ use crate::{
     auth::service::AuthServiceImpl,
     config::{Config, RateLimitConfig},
     db::models::Session,
-    error::{AppError, ErrorCode, ErrorResponse},
+    error::{AppError, ConfigError, ErrorCode, ErrorResponse},
     handler::{PeerAddr, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
@@ -62,20 +62,21 @@ impl AuthHandlerState {
     ///
     /// Router builders install one on the state. A state assembled by hand still
     /// gets one bound to the same shared store, so no execution path is unbounded.
-    fn limiter(&self) -> Arc<RateLimiter> {
-        match &self.rate_limiter {
-            Some(limiter) => Arc::clone(limiter),
-            None => {
-                let config = self
-                    .config
-                    .as_ref()
-                    .map_or_else(RateLimitConfig::default, |cfg| cfg.rate_limit.clone());
-                Arc::new(RateLimiter::with_config(
-                    config,
-                    self.service.store().shared_state_store(),
-                ))
-            }
+    /// An enabled config that fails validation is rejected instead of building a
+    /// limiter with a zero window, which would admit every request.
+    fn limiter(&self) -> Result<Arc<RateLimiter>, AppError> {
+        if let Some(limiter) = &self.rate_limiter {
+            return Ok(Arc::clone(limiter));
         }
+        let config = self
+            .config
+            .as_ref()
+            .map_or_else(RateLimitConfig::default, |cfg| cfg.rate_limit.clone());
+        config.validate().map_err(AppError::Config)?;
+        Ok(Arc::new(RateLimiter::with_config(
+            config,
+            self.service.store().shared_state_store(),
+        )))
     }
 }
 
@@ -83,14 +84,18 @@ impl AuthHandlerState {
 ///
 /// The cleanup task is runtime-guarded internally and exits once this limiter is
 /// dropped, so a short-lived router leaves nothing running.
-fn build_rate_limiter(config: &Config, service: &AuthServiceImpl) -> Arc<RateLimiter> {
+fn build_rate_limiter(
+    config: &Config,
+    service: &AuthServiceImpl,
+) -> Result<Arc<RateLimiter>, AppError> {
+    config.rate_limit.validate().map_err(AppError::Config)?;
     let limiter = Arc::new(RateLimiter::with_config(
         config.rate_limit.clone(),
         service.store().shared_state_store(),
     ));
     Arc::clone(&limiter)
         .start_cleanup_task(config.rate_limit.window().max(Duration::from_secs(60)));
-    limiter
+    Ok(limiter)
 }
 
 /// Axum attaches the route's derived `Allow` header to this response. Setting it here
@@ -120,7 +125,7 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         Arc::clone(&config),
         Arc::clone(&service.config),
     ));
-    let rate_limiter = build_rate_limiter(&config, &service);
+    let rate_limiter = build_rate_limiter(&config, &service)?;
     routes_with_state(AuthHandlerState {
         service,
         session_service: None,
@@ -189,8 +194,17 @@ pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError
     require_totp_key(state.config.as_deref())?;
 
     if state.rate_limiter.is_none() {
-        let config = state.config.as_deref().cloned().unwrap_or_default();
-        state.rate_limiter = Some(build_rate_limiter(&config, &state.service));
+        let config = state
+            .config
+            .as_deref()
+            .ok_or_else(|| {
+                AppError::Config(ConfigError::InvalidValue {
+                    field: "rate_limit",
+                    reason: "handler state has no config",
+                })
+            })?
+            .clone();
+        state.rate_limiter = Some(build_rate_limiter(&config, &state.service)?);
     }
 
     Ok(Router::new()
@@ -299,7 +313,10 @@ pub async fn signup(
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
-    let limiter = state.limiter();
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
     match limiter.check_dual(&client_ip, &normalized_email).await {
         Ok(()) => {}
         Err(rejection) => {
@@ -361,7 +378,10 @@ pub async fn login(
     // reaches Argon2. The account key is deliberately not charged here:
     // charging it pre-auth would let anyone lock out a named victim from
     // rotating IPs. It is charged after a failed credential check below.
-    let limiter = state.limiter();
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
     match limiter.check_ip(&client_ip).await {
         Ok(()) => {}
         Err(rejection) => {
@@ -675,7 +695,10 @@ pub async fn verify_email(
     body: Result<Json<VerifyEmailRequest>, JsonRejection>,
 ) -> Response {
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let limiter = state.limiter();
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
     match limiter.check_ip(&client_ip).await {
         Ok(()) => {}
         Err(rejection) => {
@@ -724,7 +747,10 @@ pub async fn request_password_reset(
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
     let normalized_email = req.email.trim().to_lowercase();
 
-    let limiter = state.limiter();
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
     match limiter
         .check_password_reset(&client_ip, &normalized_email)
         .await
@@ -774,7 +800,10 @@ pub async fn reset_password(
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let limiter = state.limiter();
+    let limiter = match state.limiter() {
+        Ok(limiter) => limiter,
+        Err(e) => return service_error_response(e),
+    };
     match limiter.check_ip(&client_ip).await {
         Ok(()) => {}
         Err(rejection) => {

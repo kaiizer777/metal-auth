@@ -424,11 +424,7 @@ impl SessionService {
     ) -> Result<(), AppError> {
         // Resolve outside the transaction: an already-gone session is
         // the idempotent Ok, with no transaction opened.
-        let resolved = match store
-            .sessions()
-            .get_session_by_token_hash(token_hash)
-            .await
-        {
+        let resolved = match store.sessions().get_session_by_token_hash(token_hash).await {
             Ok(session) => session,
             Err(e) => {
                 tracing::error!(error = %e, "Failed to resolve session by hash");

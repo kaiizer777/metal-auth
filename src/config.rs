@@ -75,7 +75,8 @@ pub struct MongoConfig {
     pub database_name: String,
     /// Opt in to the non-transactional standalone pseudo-transaction on a
     /// standalone (non-replica-set) deployment. Transactional workflows
-    /// still fail closed there; this only permits single-write flows.
+    /// still fail closed there; flows on the pseudo-transaction lose
+    /// atomicity and rollback.
     pub allow_non_transactional_standalone: bool,
 }
 

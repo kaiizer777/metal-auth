@@ -12,13 +12,13 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::LoginResponse,
-    db::models::OAuthAccount,
+    db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
     handler::{PeerAddr, client_ip, resolve_client_ip},
     middleware::{AuthUser, csrf_middleware, require_auth},
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
-    session::cookie::{set_csrf_cookie, set_session_cookie},
+    session::cookie::{read_session_cookie, set_csrf_cookie, set_session_cookie},
     state::AppState,
 };
 
@@ -375,6 +375,15 @@ fn log_callback_failure(
     );
 }
 
+/// True when a callback presents a live session belonging to a different user.
+///
+/// Swapping a live session for another user's is login CSRF. Only a resolved
+/// session can conflict: an absent, expired, or invalid cookie carries no live
+/// authority, so the normal login path must proceed unchanged.
+fn callback_session_conflict(presented: Option<&Session>, resolved_user_id: Uuid) -> bool {
+    presented.is_some_and(|session| session.user_id != resolved_user_id)
+}
+
 async fn handle_callback_internal(
     state: &AppState,
     headers: &HeaderMap,
@@ -453,6 +462,37 @@ async fn handle_callback_internal(
                     .into_response();
                 append_set_cookie(&mut resp, &result.clear_cookie_header);
                 return resp;
+            }
+
+            // Never overwrite a different user's live session with the OAuth user's:
+            // that is login CSRF. Only a resolvable session for another user conflicts;
+            // an absent, expired, or invalid cookie carries no live authority.
+            // Residual (accepted): a cookie-less browser has no session to protect, so
+            // a forced login into the attacker's account is not detectable here.
+            let presented_session =
+                match read_session_cookie(headers, &state.config.session.cookie_name) {
+                    Some(raw) => state.session_service.get_session(&raw).await.ok(),
+                    None => None,
+                };
+            if callback_session_conflict(presented_session.as_ref(), result.user.id) {
+                // The service mints the session before this handler can see the
+                // conflict; drop it so the rejected callback leaves nothing usable.
+                // The victim's presented session is never touched.
+                if let Err(error) = state
+                    .session_service
+                    .invalidate_session(&result.raw_token)
+                    .await
+                {
+                    tracing::error!(
+                        event = "oauth_callback_conflict_session_cleanup_failed",
+                        error = %error,
+                    );
+                }
+                tracing::warn!(
+                    event = "oauth_callback_session_conflict",
+                    provider = provider,
+                );
+                return oauth_error_response(state, provider, AppError::OAuthStateInvalid);
             }
 
             let sanitized_redirect = safe_oauth_redirect(&result.redirect_url);
@@ -835,6 +875,35 @@ mod tests {
         ));
         assert!(!wants_oauth_json(&HeaderMap::new(), None));
         assert!(wants_oauth_json(&HeaderMap::new(), Some("bearer")));
+    }
+
+    #[test]
+    fn test_callback_session_conflict_only_for_a_different_live_user() {
+        let resolved = Uuid::new_v4();
+        let session = |user_id: Uuid| {
+            let now = chrono::Utc::now();
+            Session {
+                id: Uuid::new_v4(),
+                user_id,
+                token_hash: "hash".to_string(),
+                created_at: now,
+                last_active_at: now,
+                absolute_expires_at: now + chrono::Duration::hours(1),
+                session_type: "cookie".to_string(),
+                csrf_token: Some("csrf".to_string()),
+            }
+        };
+
+        // Absent cookie: no live authority, never a conflict.
+        assert!(!callback_session_conflict(None, resolved));
+
+        // Same user: the callback may refresh its own session.
+        let same = session(resolved);
+        assert!(!callback_session_conflict(Some(&same), resolved));
+
+        // Different user: the callback must not overwrite the live session.
+        let other = session(Uuid::new_v4());
+        assert!(callback_session_conflict(Some(&other), resolved));
     }
 
     #[tokio::test]

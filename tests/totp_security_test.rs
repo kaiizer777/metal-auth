@@ -531,7 +531,7 @@ async fn unverified_email_enrollment_is_rejected() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &dynamic_ip(),
         ))
@@ -1010,7 +1010,7 @@ async fn totp_audit_events_leak_no_secret_material() {
     let (email, password) = create_verified_user(&app).await;
     let user_id = user_id_for_email(app.pool(), &email).await;
     let session = login(&app, &email, &password).await;
-    let enrollment = enroll(&app, &session, &ip).await;
+    let enrollment = enroll(&app, &session, &ip, &password).await;
     let secret = enrollment["secret_base32"]
         .as_str()
         .expect("secret_base32")

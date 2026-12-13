@@ -1,9 +1,11 @@
 //! TOTP two-factor HTTP handlers.
 //!
 //! `enroll`, `confirm`, and `DELETE /auth/totp` are authenticated cookie
-//! mutations and sit behind `require_auth` + CSRF. `verify` and `backup`
-//! authenticate with a body-borne challenge token instead of the session
-//! cookie, so they are mounted outside the CSRF layer on purpose.
+//! mutations and sit behind `require_auth` + CSRF. `enroll` and `DELETE` also
+//! demand a fresh-auth proof in the body, so a live session alone is never
+//! authority for changing the second factor. `verify` and `backup` authenticate
+//! with a body-borne challenge token instead of the session cookie, so they are
+//! mounted outside the CSRF layer on purpose.
 
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -18,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
-    db::StoreTx,
+    db::{StoreTx, models::is_unusable_password_hash},
     error::AppError,
     handler::{
         PeerAddr,
@@ -152,9 +154,65 @@ pub(crate) async fn charge_totp_proof_budgets(
     Ok(())
 }
 
+/// Verify a fresh proof: the current password or a live TOTP code.
+///
+/// The code branch burns the code through [`crate::totp::service::TotpService::verify_totp`],
+/// so a code spent here cannot authorise a second action. The password branch compares the
+/// stored PHC string off the executor; an absent or OAuth-provisioned (`$unusable$`) hash is
+/// `InvalidCredentials`, never a 500 from Argon2 failing to parse it.
+pub(crate) async fn verify_fresh_proof(
+    state: &AppState,
+    user_id: Uuid,
+    proof: &FreshAuthProof,
+    client_ip: &str,
+) -> Result<(), AppError> {
+    match proof {
+        FreshAuthProof::Password(password) => verify_password_proof(state, user_id, password).await,
+        FreshAuthProof::TotpCode(code) => {
+            state
+                .totp_service
+                .verify_totp(user_id, code, client_ip)
+                .await
+        }
+    }
+}
+
+async fn verify_password_proof(
+    state: &AppState,
+    user_id: Uuid,
+    password: &str,
+) -> Result<(), AppError> {
+    let password_hash = state
+        .store()
+        .users()
+        .get_user_by_id(user_id)
+        .await?
+        .map(|user| user.password_hash)
+        .filter(|hash| !is_unusable_password_hash(hash))
+        .ok_or(AppError::InvalidCredentials)?;
+
+    let password = password.to_owned();
+    let verified = tokio::task::spawn_blocking(move || {
+        crate::crypto::verify_password(&password, &password_hash)
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "password verification task failed");
+        AppError::Internal
+    })??;
+
+    if verified {
+        Ok(())
+    } else {
+        Err(AppError::InvalidCredentials)
+    }
+}
+
 /// `POST /auth/totp/enroll`
 ///
 /// Rotates the pending secret and returns the QR URI plus the backup codes once.
+/// Requires a fresh-auth proof: the current password or a live TOTP code. A missing,
+/// blank, or ambiguous proof is a 400 `VALIDATION_ERROR` before any budget is spent.
 /// Refuses unverified emails and an already enabled secret. Rate-limited like every other
 /// TOTP route: enrollment spends ten Argon2id hashes on the shared blocking pool, so an
 /// unthrottled reroll loop is a CPU-exhaustion vector for the whole instance. Its own
@@ -164,7 +222,18 @@ pub async fn totp_enroll(
     auth_user: AuthUser,
     headers: HeaderMap,
     peer: PeerAddr,
+    body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection_response(rejection),
+    };
+
+    let proof = match request.into_proof() {
+        Ok(proof) => proof,
+        Err(error) => return service_error_response(error),
+    };
+
     let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     let user_agent = user_agent(&headers);
 
@@ -181,6 +250,10 @@ pub async fn totp_enroll(
         .await
     {
         return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "user", rejection);
+    }
+
+    if let Err(error) = verify_fresh_proof(&state, auth_user.user_id, &proof, &client_ip).await {
+        return service_error_response(error);
     }
 
     match state.totp_service.enroll_totp(auth_user.user_id).await {

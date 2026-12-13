@@ -21,6 +21,124 @@ async fn enroll_requires_auth() {
 }
 
 #[tokio::test]
+async fn enroll_requires_exactly_one_proof() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_verified_user(&app).await;
+    let session = login(&app, &email, &password).await;
+    let ip = dynamic_ip();
+
+    // More malformed bodies than the enrollment budget: rejection must happen before the
+    // limiter is consulted, so none of them may come back as 429.
+    let attempts = app.state.config.totp.rate_limit_user_max_attempts + 1;
+    for _ in 0..attempts {
+        for body in [
+            json!({}),
+            json!({ "password": "" }),
+            json!({ "totp_code": "" }),
+            json!({ "password": password, "totp_code": "000000" }),
+        ] {
+            let resp = app
+                .dispatch(session_request(
+                    &app,
+                    Method::POST,
+                    "/auth/totp/enroll",
+                    body,
+                    &session,
+                    &ip,
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(resp.error_code(), Some(ErrorCode::ValidationError));
+        }
+    }
+
+    let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_one(app.pool())
+        .await
+        .expect("user row");
+    let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM totp_secrets WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(app.pool())
+        .await
+        .expect("totp secrets count");
+    assert_eq!(secrets, 0, "a malformed proof must not rotate a secret");
+}
+
+#[tokio::test]
+async fn enroll_rejects_wrong_password() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_verified_user(&app).await;
+    let session = login(&app, &email, &password).await;
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/totp/enroll",
+            json!({ "password": dynamic_password() }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
+
+    let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_one(app.pool())
+        .await
+        .expect("user row");
+    let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM totp_secrets WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(app.pool())
+        .await
+        .expect("totp secrets count");
+    assert_eq!(secrets, 0, "a rejected proof must not rotate a secret");
+}
+
+#[tokio::test]
+async fn enroll_rejects_an_oauth_only_account_as_invalid_credentials() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_verified_user(&app).await;
+    let session = login(&app, &email, &password).await;
+    // OAuth-provisioned accounts carry a hash Argon2 cannot parse: the proof must map it
+    // to InvalidCredentials instead of surfacing a 500.
+    sqlx::query("UPDATE users SET password_hash = '$unusable$oauth$test' WHERE email = $1")
+        .bind(&email)
+        .execute(app.pool())
+        .await
+        .expect("make the password unusable");
+
+    let resp = app
+        .dispatch(session_request(
+            &app,
+            Method::POST,
+            "/auth/totp/enroll",
+            json!({ "password": password }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
+}
+
+#[tokio::test]
 async fn enroll_rejects_unverified_email() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
@@ -40,7 +158,7 @@ async fn enroll_rejects_unverified_email() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &dynamic_ip(),
         ))
@@ -80,7 +198,7 @@ async fn enroll_returns_secret_uri_and_ten_backup_codes() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &dynamic_ip(),
         ))
@@ -119,7 +237,7 @@ async fn enroll_rejects_already_enabled() {
         return;
     };
 
-    let (_email, _password, _secret, _backup_codes, session) =
+    let (_email, password, _secret, _backup_codes, session) =
         enabled_user(&app, &dynamic_ip()).await;
 
     let resp = app
@@ -127,7 +245,7 @@ async fn enroll_rejects_already_enabled() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &dynamic_ip(),
         ))
@@ -157,7 +275,7 @@ async fn enroll_rate_limits_the_user_dimension() {
                 &app,
                 Method::POST,
                 "/auth/totp/enroll",
-                json!({}),
+                json!({ "password": password }),
                 &session,
                 &dynamic_ip(),
             ))
@@ -170,7 +288,7 @@ async fn enroll_rate_limits_the_user_dimension() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &dynamic_ip(),
         ))
@@ -209,7 +327,7 @@ async fn enroll_rate_limits_the_ip_dimension() {
                 &app,
                 Method::POST,
                 "/auth/totp/enroll",
-                json!({}),
+                json!({ "password": password }),
                 &session,
                 &ip,
             ))
@@ -222,7 +340,7 @@ async fn enroll_rate_limits_the_ip_dimension() {
             &app,
             Method::POST,
             "/auth/totp/enroll",
-            json!({}),
+            json!({ "password": password }),
             &session,
             &ip,
         ))
@@ -258,7 +376,7 @@ async fn confirm_rejects_invalid_code() {
 
     let (email, password) = create_verified_user(&app).await;
     let session = login(&app, &email, &password).await;
-    let enrollment = enroll(&app, &session, &dynamic_ip()).await;
+    let enrollment = enroll(&app, &session, &dynamic_ip(), &password).await;
     let secret = enrollment["secret_base32"].as_str().expect("secret");
     let code = invalid_totp_code(secret);
 
@@ -286,7 +404,7 @@ async fn confirm_enables_totp_and_rejects_repeat() {
 
     let (email, password) = create_verified_user(&app).await;
     let session = login(&app, &email, &password).await;
-    let enrollment = enroll(&app, &session, &dynamic_ip()).await;
+    let enrollment = enroll(&app, &session, &dynamic_ip(), &password).await;
     let secret = enrollment["secret_base32"].as_str().expect("secret");
 
     let first = confirm(&app, &session, secret, &dynamic_ip()).await;
@@ -307,7 +425,7 @@ async fn confirm_rate_limits_its_own_dimension() {
 
     let (email, password) = create_verified_user(&app).await;
     let session = login(&app, &email, &password).await;
-    let enrollment = enroll(&app, &session, &dynamic_ip()).await;
+    let enrollment = enroll(&app, &session, &dynamic_ip(), &password).await;
     let code = invalid_totp_code(enrollment["secret_base32"].as_str().expect("secret"));
     let ip = dynamic_ip();
 
@@ -358,9 +476,9 @@ async fn confirm_does_not_spend_the_enrollment_budget() {
     let session = login(&app, &email, &password).await;
     let ip = dynamic_ip();
     // Each reroll replaces the pending secret, so the last response is the one under test.
-    let mut enrollment = enroll(&app, &session, &ip).await;
+    let mut enrollment = enroll(&app, &session, &ip, &password).await;
     for _ in 1..max {
-        enrollment = enroll(&app, &session, &ip).await;
+        enrollment = enroll(&app, &session, &ip, &password).await;
     }
     let code = invalid_totp_code(enrollment["secret_base32"].as_str().expect("secret"));
 
@@ -390,7 +508,7 @@ async fn confirm_does_not_spend_the_enrollment_budget() {
     let (email, password) = create_verified_user(&app).await;
     let session = login(&app, &email, &password).await;
     let ip = dynamic_ip();
-    let enrollment = enroll(&app, &session, &ip).await;
+    let enrollment = enroll(&app, &session, &ip, &password).await;
     let code = invalid_totp_code(enrollment["secret_base32"].as_str().expect("secret"));
     for _ in 0..max {
         let resp = app
@@ -425,7 +543,7 @@ async fn confirm_does_not_spend_the_enrollment_budget() {
         StatusCode::TOO_MANY_REQUESTS,
         "the confirmation budget must still trip"
     );
-    enroll(&app, &session, &ip).await;
+    enroll(&app, &session, &ip, &password).await;
 }
 
 // ─── CSRF (R15) ──────────────────────────────────────────────────────────────

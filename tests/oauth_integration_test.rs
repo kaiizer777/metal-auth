@@ -488,7 +488,7 @@ async fn oauth_callback_refuses_to_replace_a_different_users_session() {
 }
 
 #[tokio::test]
-async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
+async fn oauth_callback_2fa_browser_gets_the_json_body_without_a_location() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
     let test_email = dynamic_email();
@@ -509,24 +509,20 @@ async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
 
     assert_eq!(
         resp.status(),
-        StatusCode::FOUND,
-        "browser must be redirected"
+        StatusCode::OK,
+        "a browser client gets the JSON handoff, not a redirect"
     );
-    let location = resp
-        .header(header::LOCATION.as_str())
-        .expect("Location header");
     assert!(
-        !location.contains('?'),
-        "the challenge must never travel in a query: {location}"
+        resp.header(header::LOCATION.as_str()).is_none(),
+        "the challenge must never travel in a URL"
     );
 
-    let (destination, fragment) = location
-        .split_once('#')
-        .expect("challenge fragment present");
-    assert_eq!(destination, "/app/settings");
-    let challenge = fragment
-        .strip_prefix("totp_challenge=")
-        .expect("fragment carries the totp_challenge key");
+    let body: serde_json::Value = serde_json::from_str(&resp.body_str).expect("json body");
+    assert_eq!(body["two_factor_required"], true);
+    let challenge = body["challenge_token"]
+        .as_str()
+        .expect("challenge token in the body")
+        .to_string();
     assert_eq!(challenge.len(), 64);
     assert!(challenge.bytes().all(|b| b.is_ascii_hexdigit()));
 
@@ -543,15 +539,11 @@ async fn oauth_callback_2fa_browser_redirects_with_fragment_challenge() {
         Some(String::new()),
         "the state cookie is single-use and must be cleared"
     );
-    assert!(
-        !resp.body_str.contains(challenge),
-        "the challenge must not reach the response body"
-    );
 
     assert_eq!(
         app.state
             .totp_service
-            .validate_two_factor_token(challenge)
+            .validate_two_factor_token(&challenge)
             .await
             .expect("delivered challenge is redeemable"),
         user_id

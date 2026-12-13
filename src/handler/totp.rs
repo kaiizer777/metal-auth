@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::models::{LoginResponse, MessageResponse},
-    config::AppConfig,
+    config::{AppConfig, SessionConfig, TOTP_CHALLENGE_COOKIE},
     db::{StoreTx, models::is_unusable_password_hash},
     error::AppError,
     handler::{
@@ -36,6 +36,7 @@ use crate::{
         csrf_middleware,
     },
     ratelimit::RateLimitRejection,
+    session::cookie::{build_clear_totp_challenge_cookie, read_session_cookie},
     state::AppState,
     totp::service::FreshAuthProof,
 };
@@ -63,9 +64,12 @@ impl std::fmt::Debug for ConfirmTotpRequest {
 }
 
 /// `POST /auth/totp/verify` and `POST /auth/totp/backup` body.
+///
+/// `challenge_token` may be omitted by browser clients: the HttpOnly
+/// `totp_challenge` cookie set by the OAuth callback carries it instead.
 #[derive(Deserialize)]
 pub struct TwoFactorChallengeRequest {
-    pub challenge_token: String,
+    pub challenge_token: Option<String>,
     pub code: String,
 }
 
@@ -73,9 +77,23 @@ pub struct TwoFactorChallengeRequest {
 impl std::fmt::Debug for TwoFactorChallengeRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TwoFactorChallengeRequest")
-            .field("challenge_token", &"[redacted]")
+            .field(
+                "challenge_token",
+                &self.challenge_token.as_ref().map(|_| "[redacted]"),
+            )
             .field("code", &"[redacted]")
             .finish()
+    }
+}
+
+impl TwoFactorChallengeRequest {
+    /// Body token wins; a browser that cannot read the HttpOnly cookie falls back to it.
+    /// Returns the token and whether it came from the cookie.
+    fn challenge_token(&self, headers: &HeaderMap) -> Option<(String, bool)> {
+        match self.challenge_token.as_deref().filter(|t| !t.is_empty()) {
+            Some(token) => Some((token.to_owned(), false)),
+            None => read_session_cookie(headers, TOTP_CHALLENGE_COOKIE).map(|t| (t, true)),
+        }
     }
 }
 
@@ -383,10 +401,19 @@ pub async fn totp_backup(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
+    let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
+        return service_error_response(AppError::ValidationError(
+            "challenge_token is required".into(),
+        ));
+    };
+
     let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    let user_id = match challenge_user_id(&state, &client_ip, &request.challenge_token).await {
+    let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
-        Err(rejection) => return rejection.into_response(&client_ip),
+        Err(rejection) => {
+            let response = rejection.into_response(&client_ip);
+            return finish_challenge_response(response, from_cookie, &state.config.session);
+        }
     };
 
     let matched_hash = match state
@@ -398,16 +425,17 @@ pub async fn totp_backup(
         Err(error) => return service_error_response(error),
     };
 
-    redeem_challenge(
+    let response = redeem_challenge(
         &state,
         &headers,
         &client_ip,
         user_id,
-        &request.challenge_token,
+        &challenge_token,
         PresentedFactor::BackupCode(matched_hash),
         VerifiedFactor::BackupCode,
     )
-    .await
+    .await;
+    finish_challenge_response(response, from_cookie, &state.config.session)
 }
 
 /// `DELETE /auth/totp`
@@ -524,6 +552,25 @@ impl ChallengeRejection {
     }
 }
 
+/// Drop the browser challenge cookie once it cannot be redeemed again: success or a
+/// terminal (401) rejection. A wrong code keeps it so the user can retry.
+fn finish_challenge_response(
+    mut response: Response,
+    from_cookie: bool,
+    session: &SessionConfig,
+) -> Response {
+    let terminal = response.status().is_success() || response.status() == StatusCode::UNAUTHORIZED;
+    if from_cookie && terminal {
+        match build_clear_totp_challenge_cookie(session) {
+            Ok(cookie) => {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+            Err(error) => return service_error_response(error),
+        }
+    }
+    response
+}
+
 /// Charge the IP budget, resolve the challenge token without consuming it, then charge the
 /// user budget. Token validation sits between the dimensions so an unparsable token costs
 /// the IP budget only.
@@ -579,22 +626,32 @@ pub async fn totp_verify(
         Err(rejection) => return json_rejection_response(rejection),
     };
 
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    let user_id = match challenge_user_id(&state, &client_ip, &request.challenge_token).await {
-        Ok(user_id) => user_id,
-        Err(rejection) => return rejection.into_response(&client_ip),
+    let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
+        return service_error_response(AppError::ValidationError(
+            "challenge_token is required".into(),
+        ));
     };
 
-    redeem_challenge(
+    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
+        Ok(user_id) => user_id,
+        Err(rejection) => {
+            let response = rejection.into_response(&client_ip);
+            return finish_challenge_response(response, from_cookie, &state.config.session);
+        }
+    };
+
+    let response = redeem_challenge(
         &state,
         &headers,
         &client_ip,
         user_id,
-        &request.challenge_token,
+        &challenge_token,
         PresentedFactor::TotpCode(&request.code),
         VerifiedFactor::Totp,
     )
-    .await
+    .await;
+    finish_challenge_response(response, from_cookie, &state.config.session)
 }
 
 /// Which factor redeems the challenge.

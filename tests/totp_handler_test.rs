@@ -680,6 +680,81 @@ async fn verify_and_backup_ignore_an_ambient_session_cookie() {
 }
 
 #[tokio::test]
+async fn verify_redeems_the_challenge_cookie_and_clears_it_when_terminal() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password, secret, _backup_codes, _session) =
+        enabled_user(&app, &dynamic_ip()).await;
+    let token = challenge(&app, &email, &password).await;
+    let cookie = format!("totp_challenge={token}");
+
+    // A wrong code is retryable: the cookie must survive so the user can try again.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().expect("cookie header"));
+    let req = json_request_with_headers(
+        Method::POST,
+        "/auth/totp/verify",
+        json!({ "code": invalid_totp_code(&secret) }),
+        headers,
+    );
+    let retry = app.dispatch(req).await;
+    assert_eq!(
+        retry.status(),
+        StatusCode::BAD_REQUEST,
+        "{}",
+        retry.body_str
+    );
+    assert!(
+        extract_cookie_header_string(&retry.headers, "totp_challenge").is_none(),
+        "a retryable rejection must keep the challenge cookie"
+    );
+
+    // Success consumes the token and clears the cookie.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().expect("cookie header"));
+    let req = json_request_with_headers(
+        Method::POST,
+        "/auth/totp/verify",
+        json!({ "code": next_totp_code(&secret) }),
+        headers,
+    );
+    let redeemed = app.dispatch(req).await;
+    assert_eq!(
+        redeemed.status(),
+        StatusCode::OK,
+        "cookie-borne challenge must redeem: {}",
+        redeemed.body_str
+    );
+    let cleared = extract_cookie_header_string(&redeemed.headers, "totp_challenge")
+        .expect("cleared challenge cookie");
+    assert!(cleared.contains("Max-Age=0"), "must expire: {cleared}");
+
+    // A dead token is terminal: 401 and the cookie is cleared too.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        format!("totp_challenge={}", "00".repeat(32))
+            .parse()
+            .expect("cookie header"),
+    );
+    let req = json_request_with_headers(
+        Method::POST,
+        "/auth/totp/verify",
+        json!({ "code": next_totp_code(&secret) }),
+        headers,
+    );
+    let dead = app.dispatch(req).await;
+    assert_eq!(dead.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        extract_cookie_header_string(&dead.headers, "totp_challenge").is_some(),
+        "a terminal rejection must clear the challenge cookie"
+    );
+}
+
+#[tokio::test]
 async fn verify_with_an_ambient_cookie_reaches_the_code_check() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

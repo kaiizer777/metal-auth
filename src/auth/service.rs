@@ -341,14 +341,12 @@ impl AuthServiceImpl {
         self.revoke_session(session_id).await
     }
 
-    /// Revocation is store-only, so the session service's config is never read here.
+    /// Revocation is store-only: it needs no `Config`, so a non-Postgres build
+    /// cannot trip over a default config for a backend it does not have.
     #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
     async fn revoke_session(&self, session_id: &str) -> AppResult<()> {
-        let sessions = crate::session::SessionService::new(
-            Arc::clone(&self.store),
-            Arc::new(crate::config::Config::default()),
-        );
-        sessions.invalidate_session(session_id).await
+        let token_hash = crate::session::SessionService::hash_raw_id(session_id);
+        crate::session::SessionService::revoke_by_hash(&self.store, &token_hash).await
     }
 
     /// No session backend is compiled in, so the shared revocation primitive is

@@ -402,6 +402,11 @@ impl SessionService {
     }
 
     /// Invalidate a session by its stored SHA-256 hash. Idempotent.
+    pub async fn invalidate_by_hash(&self, token_hash: &str) -> Result<(), AppError> {
+        Self::revoke_by_hash(&self.store, token_hash).await
+    }
+
+    /// Store-only session revocation by stored SHA-256 hash. Idempotent.
     ///
     /// Transactional (begin + user fence + delete + commit) so the
     /// revocation serializes with a concurrent OAuth link: link fences
@@ -413,11 +418,13 @@ impl SessionService {
     /// is the mechanism. Residuals: `delete_user` cascade does not
     /// fence the user, and standalone/pseudo-transaction topologies
     /// have inert fences.
-    pub async fn invalidate_by_hash(&self, token_hash: &str) -> Result<(), AppError> {
+    pub(crate) async fn revoke_by_hash(
+        store: &Arc<dyn DatabaseStore>,
+        token_hash: &str,
+    ) -> Result<(), AppError> {
         // Resolve outside the transaction: an already-gone session is
         // the idempotent Ok, with no transaction opened.
-        let resolved = match self
-            .store
+        let resolved = match store
             .sessions()
             .get_session_by_token_hash(token_hash)
             .await
@@ -433,7 +440,7 @@ impl SessionService {
         };
         let user_id = session.user_id;
 
-        let store = self.store.clone();
+        let store = Arc::clone(store);
         let token_hash_owned = token_hash.to_string();
         crate::db::with_write_conflict_retry(|| {
             let store = store.clone();

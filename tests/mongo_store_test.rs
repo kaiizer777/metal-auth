@@ -915,11 +915,16 @@ async fn test_mongo_outbox_lifecycle() {
         .await
         .expect("claim outbox batch");
     assert!(claimed.iter().any(|item| item.id == outbox.id));
+    let claimed_deadline = claimed
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("claimed row")
+        .next_retry_at;
 
     // Update status to Sent
     store
         .outbox()
-        .mark_outbox_sent(outbox.id)
+        .mark_outbox_sent(outbox.id, claimed_deadline)
         .await
         .expect("mark outbox sent");
 
@@ -1026,7 +1031,7 @@ async fn test_mongo_outbox_concurrent_claims() {
                 }
                 for item in batch {
                     if seeded_set.contains(&item.id) {
-                        worker_claimed.push(item.id);
+                        worker_claimed.push((item.id, item.next_retry_at));
                     } else {
                         // Release unowned items back to pending so concurrent tests aren't starved
                         let _ = worker_store
@@ -1056,9 +1061,9 @@ async fn test_mongo_outbox_concurrent_claims() {
         all_claimed.extend(worker_claimed);
     }
 
-    let test_claimed: Vec<Uuid> = all_claimed
+    let test_claimed: Vec<(Uuid, chrono::DateTime<Utc>)> = all_claimed
         .into_iter()
-        .filter(|id| seeded_set.contains(id))
+        .filter(|(id, _)| seeded_set.contains(id))
         .collect();
 
     // Verify mutual exclusion: exactly count records claimed, zero duplicates
@@ -1068,7 +1073,7 @@ async fn test_mongo_outbox_concurrent_claims() {
         "every seeded record must be claimed exactly once"
     );
     let mut seen = std::collections::HashSet::new();
-    for id in &test_claimed {
+    for (id, _) in &test_claimed {
         assert!(
             seen.insert(*id),
             "duplicate claim detected for outbox record {id}"
@@ -1076,8 +1081,8 @@ async fn test_mongo_outbox_concurrent_claims() {
     }
 
     // Cleanup
-    for id in seeded_ids {
-        let _ = store.outbox().mark_outbox_sent(id).await;
+    for (id, deadline) in &test_claimed {
+        let _ = store.outbox().mark_outbox_sent(*id, *deadline).await;
     }
     let _ = store
         .outbox()
@@ -1122,9 +1127,17 @@ async fn test_mongo_outbox_stale_lease_recovery() {
         reclaimed.iter().any(|item| item.id == outbox.id),
         "stale processing record must be reclaimable as soon as next_retry_at <= now"
     );
+    let reclaimed_deadline = reclaimed
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("reclaimed row")
+        .next_retry_at;
 
     // Cleanup
-    let _ = store.outbox().mark_outbox_sent(outbox.id).await;
+    let _ = store
+        .outbox()
+        .mark_outbox_sent(outbox.id, reclaimed_deadline)
+        .await;
     let _ = store
         .outbox()
         .cleanup_sent_outbox(Duration::from_secs(0))
@@ -1206,9 +1219,17 @@ async fn test_mongo_outbox_recover_stale_processing() {
         reclaimed.iter().any(|item| item.id == outbox.id),
         "recovered record must be in pending status and claimable"
     );
+    let reclaimed_deadline = reclaimed
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("reclaimed row")
+        .next_retry_at;
 
     // Cleanup
-    let _ = store.outbox().mark_outbox_sent(outbox.id).await;
+    let _ = store
+        .outbox()
+        .mark_outbox_sent(outbox.id, reclaimed_deadline)
+        .await;
     let _ = store
         .outbox()
         .cleanup_sent_outbox(Duration::from_secs(0))
@@ -1249,7 +1270,7 @@ async fn test_mongo_outbox_status_guards() {
     // 2. Calling mark_outbox_sent while pending must NOT change status or sent_at
     store
         .outbox()
-        .mark_outbox_sent(outbox.id)
+        .mark_outbox_sent(outbox.id, outbox.next_retry_at)
         .await
         .expect("mark_outbox_sent returns Ok even if unmatched");
 
@@ -1265,7 +1286,13 @@ async fn test_mongo_outbox_status_guards() {
     let next_retry = Utc::now() - chrono::Duration::seconds(10);
     store
         .outbox()
-        .record_outbox_retry(outbox.id, 1, next_retry, "premature retry")
+        .record_outbox_retry(
+            outbox.id,
+            outbox.next_retry_at,
+            1,
+            next_retry,
+            "premature retry",
+        )
         .await
         .expect("record_outbox_retry returns Ok even if unmatched");
 
@@ -1281,7 +1308,7 @@ async fn test_mongo_outbox_status_guards() {
     // 4. Calling mark_outbox_failed while pending must NOT change status or error_log
     store
         .outbox()
-        .mark_outbox_failed(outbox.id, "premature fail")
+        .mark_outbox_failed(outbox.id, outbox.next_retry_at, "premature fail")
         .await
         .expect("mark_outbox_failed returns Ok even if unmatched");
 
@@ -1307,11 +1334,22 @@ async fn test_mongo_outbox_status_guards() {
         .expect("find doc")
         .expect("doc exists");
     assert_eq!(doc.status, OUTBOX_STATUS_PROCESSING);
+    let claimed_deadline = claimed
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("claimed row")
+        .next_retry_at;
 
     // 6. While processing, record_outbox_retry succeeds and transitions to pending with error_log
     store
         .outbox()
-        .record_outbox_retry(outbox.id, 1, next_retry, "transient error")
+        .record_outbox_retry(
+            outbox.id,
+            claimed_deadline,
+            1,
+            next_retry,
+            "transient error",
+        )
         .await
         .expect("record_outbox_retry while processing");
 
@@ -1331,11 +1369,16 @@ async fn test_mongo_outbox_status_guards() {
         .await
         .expect("reclaim outbox batch");
     assert!(reclaimed.iter().any(|item| item.id == outbox.id));
+    let reclaimed_deadline = reclaimed
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("reclaimed row")
+        .next_retry_at;
 
     // 8. While processing, mark_outbox_sent succeeds, sets sent_at, and CLEARS error_log to None
     store
         .outbox()
-        .mark_outbox_sent(outbox.id)
+        .mark_outbox_sent(outbox.id, reclaimed_deadline)
         .await
         .expect("mark_outbox_sent while processing");
 
@@ -1354,7 +1397,13 @@ async fn test_mongo_outbox_status_guards() {
     // 9. Stale worker operations on sent record must NOT mutate the document
     store
         .outbox()
-        .record_outbox_retry(outbox.id, 2, next_retry, "stale worker error")
+        .record_outbox_retry(
+            outbox.id,
+            reclaimed_deadline,
+            2,
+            next_retry,
+            "stale worker error",
+        )
         .await
         .expect("stale record_outbox_retry on sent");
 
@@ -1369,7 +1418,7 @@ async fn test_mongo_outbox_status_guards() {
 
     store
         .outbox()
-        .mark_outbox_failed(outbox.id, "stale worker fatal")
+        .mark_outbox_failed(outbox.id, reclaimed_deadline, "stale worker fatal")
         .await
         .expect("stale mark_outbox_failed on sent");
 
@@ -1400,9 +1449,14 @@ async fn test_mongo_outbox_status_guards() {
             .any(|item| item.id == outbox_failed.id)
     );
 
+    let claimed_failed_deadline = claimed_failed
+        .iter()
+        .find(|item| item.id == outbox_failed.id)
+        .expect("claimed row")
+        .next_retry_at;
     store
         .outbox()
-        .mark_outbox_failed(outbox_failed.id, "fatal error")
+        .mark_outbox_failed(outbox_failed.id, claimed_failed_deadline, "fatal error")
         .await
         .expect("mark_outbox_failed on processing");
 
@@ -1417,7 +1471,7 @@ async fn test_mongo_outbox_status_guards() {
     // Stale sent attempt on failed status must be a no-op
     store
         .outbox()
-        .mark_outbox_sent(outbox_failed.id)
+        .mark_outbox_sent(outbox_failed.id, claimed_failed_deadline)
         .await
         .expect("stale mark_outbox_sent on failed");
 

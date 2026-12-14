@@ -30,11 +30,15 @@ pub async fn claim_pending_outbox(
         .map_err(AppError::from)
 }
 
-pub async fn mark_outbox_sent<'e, E>(executor: E, id: Uuid) -> Result<(), AppError>
+pub async fn mark_outbox_sent<'e, E>(
+    executor: E,
+    id: Uuid,
+    lease_deadline: DateTime<Utc>,
+) -> Result<(), AppError>
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let updated = crate::db::outbox::mark_outbox_sent(executor, id)
+    let updated = crate::db::outbox::mark_outbox_sent(executor, id, lease_deadline)
         .await
         .map_err(AppError::from)?;
     if !updated {
@@ -46,6 +50,7 @@ where
 pub async fn record_outbox_retry<'e, E>(
     executor: E,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     retry_count: i32,
     next_retry_at: DateTime<Utc>,
     error_log: &str,
@@ -54,9 +59,15 @@ where
     E: Executor<'e, Database = Postgres>,
 {
     let _ = retry_count;
-    let updated = crate::db::outbox::record_outbox_retry(executor, id, next_retry_at, error_log)
-        .await
-        .map_err(AppError::from)?;
+    let updated = crate::db::outbox::record_outbox_retry(
+        executor,
+        id,
+        lease_deadline,
+        next_retry_at,
+        error_log,
+    )
+    .await
+    .map_err(AppError::from)?;
     if !updated {
         tracing::warn!(outbox_id = %id, "record_outbox_retry: lease expired or row missing");
     }
@@ -66,12 +77,13 @@ where
 pub async fn mark_outbox_failed<'e, E>(
     executor: E,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     error_log: &str,
 ) -> Result<(), AppError>
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let updated = crate::db::outbox::mark_outbox_failed(executor, id, error_log)
+    let updated = crate::db::outbox::mark_outbox_failed(executor, id, lease_deadline, error_log)
         .await
         .map_err(AppError::from)?;
     if !updated {

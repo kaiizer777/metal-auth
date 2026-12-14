@@ -163,10 +163,12 @@ pub async fn mark_outbox_sent(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let filter = doc! {
         "_id": bson::Uuid::from(id),
         "status": OUTBOX_STATUS_PROCESSING,
+        "next_retry_at": BsonDateTime::from_chrono(lease_deadline),
     };
     let update = doc! {
         "$set": {
@@ -193,6 +195,7 @@ pub async fn record_outbox_retry(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     retry_count: i32,
     next_retry_at: DateTime<Utc>,
     error_log: &str,
@@ -200,6 +203,7 @@ pub async fn record_outbox_retry(
     let filter = doc! {
         "_id": bson::Uuid::from(id),
         "status": OUTBOX_STATUS_PROCESSING,
+        "next_retry_at": BsonDateTime::from_chrono(lease_deadline),
     };
     let update = doc! {
         "$set": {
@@ -227,11 +231,13 @@ pub async fn mark_outbox_failed(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     error_log: &str,
 ) -> Result<(), AppError> {
     let filter = doc! {
         "_id": bson::Uuid::from(id),
         "status": OUTBOX_STATUS_PROCESSING,
+        "next_retry_at": BsonDateTime::from_chrono(lease_deadline),
     };
     let update = doc! {
         "$set": {

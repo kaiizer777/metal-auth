@@ -524,14 +524,19 @@ impl OutboxStore for MongoStore {
         .await
     }
 
-    async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
+    async fn mark_outbox_sent(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         let db = self.db.clone();
-        bounded(async move { outbox::mark_outbox_sent(&db, None, id).await }).await
+        bounded(async move { outbox::mark_outbox_sent(&db, None, id, lease_deadline).await }).await
     }
 
     async fn record_outbox_retry(
         &self,
         id: Uuid,
+        lease_deadline: DateTime<Utc>,
         retry_count: i32,
         next_retry_at: DateTime<Utc>,
         error_log: &str,
@@ -539,15 +544,32 @@ impl OutboxStore for MongoStore {
         let db = self.db.clone();
         let error_log = error_log.to_owned();
         bounded(async move {
-            outbox::record_outbox_retry(&db, None, id, retry_count, next_retry_at, &error_log).await
+            outbox::record_outbox_retry(
+                &db,
+                None,
+                id,
+                lease_deadline,
+                retry_count,
+                next_retry_at,
+                &error_log,
+            )
+            .await
         })
         .await
     }
 
-    async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
+    async fn mark_outbox_failed(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+        error_log: &str,
+    ) -> Result<(), AppError> {
         let db = self.db.clone();
         let error_log = error_log.to_owned();
-        bounded(async move { outbox::mark_outbox_failed(&db, None, id, &error_log).await }).await
+        bounded(async move {
+            outbox::mark_outbox_failed(&db, None, id, lease_deadline, &error_log).await
+        })
+        .await
     }
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
@@ -1617,7 +1639,11 @@ impl OutboxStore for MongoTx {
         .await
     }
 
-    async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
+    async fn mark_outbox_sent(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
@@ -1627,9 +1653,9 @@ impl OutboxStore for MongoTx {
             match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::mark_outbox_sent(&db, Some(&mut *guard), id).await
+                    outbox::mark_outbox_sent(&db, Some(&mut *guard), id, lease_deadline).await
                 }
-                None => outbox::mark_outbox_sent(&db, None, id).await,
+                None => outbox::mark_outbox_sent(&db, None, id, lease_deadline).await,
             }
         })
         .await
@@ -1638,6 +1664,7 @@ impl OutboxStore for MongoTx {
     async fn record_outbox_retry(
         &self,
         id: Uuid,
+        lease_deadline: DateTime<Utc>,
         retry_count: i32,
         next_retry_at: DateTime<Utc>,
         error_log: &str,
@@ -1656,6 +1683,7 @@ impl OutboxStore for MongoTx {
                         &db,
                         Some(&mut *guard),
                         id,
+                        lease_deadline,
                         retry_count,
                         next_retry_at,
                         &error_log,
@@ -1667,6 +1695,7 @@ impl OutboxStore for MongoTx {
                         &db,
                         None,
                         id,
+                        lease_deadline,
                         retry_count,
                         next_retry_at,
                         &error_log,
@@ -1678,7 +1707,12 @@ impl OutboxStore for MongoTx {
         .await
     }
 
-    async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
+    async fn mark_outbox_failed(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+        error_log: &str,
+    ) -> Result<(), AppError> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(AppError::Internal);
         }
@@ -1689,9 +1723,16 @@ impl OutboxStore for MongoTx {
             match session.as_ref() {
                 Some(s) => {
                     let mut guard = s.lock().await;
-                    outbox::mark_outbox_failed(&db, Some(&mut *guard), id, &error_log).await
+                    outbox::mark_outbox_failed(
+                        &db,
+                        Some(&mut *guard),
+                        id,
+                        lease_deadline,
+                        &error_log,
+                    )
+                    .await
                 }
-                None => outbox::mark_outbox_failed(&db, None, id, &error_log).await,
+                None => outbox::mark_outbox_failed(&db, None, id, lease_deadline, &error_log).await,
             }
         })
         .await

@@ -130,7 +130,7 @@ async fn deliver_single_message(
                     "outbox lease expired after send; skipping sent settle for reclaim"
                 );
             } else {
-                match store.mark_outbox_sent(id).await {
+                match store.mark_outbox_sent(id, lease_deadline).await {
                     Ok(()) => {
                         info!(op = "outbox_delivery", id = %id, email_type = %email_type, "outbox email sent")
                     }
@@ -166,7 +166,7 @@ async fn mark_failed(
         );
         return;
     }
-    if let Err(e) = store.mark_outbox_failed(id, err_msg).await {
+    if let Err(e) = store.mark_outbox_failed(id, lease_deadline, err_msg).await {
         error!(op = "outbox_delivery", id = %id, err = %e, "database error marking outbox as failed")
     }
 }
@@ -197,7 +197,7 @@ async fn handle_delivery_failure(
             err = %err_msg,
             "outbox delivery exhausted max retries; marked failed"
         );
-        if let Err(e) = store.mark_outbox_failed(id, err_msg).await {
+        if let Err(e) = store.mark_outbox_failed(id, lease_deadline, err_msg).await {
             error!(
                 op = "outbox_delivery",
                 id = %id,
@@ -220,7 +220,7 @@ async fn handle_delivery_failure(
         // Pass the incremented count through: the Mongo impl sets it, the SQL
         // impls increment past it to the same value.
         if let Err(e) = store
-            .record_outbox_retry(id, next_retry_count, next_retry_at, err_msg)
+            .record_outbox_retry(id, lease_deadline, next_retry_count, next_retry_at, err_msg)
             .await
         {
             error!(
@@ -451,10 +451,17 @@ mod tests {
             Ok(claimed)
         }
 
-        async fn mark_outbox_sent(&self, id: uuid::Uuid) -> Result<(), AppError> {
+        async fn mark_outbox_sent(
+            &self,
+            id: uuid::Uuid,
+            lease_deadline: chrono::DateTime<Utc>,
+        ) -> Result<(), AppError> {
             let mut rows = self.rows.lock().unwrap();
             match rows.iter_mut().find(|r| r.id == id) {
-                Some(row) if row.status == crate::db::models::OUTBOX_STATUS_PROCESSING => {
+                Some(row)
+                    if row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                        && row.next_retry_at == lease_deadline =>
+                {
                     row.status = crate::db::models::OUTBOX_STATUS_SENT.into();
                     row.sent_at = Some(Utc::now());
                     Ok(())
@@ -467,6 +474,7 @@ mod tests {
         async fn record_outbox_retry(
             &self,
             id: uuid::Uuid,
+            lease_deadline: chrono::DateTime<Utc>,
             retry_count: i32,
             next_retry_at: chrono::DateTime<Utc>,
             error_log: &str,
@@ -474,6 +482,7 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             if let Some(row) = rows.iter_mut().find(|r| r.id == id)
                 && row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                && row.next_retry_at == lease_deadline
             {
                 row.retry_count = retry_count;
                 row.next_retry_at = next_retry_at;
@@ -486,13 +495,16 @@ mod tests {
         async fn mark_outbox_failed(
             &self,
             id: uuid::Uuid,
+            lease_deadline: chrono::DateTime<Utc>,
             error_log: &str,
         ) -> Result<(), AppError> {
             let mut rows = self.rows.lock().unwrap();
             if let Some(row) = rows.iter_mut().find(|r| r.id == id)
                 && row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                && row.next_retry_at == lease_deadline
             {
                 row.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+                row.failed_at = Some(Utc::now());
                 row.error_log = Some(error_log.into());
             }
             Ok(())
@@ -1745,6 +1757,62 @@ mod tests {
             .await
             .expect("worker stops after shutdown")
             .expect("worker join");
+    }
+
+    #[tokio::test]
+    async fn settle_with_first_deadline_after_reclaim_is_noop() {
+        use crate::db::store::OutboxStore as _;
+
+        let store = FakeOutboxStore::with_rows(vec![fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        )]);
+        let first = store
+            .claim_pending_outbox(1, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let id = first.id;
+        {
+            let mut rows = store.rows.lock().unwrap();
+            rows.iter_mut().find(|r| r.id == id).unwrap().next_retry_at =
+                Utc::now() - ChronoDuration::seconds(1);
+        }
+        let second = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_ne!(first.next_retry_at, second.next_retry_at);
+        store
+            .mark_outbox_sent(id, first.next_retry_at)
+            .await
+            .unwrap();
+        store
+            .record_outbox_retry(
+                id,
+                first.next_retry_at,
+                1,
+                Utc::now() + ChronoDuration::seconds(30),
+                "stale error",
+            )
+            .await
+            .unwrap();
+        store
+            .mark_outbox_failed(id, first.next_retry_at, "stale fatal")
+            .await
+            .unwrap();
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_PROCESSING);
+        assert_eq!(row.next_retry_at, second.next_retry_at);
+        assert_eq!(row.retry_count, 0);
+        assert!(row.error_log.is_none());
+        assert!(row.sent_at.is_none());
+        assert!(row.failed_at.is_none());
     }
 
     #[test]

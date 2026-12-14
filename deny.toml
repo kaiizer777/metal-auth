@@ -32,6 +32,7 @@ skip = [
     { crate = "rand_core@0.6.4", reason = "direct rand_core 0.6 dependency; aes-gcm 0.10 pins it too" },
     { crate = "rand_core@0.9.5", reason = "rand 0.9 pins the 0.9 line" },
     { crate = "syn@2.0.119", reason = "sqlx-macros, tracing-attributes and windows-implement pin the 2 line" },
+    { crate = "untrusted@0.7.1", reason = "aws-lc-rs (jsonwebtoken 10 crypto provider) pins the 0.7 line; ring pins 0.9" },
     { crate = "windows-sys@0.52.0", reason = "ring 0.17 pins the 0.52 line" },
 ]
 [sources]

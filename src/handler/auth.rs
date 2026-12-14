@@ -72,11 +72,10 @@ impl AuthHandlerState {
             .config
             .as_ref()
             .map_or_else(RateLimitConfig::default, |cfg| cfg.rate_limit.clone());
-        config.validate().map_err(AppError::Config)?;
         Ok(Arc::new(RateLimiter::with_config(
             config,
             self.service.store().shared_state_store(),
-        )))
+        )?))
     }
 }
 
@@ -88,11 +87,10 @@ fn build_rate_limiter(
     config: &Config,
     service: &AuthServiceImpl,
 ) -> Result<Arc<RateLimiter>, AppError> {
-    config.rate_limit.validate().map_err(AppError::Config)?;
     let limiter = Arc::new(RateLimiter::with_config(
         config.rate_limit.clone(),
         service.store().shared_state_store(),
-    ));
+    )?);
     Arc::clone(&limiter)
         .start_cleanup_task(config.rate_limit.window().max(Duration::from_secs(60)));
     Ok(limiter)
@@ -935,10 +933,13 @@ mod tests {
         AuthHandlerState {
             service,
             session_service: None,
-            rate_limiter: Some(Arc::new(RateLimiter::with_config(
-                RateLimitConfig::default(),
-                Arc::new(crate::db::InMemorySharedStateStore::new()),
-            ))),
+            rate_limiter: Some(Arc::new(
+                RateLimiter::with_config(
+                    RateLimitConfig::default(),
+                    Arc::new(crate::db::InMemorySharedStateStore::new()),
+                )
+                .expect("valid rate limit config"),
+            )),
             config: None,
             totp_service,
         }
@@ -1257,15 +1258,18 @@ mod tests {
         // charge is proven at limiter level and in session integration
         // tests, not here. Both legs below prove the IP gate only.
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 2,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 2,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let attempt = |email: &str| {
@@ -1341,15 +1345,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn signup_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let payload = SignupRequest {
@@ -1398,15 +1405,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn signup_handler_rate_limits_canonical_email_forms() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         // Decomposed and precomposed forms name one account.
@@ -1443,15 +1453,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn verify_email_handler_rate_limits_ip() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let dynamic_token = format!(
@@ -1486,15 +1499,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn request_password_reset_handler_rate_limits_dual_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let payload = PasswordResetRequest {
@@ -1527,15 +1543,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn request_password_reset_canonical_forms_share_key() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         // Decomposed and precomposed forms name one account.
@@ -1570,15 +1589,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn reset_password_handler_rate_limits_ip() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let dynamic_token = format!(
@@ -1756,15 +1778,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn signup_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let payload = SignupRequest {
@@ -1810,15 +1835,18 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn request_password_reset_validation_runs_before_rate_limiter() {
         let mut state = create_test_state();
-        let limiter = Arc::new(RateLimiter::with_config(
-            crate::config::RateLimitConfig {
-                enabled: true,
-                max_attempts: 1,
-                window_secs: 60,
-                login_cooldown_secs: 300,
-            },
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         state.rate_limiter = Some(limiter);
 
         let payload = PasswordResetRequest {

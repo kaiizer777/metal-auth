@@ -634,10 +634,13 @@ mod tests {
             .connect_lazy("postgres://localhost/test")
             .unwrap();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
-        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         let mut router = create_router(state).unwrap();
 
         let login = |peer: [u8; 4], email: &'static str| {

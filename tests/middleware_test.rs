@@ -278,7 +278,8 @@ async fn test_ratelimit_sliding_window_allow_and_block() {
     let limiter = RateLimiter::with_config(
         RateLimitConfig::default(),
         Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
-    );
+    )
+    .expect("valid rate limit config");
     let key = "127.0.0.1|login";
     let window = Duration::from_millis(50);
 
@@ -297,7 +298,8 @@ async fn test_ratelimit_reset_restores_capacity() {
     let limiter = RateLimiter::with_config(
         RateLimitConfig::default(),
         Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
-    );
+    )
+    .expect("valid rate limit config");
     let key = "127.0.0.1|reset";
     let window = Duration::from_secs(60);
 
@@ -330,7 +332,8 @@ async fn test_ratelimit_check_rate_limit_cooldown_rejection() {
     let limiter = RateLimiter::with_config(
         config,
         Arc::new(metal_auth::db::store::InMemorySharedStateStore::new()),
-    );
+    )
+    .expect("valid rate limit config");
     assert!(limiter.check_rate_limit("user|cooldown").await.is_ok());
     assert!(limiter.check_rate_limit("user|cooldown").await.is_ok());
 

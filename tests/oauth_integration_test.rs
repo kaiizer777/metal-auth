@@ -2046,10 +2046,13 @@ async fn test_oauth_link_flow_passes_with_single_attempt_budget() {
     // Tightest valid budget: initiate and callback must each pass exactly once.
     app.state.config.rate_limit.enabled = true;
     app.state.config.rate_limit.max_attempts = 1;
-    app.state.rate_limiter = Arc::new(RateLimiter::with_config(
-        app.state.config.rate_limit.clone(),
-        app.state.store().shared_state_store(),
-    ));
+    app.state.rate_limiter = Arc::new(
+        RateLimiter::with_config(
+            app.state.config.rate_limit.clone(),
+            app.state.store().shared_state_store(),
+        )
+        .expect("valid rate limit config"),
+    );
     app.router = metal_auth::handler::create_router(app.state.clone()).unwrap();
 
     let user_id = Uuid::new_v4();

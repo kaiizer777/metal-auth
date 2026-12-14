@@ -1200,10 +1200,13 @@ mod tests {
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
-        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
 
         check_oauth_rate_limit(&state, "203.0.113.9", "google", "initiate")
             .await
@@ -1228,10 +1231,13 @@ mod tests {
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
-        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
 
         let ip = "203.0.113.7";
         state
@@ -1283,10 +1289,13 @@ mod tests {
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
-        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
 
         let ip = "203.0.113.11";
         state
@@ -1324,10 +1333,13 @@ mod tests {
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
-        state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
 
         let ip = "203.0.113.12";
         state

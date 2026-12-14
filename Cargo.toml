@@ -37,7 +37,7 @@ base64 = "0.23"
 hmac = "0.13"
 aes-gcm = "0.10"
 base32 = "0.4"
-jsonwebtoken = "9"
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 
 # HTTP client for OAuth (Phase 6)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -62,7 +62,7 @@ mongodb = { version = "3", optional = true }
 bson = { version = "2", optional = true, features = ["chrono-0_4", "uuid-1"] }
 
 # middleware
-tower-http = { version = "0.7", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 
 # serialization
 serde = { version = "1", features = ["derive"] }

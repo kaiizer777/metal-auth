@@ -921,6 +921,33 @@ mod tests {
             p.fetch_user_info(&tok_tampered).await.unwrap_err(),
             AppError::OAuthProviderError
         ));
+
+        // 6. HS256 alg rejected before key construction
+        let hs_claims = MockClaims {
+            iss: "https://appleid.apple.com".to_string(),
+            aud: "com.example.app".to_string(),
+            exp: now + 3600,
+            iat: now,
+            sub: "sub".to_string(),
+            email: None,
+            email_verified: None,
+        };
+        let mut hs_header = Header::new(Algorithm::HS256);
+        hs_header.kid = Some("kid-1".to_string());
+        let hs_key = jsonwebtoken::EncodingKey::from_secret(b"test-secret");
+        let hs_token = encode(&hs_header, &hs_claims, &hs_key).unwrap();
+        let tok_hs = TokenResponse {
+            access_token: "at".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: None,
+            expires_in: None,
+            id_token: Some(hs_token),
+            raw: HashMap::new(),
+        };
+        assert!(matches!(
+            p.fetch_user_info(&tok_hs).await.unwrap_err(),
+            AppError::OAuthProviderError
+        ));
     }
 
     #[tokio::test]

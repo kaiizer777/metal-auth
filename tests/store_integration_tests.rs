@@ -1210,8 +1210,10 @@ async fn assert_shared_state_cross_instance(
         window_secs: 60,
         login_cooldown_secs: 60,
     };
-    let limiter_a = RateLimiter::with_config(config.clone(), shared_a.clone());
-    let limiter_b = RateLimiter::with_config(config, shared_b.clone());
+    let limiter_a = RateLimiter::with_config(config.clone(), shared_a.clone())
+        .expect("valid rate limit config");
+    let limiter_b =
+        RateLimiter::with_config(config, shared_b.clone()).expect("valid rate limit config");
     let budget_key = format!("xinst_{suffix}_budget");
     assert!(limiter_a.allow(&budget_key, 2, window).await);
     assert!(limiter_a.allow(&budget_key, 2, window).await);

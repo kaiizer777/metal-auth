@@ -7,7 +7,7 @@ use tokio::time::sleep;
 use crate::{
     config::{RateLimitConfig, TotpConfig},
     db::{DualRateHitOutcome, RateHitOutcome, RateHitRejection, RateHitSpec, SharedStateStore},
-    error::{AppError, ErrorCode},
+    error::{AppError, ConfigError, ErrorCode},
 };
 
 /// Default maximum entries maintained in the shared store. Past this cap,
@@ -122,30 +122,28 @@ impl RateLimiter {
     /// check/record/reset operation is async and fails closed
     /// ([`RateLimitRejection::StoreUnavailable`]) when the store errors.
     ///
-    /// An enabled config must have passed [`RateLimitConfig::validate`]; a
+    /// An enabled config must pass [`RateLimitConfig::validate`]; a
     /// disabled config must be re-validated before it is ever re-enabled.
-    #[must_use]
-    pub fn with_config(config: RateLimitConfig, store: Arc<dyn SharedStateStore>) -> Self {
+    pub fn with_config(
+        config: RateLimitConfig,
+        store: Arc<dyn SharedStateStore>,
+    ) -> Result<Self, ConfigError> {
         Self::with_config_and_capacity(config, DEFAULT_MAX_ENTRIES, store)
     }
 
     /// Construct a rate limiter with explicit configuration, capacity, and store.
     /// Operations are async against `store` and fail closed on store error.
-    #[must_use]
     pub fn with_config_and_capacity(
         config: RateLimitConfig,
         max_entries: usize,
         store: Arc<dyn SharedStateStore>,
-    ) -> Self {
-        debug_assert!(
-            !config.enabled || config.validate().is_ok(),
-            "enabled RateLimitConfig must be validated before use"
-        );
-        Self {
+    ) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self {
             config,
             max_entries,
             store,
-        }
+        })
     }
 
     /// Format a bounded account key for rate limiting: `{prefix}:{truncated_account}`.
@@ -588,11 +586,56 @@ mod tests {
     }
 
     fn limiter_with(config: RateLimitConfig) -> RateLimiter {
-        RateLimiter::with_config(config, fake_store())
+        RateLimiter::with_config(config, fake_store()).expect("valid rate limit config")
     }
 
     fn limiter_with_capacity(config: RateLimitConfig, capacity: usize) -> RateLimiter {
         RateLimiter::with_config_and_capacity(config, capacity, fake_store())
+            .expect("valid rate limit config")
+    }
+
+    #[test]
+    fn with_config_rejects_enabled_zero_window() {
+        let config = RateLimitConfig {
+            enabled: true,
+            window_secs: 0,
+            ..RateLimitConfig::default()
+        };
+        assert!(matches!(
+            RateLimiter::with_config(config, fake_store()),
+            Err(ConfigError::InvalidValue {
+                field: "window_secs",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn with_config_rejects_enabled_zero_max_attempts() {
+        let config = RateLimitConfig {
+            enabled: true,
+            max_attempts: 0,
+            ..RateLimitConfig::default()
+        };
+        assert!(matches!(
+            RateLimiter::with_config(config, fake_store()),
+            Err(ConfigError::InvalidValue {
+                field: "max_attempts",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn with_config_accepts_disabled_zeroed_and_valid_default() {
+        let disabled = RateLimitConfig {
+            enabled: false,
+            max_attempts: 0,
+            window_secs: 0,
+            login_cooldown_secs: 0,
+        };
+        assert!(RateLimiter::with_config(disabled, fake_store()).is_ok());
+        assert!(RateLimiter::with_config(RateLimitConfig::default(), fake_store()).is_ok());
     }
 
     #[tokio::test]
@@ -1071,7 +1114,8 @@ mod tests {
                 login_cooldown_secs: 60,
             },
             Arc::new(store.clone()),
-        );
+        )
+        .expect("valid rate limit config");
         // Seed a 1.8s lockout directly; the limiter must ceil it to 2s.
         let seeded = store
             .record_rate_hit(
@@ -1108,7 +1152,8 @@ mod tests {
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
+        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()))
+            .expect("valid rate limit config");
         store
             .record_rate_hit(
                 "ip:192.0.2.99",
@@ -1328,7 +1373,8 @@ mod tests {
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()));
+        let limiter = RateLimiter::with_config_and_capacity(config, 1, Arc::new(store.clone()))
+            .expect("valid rate limit config");
         store
             .record_rate_hit(
                 "ip:192.0.2.10",
@@ -1558,7 +1604,8 @@ mod tests {
                 login_cooldown_secs: 60,
             },
             Arc::new(store),
-        );
+        )
+        .expect("valid rate limit config");
         assert!(limiter.check_rate_limit("k").await.is_ok());
         assert!(limiter.check_ip("1.1.1.1").await.is_ok());
         assert!(limiter.check_account("a@example.com").await.is_ok());
@@ -1589,7 +1636,8 @@ mod tests {
                 login_cooldown_secs: 60,
             },
             Arc::new(store),
-        );
+        )
+        .expect("valid rate limit config");
         let totp = totp_test_config();
         let user = uuid::Uuid::new_v4();
 
@@ -1666,8 +1714,10 @@ mod tests {
             window_secs: 60,
             login_cooldown_secs: 60,
         };
-        let limiter_a = RateLimiter::with_config(config.clone(), Arc::new(store.clone()));
-        let limiter_b = RateLimiter::with_config(config, Arc::new(store.clone()));
+        let limiter_a = RateLimiter::with_config(config.clone(), Arc::new(store.clone()))
+            .expect("valid rate limit config");
+        let limiter_b = RateLimiter::with_config(config, Arc::new(store.clone()))
+            .expect("valid rate limit config");
         let key = "pair|shared";
         let window = Duration::from_secs(60);
 
@@ -1695,7 +1745,8 @@ mod tests {
                 login_cooldown_secs: 60,
             },
             Arc::new(store),
-        );
+        )
+        .expect("valid rate limit config");
         assert_eq!(
             limiter
                 .check_dual("192.0.2.1", "victim@example.com")

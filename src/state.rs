@@ -194,7 +194,7 @@ impl AppState {
         let rate_limiter = Arc::new(RateLimiter::with_config(
             config.rate_limit.clone(),
             shared_state_store,
-        ));
+        )?);
         match tokio::runtime::Handle::try_current() {
             Ok(_) => {
                 Arc::clone(&rate_limiter)
@@ -352,10 +352,13 @@ mod tests {
         let _ = state.session_service.clone();
 
         // The lazy pool must not back rate-limit checks: swap in a fake-backed limiter.
-        state.rate_limiter = Arc::new(RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         assert!(
             state
                 .rate_limiter
@@ -375,10 +378,13 @@ mod tests {
             .join()
             .expect("thread must not panic")
             .expect("valid AppState initialization");
-        state.rate_limiter = Arc::new(RateLimiter::with_config(
-            state.config.rate_limit.clone(),
-            Arc::new(crate::db::InMemorySharedStateStore::new()),
-        ));
+        state.rate_limiter = Arc::new(
+            RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
         assert!(
             state
                 .rate_limiter

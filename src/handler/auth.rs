@@ -20,7 +20,7 @@ use crate::{
         LoginRequest, LoginResponse, MessageResponse, PasswordResetConfirmRequest,
         PasswordResetRequest, SignupRequest, VerifyEmailRequest,
     },
-    auth::service::AuthServiceImpl,
+    auth::service::{AuthServiceImpl, normalize_email},
     config::{Config, RateLimitConfig},
     db::models::Session,
     error::{AppError, ConfigError, ErrorCode, ErrorResponse},
@@ -338,7 +338,7 @@ pub async fn signup(
     }
 
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let normalized_email = req.email.trim().to_lowercase();
+    let normalized_email = normalize_email(&req.email);
 
     let limiter = match state.limiter() {
         Ok(limiter) => limiter,
@@ -399,7 +399,7 @@ pub async fn login(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let normalized_email = req.email.trim().to_lowercase();
+    let normalized_email = normalize_email(&req.email);
 
     // IP-only pre-charge: the CPU shield. A locked-out source IP never
     // reaches Argon2. The account key is deliberately not charged here:
@@ -790,7 +790,7 @@ pub async fn request_password_reset(
     }
 
     let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let normalized_email = req.email.trim().to_lowercase();
+    let normalized_email = normalize_email(&req.email);
 
     let limiter = match state.limiter() {
         Ok(limiter) => limiter,

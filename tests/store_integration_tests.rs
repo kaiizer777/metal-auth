@@ -353,10 +353,15 @@ async fn assert_outbox_lifecycle(store: &dyn DatabaseStore) {
         .await
         .expect("claim outbox");
     assert!(claimed.iter().any(|item| item.id == outbox.id));
+    let claimed_deadline = claimed
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("claimed row")
+        .next_retry_at;
 
     store
         .outbox()
-        .mark_outbox_sent(outbox.id)
+        .mark_outbox_sent(outbox.id, claimed_deadline)
         .await
         .expect("mark outbox sent");
 }

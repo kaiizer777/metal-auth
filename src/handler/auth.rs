@@ -1396,6 +1396,51 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn signup_handler_rate_limits_canonical_email_forms() {
+        let mut state = create_test_state();
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state.rate_limiter = Some(limiter);
+
+        // Decomposed and precomposed forms name one account.
+        let first = SignupRequest {
+            email: "CAFE\u{301}@EXAMPLE.COM".to_string(),
+            password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+        };
+        let first_peer = PeerAddr(Some("198.51.100.20:4000".parse().unwrap()));
+        let _ = signup(
+            State(state.clone()),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(first)),
+        )
+        .await;
+
+        let second = SignupRequest {
+            email: "caf\u{e9}@example.com".to_string(),
+            password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+        };
+        let second_peer = PeerAddr(Some("198.51.100.21:4000".parse().unwrap()));
+        let resp = signup(
+            State(state),
+            HeaderMap::new(),
+            second_peer,
+            Ok(Json(second)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn verify_email_handler_rate_limits_ip() {
         let mut state = create_test_state();
         let limiter = Arc::new(RateLimiter::with_config(
@@ -1472,6 +1517,49 @@ mod tests {
             HeaderMap::new(),
             second_peer,
             Ok(Json(payload)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn request_password_reset_canonical_forms_share_key() {
+        let mut state = create_test_state();
+        let limiter = Arc::new(RateLimiter::with_config(
+            crate::config::RateLimitConfig {
+                enabled: true,
+                max_attempts: 1,
+                window_secs: 60,
+                login_cooldown_secs: 300,
+            },
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state.rate_limiter = Some(limiter);
+
+        // Decomposed and precomposed forms name one account.
+        let first = PasswordResetRequest {
+            email: "CAFE\u{301}@EXAMPLE.COM".to_string(),
+        };
+        let first_peer = PeerAddr(Some("198.51.100.22:4000".parse().unwrap()));
+        let _ = request_password_reset(
+            State(state.clone()),
+            HeaderMap::new(),
+            first_peer,
+            Ok(Json(first)),
+        )
+        .await;
+
+        let second = PasswordResetRequest {
+            email: "caf\u{e9}@example.com".to_string(),
+        };
+        let second_peer = PeerAddr(Some("198.51.100.23:4000".parse().unwrap()));
+        let resp = request_password_reset(
+            State(state),
+            HeaderMap::new(),
+            second_peer,
+            Ok(Json(second)),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);

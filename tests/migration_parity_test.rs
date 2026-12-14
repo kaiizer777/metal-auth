@@ -178,7 +178,7 @@ fn parse_alter(dialect: Dialect, statement: &str, schema: &mut Schema) {
 }
 
 fn append_column(dialect: Dialect, tokens: &[&str], table: &str, schema: &mut Schema) {
-    let (column, _) = parse_column(dialect, tokens, table, schema);
+    let (mut column, primary) = parse_column(dialect, tokens, table, schema);
     let parsed = schema
         .tables
         .get_mut(table)
@@ -188,6 +188,11 @@ fn append_column(dialect: Dialect, tokens: &[&str], table: &str, schema: &mut Sc
         "duplicate column `{table}.{}`",
         column.name
     );
+    if primary {
+        parsed.primary_key.push(column.name.clone());
+        // A primary key column is NOT NULL by definition in both engines.
+        column.nullable = false;
+    }
     parsed.columns.push(column);
 }
 
@@ -798,6 +803,21 @@ fn comparator_rejects_an_index_that_exists_in_one_tree_only() {
     let problems = compare(&postgres, &mysql);
     let named = problems.iter().any(|p| p.contains("idx_postgres_only"));
     assert!(named, "one-sided index must fail loudly: {problems:?}");
+}
+
+#[test]
+fn comparator_rejects_an_alter_added_primary_key_in_one_tree_only() {
+    let postgres_sql = "CREATE TABLE IF NOT EXISTS t (id UUID);
+        ALTER TABLE t ADD COLUMN tenant_id UUID PRIMARY KEY;";
+    let mysql_sql = "CREATE TABLE IF NOT EXISTS t (id BINARY(16))";
+    let postgres = parse(Dialect::Postgres, &[postgres_sql]);
+    let mysql = parse(Dialect::MySql, &[mysql_sql]);
+    let problems = compare(&postgres, &mysql);
+    let named = problems.iter().any(|p| p.contains("primary key"));
+    assert!(
+        named,
+        "ALTER-added primary key in one tree only must mismatch: {problems:?}"
+    );
 }
 
 #[test]

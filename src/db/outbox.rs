@@ -238,7 +238,7 @@ where
     let result = sqlx::query(
         r#"
         UPDATE email_outbox
-        SET status = $1, retry_count = retry_count + 1, failed_at = NOW(), error_log = $2
+        SET status = $1, retry_count = retry_count + 1, failed_at = clock_timestamp(), error_log = $2
         WHERE id = $3 AND status = $4 AND next_retry_at = $5
         "#,
     )
@@ -479,6 +479,54 @@ mod tests {
         let _ = sqlx::query("DELETE FROM email_outbox WHERE id IN ($1, $2)")
             .bind(recent_failure_id)
             .bind(null_failure_id)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mark_outbox_failed_stamps_settlement_time_in_held_transaction() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+
+        let recipient = format!("held_tx_{}@example.com", Uuid::new_v4());
+        let row = insert_outbox(&pool, &recipient, "verification", json!({}))
+            .await
+            .expect("insert outbox");
+        let claimed = claim_pending_outbox(&pool, 50, Duration::from_secs(60))
+            .await
+            .expect("claim outbox");
+        let claimed_deadline = claimed
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .next_retry_at;
+
+        let mut tx = pool.begin().await.expect("begin tx");
+        // Hold the tx open: NOW() would stamp tx start, not settlement.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let settled_before = Utc::now();
+        let updated = mark_outbox_failed(&mut *tx, row.id, claimed_deadline, "held tx failure")
+            .await
+            .expect("mark failed in tx");
+        let settled_after = Utc::now();
+        tx.commit().await.expect("commit tx");
+        assert!(updated);
+
+        let after = get_outbox_by_id(&pool, row.id)
+            .await
+            .expect("fetch row")
+            .expect("row exists");
+        let failed_at = after.failed_at.expect("failed_at stamped");
+        let slack = ChronoDuration::milliseconds(500);
+        assert!(
+            failed_at >= settled_before - slack && failed_at <= settled_after + slack,
+            "failed_at {failed_at} outside settlement window {settled_before}..{settled_after}"
+        );
+
+        let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
+            .bind(row.id)
             .execute(&pool)
             .await;
     }

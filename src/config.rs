@@ -124,7 +124,7 @@ pub struct Config {
     // DB pool
     /// Maximum pooled connections. Env key: `MAX_CONNECTIONS`. Default: 25.
     pub max_connections: u32,
-    /// Minimum pooled connections. Not settable from the environment.
+    /// Minimum pooled connections. Env key: `MIN_CONNECTIONS`. Default: 2.
     pub min_connections: u32,
 
     // Phase 2: email hook dispatch
@@ -1011,6 +1011,8 @@ impl Config {
 
         let max_connections =
             parse_env_from_str(&lookup, "MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS)?;
+        let min_connections =
+            parse_env_from_str(&lookup, "MIN_CONNECTIONS", DEFAULT_MIN_CONNECTIONS)?;
         let trust_proxy_hops = parse_env_from_str(&lookup, "TRUST_PROXY_HOPS", 0)?;
         let auth = AppConfig::from_lookup(&lookup)?;
 
@@ -1026,7 +1028,7 @@ impl Config {
                 .collect(),
             allowed_headers,
             max_connections,
-            min_connections: DEFAULT_MIN_CONNECTIONS,
+            min_connections,
             base_url,
             email_dispatch_timeout,
             async_email_dispatch,
@@ -2189,6 +2191,30 @@ mod tests {
             Config::from_lookup(lookup_with(&[("MAX_CONNECTIONS", "0")])),
             Err(ConfigError::InvalidValue {
                 field: "max_connections",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_from_lookup_reads_min_connections() {
+        let cfg = Config::from_lookup(lookup_with(&[
+            ("MIN_CONNECTIONS", "5"),
+            ("MAX_CONNECTIONS", "50"),
+        ]))
+        .expect("load min connections");
+        assert_eq!(cfg.min_connections, 5);
+    }
+
+    #[test]
+    fn config_from_lookup_rejects_min_above_max() {
+        assert!(matches!(
+            Config::from_lookup(lookup_with(&[
+                ("MIN_CONNECTIONS", "6"),
+                ("MAX_CONNECTIONS", "5"),
+            ])),
+            Err(ConfigError::InvalidValue {
+                field: "min_connections",
                 ..
             })
         ));

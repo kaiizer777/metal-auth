@@ -614,7 +614,7 @@ async fn challenge_user_id(
 ///
 /// Order is load-bearing: IP budget, then non-destructive token validation, then the
 /// user budget, then the code check. The code check, token consumption, and session insert
-/// commit as one unit — see [`redeem_challenge`].
+/// commit as one unit — see `redeem_challenge`.
 pub async fn totp_verify(
     State(state): State<AppState>,
     headers: HeaderMap,

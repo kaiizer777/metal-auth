@@ -251,7 +251,7 @@ pub(crate) fn code_window_end(step: u64) -> Option<DateTime<Utc>> {
 /// The time step is deliberately excluded: a code is valid at `T-1`, `T`, and `T+1`,
 /// so hashing the step would let one captured code be redeemed three times. This hash is
 /// the duplicate arbiter: `uq_totp_used_codes` rejects a second row while one survives.
-/// [`code_window_end`] is the window arbiter, refusing a write that lands after the
+/// `code_window_end` is the window arbiter, refusing a write that lands after the
 /// matched step's acceptance band.
 #[must_use]
 pub fn compute_code_replay_hash(code: &str) -> Vec<u8> {

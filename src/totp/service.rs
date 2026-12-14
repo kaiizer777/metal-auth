@@ -2091,7 +2091,7 @@ mod tests {
                 .service
                 .disable_totp(
                     user_id,
-                    FreshAuthProof::Password("not-the-password".to_string()),
+                    FreshAuthProof::Password(format!("wrong-{}", fixture_password())),
                     "127.0.0.1",
                 )
                 .await;

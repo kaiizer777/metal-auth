@@ -50,7 +50,7 @@ use crate::{
 /// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
 pub async fn csrf_middleware(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Result<Response<Body>, AppError> {
     // 1. Bearer-only requests carry no ambient authority and are CSRF-safe.
@@ -71,7 +71,7 @@ pub async fn csrf_middleware(
         req.method(),
         &Method::GET | &Method::HEAD | &Method::OPTIONS | &Method::TRACE
     ) {
-        return Ok(maybe_attach_csrf_cookie(req, next, &state).await);
+        return maybe_attach_csrf_cookie(req, next, &state).await;
     }
 
     // Cross-site Apple `form_post` callbacks are authenticated by signed state rather than a CSRF header.
@@ -84,7 +84,23 @@ pub async fn csrf_middleware(
         return Ok(next.run(req).await);
     }
 
-    // 3. Mutating methods (POST, PUT, PATCH, DELETE) require cookie and
+    // 3. Classify the presented session before pair presence: an expired
+    // or missing session carries no authority and proceeds as anonymous,
+    // while an uninspectable lookup fails closed.
+    let extension_session = req.extensions().get::<Session>().cloned();
+    let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
+    let bound_session =
+        match resolve_bound_csrf_token(extension_session, raw_session_id, &state).await {
+            BoundCsrfToken::NoAuthority => return Ok(next.run(req).await),
+            BoundCsrfToken::Unavailable(error) => {
+                drop(error);
+                tracing::error!(event = "csrf_session_lookup_failed");
+                return Err(AppError::Internal);
+            }
+            BoundCsrfToken::Bound(session) => session,
+        };
+
+    // 4. Mutating methods (POST, PUT, PATCH, DELETE) require cookie and
     // header both equal to the session's stored token.
     let csrf_cookie_val = read_session_cookie(req.headers(), "csrf_token");
     let csrf_header_val = req
@@ -102,13 +118,7 @@ pub async fn csrf_middleware(
         return Err(AppError::from_code(ErrorCode::CsrfTokenMissing));
     }
 
-    let extension_token = req
-        .extensions()
-        .get::<Session>()
-        .map(|session| session.csrf_token.clone());
-    let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
-    let Some(bound_token) = resolve_bound_csrf_token(extension_token, raw_session_id, &state).await
-    else {
+    let Some(bound_token) = bound_session.csrf_token.as_ref() else {
         tracing::warn!(event = "csrf_mismatch", reason = "unbound_token");
         return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
     };
@@ -136,27 +146,55 @@ pub async fn csrf_middleware(
         return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
     }
 
+    // Pair-valid only: the extension now proves bound authority, so handlers
+    // gated on cookie clearing can trust it (mirrors `require_auth`).
+    req.extensions_mut().insert(bound_session);
     Ok(next.run(req).await)
 }
 
-/// Resolve the session's stored CSRF token.
+/// Classification of the session authority behind a request's CSRF token.
+enum BoundCsrfToken {
+    /// A live session resolved; the full row binds the pair and, on the
+    /// mutating path only, propagates to the handler as an extension.
+    Bound(Session),
+    /// No live session: no extension and no cookie, or the lookup reported
+    /// the session missing or expired. The request carries no authority.
+    NoAuthority,
+    /// The lookup failed for any other reason; callers must fail closed.
+    Unavailable(AppError),
+}
+
+/// Classify a session lookup for CSRF binding, mirroring
+/// `classify_presented_session` in the OAuth callback guard: only an
+/// explicit not-found or expired result means "no authority".
+fn classify_bound_token(lookup: Result<Session, AppError>) -> BoundCsrfToken {
+    match lookup {
+        Ok(session) => BoundCsrfToken::Bound(session),
+        Err(AppError::SessionNotFound | AppError::SessionExpired) => BoundCsrfToken::NoAuthority,
+        Err(error) => BoundCsrfToken::Unavailable(error),
+    }
+}
+
+/// Resolve the live session binding a request's CSRF pair.
 ///
 /// Extension first: `require_auth` already validated the session and
 /// inserted its row, so never re-query. Fallback: resolve by the raw
 /// session cookie through the existing service lookup (CSRF-only routes
 /// such as logout have no `require_auth` ahead of this middleware).
+/// At most one store lookup, and none without an extension or cookie.
 async fn resolve_bound_csrf_token(
-    extension_token: Option<Option<String>>,
+    extension_session: Option<Session>,
     raw_session_id: Option<String>,
     state: &AppState,
-) -> Option<String> {
-    if let Some(token) = extension_token {
-        return token;
+) -> BoundCsrfToken {
+    if let Some(session) = extension_session {
+        return BoundCsrfToken::Bound(session);
     }
 
-    let raw_id = raw_session_id?;
-    let session = state.session_service.get_session(&raw_id).await.ok()?;
-    session.csrf_token
+    let Some(raw_id) = raw_session_id else {
+        return BoundCsrfToken::NoAuthority;
+    };
+    classify_bound_token(state.session_service.get_session(&raw_id).await)
 }
 
 fn is_apple_oauth_callback_path(path: &str) -> bool {
@@ -172,13 +210,19 @@ pub async fn maybe_attach_csrf_cookie(
     req: Request<Body>,
     next: Next,
     state: &AppState,
-) -> Response<Body> {
-    let extension_token = req
-        .extensions()
-        .get::<Session>()
-        .map(|session| session.csrf_token.clone());
+) -> Result<Response<Body>, AppError> {
+    let extension_session = req.extensions().get::<Session>().cloned();
     let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
-    let bound_token = resolve_bound_csrf_token(extension_token, raw_session_id, state).await;
+    let bound_token = match resolve_bound_csrf_token(extension_session, raw_session_id, state).await
+    {
+        BoundCsrfToken::Bound(session) => session.csrf_token,
+        BoundCsrfToken::NoAuthority => None,
+        BoundCsrfToken::Unavailable(error) => {
+            drop(error);
+            tracing::error!(event = "csrf_session_lookup_failed");
+            return Err(AppError::Internal);
+        }
+    };
 
     let presented = read_session_cookie(req.headers(), "csrf_token");
     let mut response = next.run(req).await;
@@ -201,7 +245,7 @@ pub async fn maybe_attach_csrf_cookie(
         }
     }
 
-    response
+    Ok(response)
 }
 
 #[cfg(all(test, feature = "postgres"))]
@@ -226,6 +270,7 @@ mod tests {
             ..Default::default()
         };
         let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy(&cfg.database_url)
             .expect("lazy pool");
         AppState::new(pool, cfg).expect("AppState::new")
@@ -418,11 +463,11 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
 
         let body = to_bytes(resp.into_body(), 1024).await.unwrap();
         let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(err.code, ErrorCode::CsrfTokenMissing);
+        assert_eq!(err.code, ErrorCode::InternalError);
     }
 
     #[tokio::test]
@@ -451,12 +496,16 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn missing_header_returns_403_csrf_token_missing() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", "csrf_token=abc")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token=abc"),
+            )
             .body(Body::empty())
             .unwrap();
 
@@ -472,11 +521,13 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn missing_cookie_returns_403_csrf_token_missing() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
+            .header("cookie", format!("{cookie_name}=session_value"))
             .header("x-csrf-token", "abc")
             .body(Body::empty())
             .unwrap();
@@ -493,12 +544,19 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn token_mismatch_returns_403_csrf_token_invalid() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", "csrf_token=0123456789abcdef0123456789abcdef")
+            .header(
+                "cookie",
+                format!(
+                    "{cookie_name}=session_value; \
+                     csrf_token=0123456789abcdef0123456789abcdef"
+                ),
+            )
             .header("x-csrf-token", "fedcba9876543210fedcba9876543210")
             .body(Body::empty())
             .unwrap();
@@ -515,12 +573,16 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn different_length_tokens_return_403_without_panic() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", "csrf_token=short")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token=short"),
+            )
             .header("x-csrf-token", "very_long_token_string")
             .body(Body::empty())
             .unwrap();
@@ -537,12 +599,16 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn empty_tokens_in_cookie_and_header_rejected_as_missing() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", "csrf_token=")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token="),
+            )
             .header("x-csrf-token", "")
             .body(Body::empty())
             .unwrap();
@@ -559,12 +625,16 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn whitespace_tokens_rejected_as_missing() {
         let state = test_app_state();
-        let app = test_router(state);
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
-            .header("cookie", "csrf_token=   ")
+            .header(
+                "cookie",
+                format!("{cookie_name}=session_value; csrf_token=   "),
+            )
             .header("x-csrf-token", "   ")
             .body(Body::empty())
             .unwrap();
@@ -630,10 +700,19 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "postgres")]
     async fn oauth_link_unlink_and_non_exact_callback_paths_enforce_csrf() {
+        use axum::{extract::State, middleware::Next};
+
         let state = test_app_state();
         let app = Router::new()
             .fallback(post(|| async { "ok" }))
             .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .layer(from_fn_with_state(
+                bound_session(Some(BOUND_CSRF_TOKEN)),
+                |State(session): State<Session>, mut req: Request<Body>, next: Next| async move {
+                    req.extensions_mut().insert(session);
+                    next.run(req).await
+                },
+            ))
             .with_state(state);
 
         for uri in [
@@ -759,8 +838,10 @@ mod tests {
         }
     }
 
+    // A lone CSRF cookie/header carries no session authority, so the
+    // request proceeds as anonymous exactly like a cookie-less one.
     #[tokio::test]
-    async fn matching_pair_without_session_rejected() {
+    async fn matching_pair_without_session_proceeds_as_anonymous() {
         let state = test_app_state();
         let app = test_router(state);
 
@@ -773,7 +854,9 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"post_ok");
     }
 
     #[tokio::test]
@@ -834,5 +917,200 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn bound_token_none_without_pair_returns_csrf_token_missing() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(None));
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header("cookie", format!("{cookie_name}=session_value"))
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenMissing).await;
+    }
+
+    #[test]
+    fn bound_token_classification_maps_lookup_outcomes() {
+        assert!(matches!(
+            classify_bound_token(Ok(bound_session(Some(BOUND_CSRF_TOKEN)))),
+            BoundCsrfToken::Bound(ref session)
+                if session.csrf_token.as_deref() == Some(BOUND_CSRF_TOKEN)
+        ));
+        assert!(matches!(
+            classify_bound_token(Ok(bound_session(None))),
+            BoundCsrfToken::Bound(ref session) if session.csrf_token.is_none()
+        ));
+        assert!(matches!(
+            classify_bound_token(Err(AppError::SessionNotFound)),
+            BoundCsrfToken::NoAuthority
+        ));
+        assert!(matches!(
+            classify_bound_token(Err(AppError::SessionExpired)),
+            BoundCsrfToken::NoAuthority
+        ));
+        assert!(matches!(
+            classify_bound_token(Err(AppError::Internal)),
+            BoundCsrfToken::Unavailable(AppError::Internal)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreachable_session_store_fails_closed_on_post_and_get() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = test_router(state);
+
+        for method in [Method::POST, Method::GET] {
+            let mut builder = Request::builder()
+                .method(method.clone())
+                .uri("/test")
+                .header(
+                    "cookie",
+                    format!("{cookie_name}=raw_session; csrf_token={BOUND_CSRF_TOKEN}"),
+                );
+            if method == Method::POST {
+                builder = builder.header("x-csrf-token", BOUND_CSRF_TOKEN);
+            }
+            let req = builder.body(Body::empty()).unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "method={method}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.code, ErrorCode::InternalError, "method={method}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn expired_session_cookie_proceeds_as_anonymous_without_cookie_changes() {
+        use std::sync::Arc;
+
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        dotenvy::dotenv().ok();
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "DATABASE_URL must be set in CI: DB-backed tests must never skip silently"
+            );
+            eprintln!("SKIP: DB-backed csrf tests need DATABASE_URL");
+            return;
+        };
+
+        let pool = crate::db::init_pool_with_options(
+            &url,
+            crate::db::DbPoolOptions {
+                max_connections: 5,
+                min_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("DATABASE_URL is set, so the DB-backed test must connect");
+        crate::db::outbox::discard_claimable_outbox(&pool)
+            .await
+            .expect("clear claimable outbox residue");
+
+        let user_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, email_verified) \
+             VALUES ($1, $2, TRUE) RETURNING id",
+        )
+        .bind(format!(
+            "csrf-expired-{}@example.com",
+            uuid::Uuid::new_v4().simple()
+        ))
+        .bind("$unusable$oauth$")
+        .fetch_one(&pool)
+        .await
+        .expect("insert user");
+
+        let raw_session = format!("raw-{}", uuid::Uuid::new_v4().simple());
+        let token_hash = crate::session::SessionService::hash_raw_id(&raw_session);
+        sqlx::query(
+            "INSERT INTO sessions \
+             (id, user_id, token_hash, session_type, csrf_token, \
+              created_at, last_active_at, absolute_expires_at) \
+             VALUES ($1, $2, $3, 'cookie', $4, \
+                     NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours', \
+                     NOW() - INTERVAL '1 hour')",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(user_id)
+        .bind(&token_hash)
+        .bind(BOUND_CSRF_TOKEN)
+        .execute(&pool)
+        .await
+        .expect("insert expired session");
+
+        let cfg = Config {
+            database_url: url,
+            ..Default::default()
+        };
+        let cookie_name = cfg.session.cookie_name.clone();
+        let dispatcher = Arc::new(crate::email::EmailDispatcher::new_blocking(
+            None,
+            std::time::Duration::from_secs(10),
+        ));
+        let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
+            .expect("AppState::with_dispatcher");
+        let app = test_router(state);
+
+        // No pair, then the original pair: an expired session carries no
+        // authority, so both proceed as anonymous like a cookie-less request.
+        for with_pair in [false, true] {
+            let mut cookie = format!("{cookie_name}={raw_session}");
+            if with_pair {
+                cookie.push_str(&format!("; csrf_token={BOUND_CSRF_TOKEN}"));
+            }
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/test")
+                .header("cookie", cookie);
+            if with_pair {
+                builder = builder.header("x-csrf-token", BOUND_CSRF_TOKEN);
+            }
+            let req = builder.body(Body::empty()).unwrap();
+
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::OK,
+                "with_pair={with_pair}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], b"post_ok", "with_pair={with_pair}");
+        }
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}={raw_session}; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(
+            resp.headers().get("set-cookie").is_none(),
+            "safe path must not issue or clear cookies without authority"
+        );
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
     }
 }

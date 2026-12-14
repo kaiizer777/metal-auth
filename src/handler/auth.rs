@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{Extension, State, rejection::JsonRejection},
     handler::Handler,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -241,14 +241,37 @@ pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError
 
 // ─── Error mapping helpers ────────────────────────────────────────────────────
 
-/// Map a JSON extraction failure to a `VALIDATION_ERROR` 400.
+/// Map a JSON extraction failure to a `VALIDATION_ERROR` response.
+///
+/// A payload-too-large rejection keeps its 413 status (still
+/// `VALIDATION_ERROR`, message `"Request body too large"`); every other
+/// rejection is a 400. Only the rejection class and numeric status are
+/// logged — the rejection message can echo submitted values.
 pub(crate) fn json_rejection_response(rejection: JsonRejection) -> Response {
-    tracing::debug!(error = %rejection, "JSON parse/validation error");
+    let status = rejection.status();
+    let class = match &rejection {
+        JsonRejection::JsonDataError(_) => "JsonDataError",
+        JsonRejection::JsonSyntaxError(_) => "JsonSyntaxError",
+        JsonRejection::MissingJsonContentType(_) => "MissingJsonContentType",
+        JsonRejection::BytesRejection(_) => "BytesRejection",
+        _ => "JsonRejection",
+    };
+    tracing::debug!(
+        rejection_class = class,
+        status = status.as_u16(),
+        "JSON parse/validation error"
+    );
+
+    let (status, message) = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        (status, "Request body too large")
+    } else {
+        (StatusCode::BAD_REQUEST, "Invalid request body")
+    };
     let payload = ErrorResponse {
         code: ErrorCode::ValidationError,
-        message: "Invalid request body".to_string(),
+        message: message.to_string(),
     };
-    (StatusCode::BAD_REQUEST, Json(payload)).into_response()
+    (status, Json(payload)).into_response()
 }
 
 /// Map `AppError` to HTTP response following spec wire codes.
@@ -628,14 +651,18 @@ async fn issue_session_after_gate(
 
 /// POST /auth/logout
 ///
-/// Revokes the session server-side through the auth service and clears the
-/// session cookie. Unauthenticated requests stay 204 with no `Set-Cookie`.
+/// Revokes the session server-side through the auth service. Both cookies
+/// are cleared only when CSRF middleware propagated the validated session
+/// matching the presented session cookie; dead-session, bearer-only, and
+/// bare-mount logouts revoke idempotently and stay 204 with no `Set-Cookie`.
 ///
 /// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
-/// no CSRF middleware, so a cross-site POST can force a logout. The hardened
-/// mount wraps it in `csrf_middleware`; prefer that mount.
+/// no CSRF middleware, so a cross-site POST can force a logout (revocation
+/// only — it cannot clear cookies). The hardened mount wraps it in
+/// `csrf_middleware`; prefer that mount.
 pub async fn logout(
     State(state): State<AuthHandlerState>,
+    bound_session: Option<Extension<Session>>,
     headers: HeaderMap,
     peer: PeerAddr,
 ) -> Response {
@@ -657,8 +684,15 @@ pub async fn logout(
         .as_ref()
         .map_or("sid", |c| c.session.cookie_name.as_str());
 
-    let raw_id_opt =
-        read_session_cookie(&headers, cookie_name).or_else(|| read_bearer_token(&headers));
+    let cookie_raw_id = read_session_cookie(&headers, cookie_name);
+    // Revocation below is unconditional on a presented credential; clearing
+    // additionally requires the middleware-propagated session to match it.
+    let clears_cookies = bound_session.as_ref().is_some_and(|Extension(session)| {
+        cookie_raw_id
+            .as_deref()
+            .is_some_and(|raw| session.token_hash == SessionService::hash_raw_id(raw))
+    });
+    let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&headers));
 
     let Some(ref raw_id) = raw_id_opt else {
         // Unauthenticated logout: return 204 without revoking credentials or clearing cookies.
@@ -673,6 +707,9 @@ pub async fn logout(
     }
 
     let mut response = StatusCode::NO_CONTENT.into_response();
+    if !clears_cookies {
+        return response;
+    }
     if let Some(ref cfg) = state.config {
         let clear_cookie = match clear_session_cookie(cfg.as_ref()) {
             Ok(hv) => hv,
@@ -1106,7 +1143,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn logout_handler_returns_no_content() {
         let state = create_test_state();
-        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
+        let resp = logout(State(state), None, HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
@@ -1122,7 +1159,7 @@ mod tests {
             axum::http::HeaderValue::from_static("Bearer test-token"),
         );
 
-        let resp = logout(State(state), headers, PeerAddr(None)).await;
+        let resp = logout(State(state), None, headers, PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -1496,9 +1533,28 @@ mod tests {
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
+        let raw_id = "mock_session_id";
+        let now = chrono::Utc::now();
+        let session = Session {
+            id: uuid::Uuid::new_v4(),
+            user_id: uuid::Uuid::new_v4(),
+            token_hash: SessionService::hash_raw_id(raw_id),
+            created_at: now,
+            last_active_at: now,
+            absolute_expires_at: now,
+            session_type: "cookie".to_string(),
+            csrf_token: None,
+        };
+
         let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, "sid=mock_session_id".parse().unwrap());
-        let resp = logout(State(state), headers, PeerAddr(None)).await;
+        headers.insert(header::COOKIE, format!("sid={raw_id}").parse().unwrap());
+        let resp = logout(
+            State(state),
+            Some(Extension(session)),
+            headers,
+            PeerAddr(None),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
         let cookies: Vec<_> = resp
@@ -1523,12 +1579,29 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn logout_with_dead_session_cookie_does_not_clear_cookies() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool);
+        state.config = Some(Arc::new(Config::default()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "sid=mock_session_id".parse().unwrap());
+        let resp = logout(State(state), None, headers, PeerAddr(None)).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unauthenticated_does_not_clear_cookies() {
         let mut state = create_test_state();
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
-        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
+        let resp = logout(State(state), None, HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!resp.headers().contains_key(header::SET_COOKIE));
     }
@@ -1580,11 +1653,15 @@ mod tests {
             .header(header::COOKIE, "sid=mock_session_id")
             .body(axum::body::Body::empty())
             .unwrap();
+        // The session cookie's store is unresolvable here (lazy pool, no such
+        // database/user): classification runs before the pair check and an
+        // uninspectable session fails closed as 500. A bound session with no
+        // pair still returns `CsrfTokenMissing` — see the CSRF middleware tests.
         let post_resp = app.oneshot(post_req).await.unwrap();
-        assert_eq!(post_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = to_bytes(post_resp.into_body(), 1024).await.unwrap();
         let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(err.code, ErrorCode::CsrfTokenMissing);
+        assert_eq!(err.code, ErrorCode::InternalError);
     }
 
     #[tokio::test]
@@ -2022,5 +2099,112 @@ mod tests {
             .bind(expired_id)
             .execute(&pool)
             .await;
+    }
+
+    #[cfg(feature = "postgres")]
+    fn login_rejection_router() -> Router {
+        Router::new()
+            .route(
+                "/login",
+                axum::routing::post(login).layer(axum::extract::DefaultBodyLimit::max(64)),
+            )
+            .with_state(create_test_state())
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn oversized_login_body_returns_413() {
+        use tower::ServiceExt;
+
+        let oversized = format!("{{\"email\":\"{}\",\"password\":\"x\"}}", "a".repeat(200));
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/login")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(oversized))
+            .unwrap();
+
+        let resp = login_rejection_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(err.message, "Request body too large");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn numeric_login_body_returns_400_without_logging_value() {
+        use std::sync::{Arc, Mutex};
+
+        use tower::ServiceExt;
+
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Sink::default();
+        let make_subscriber = {
+            let sink = sink.clone();
+            move || {
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer({
+                        let sink = sink.clone();
+                        move || sink.clone()
+                    })
+                    .finish()
+            }
+        };
+        // A global default must exist before callsite interest is rebuilt, or
+        // callsites cache as disabled process-wide; the thread-local guard below
+        // is what captures this test's events.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/login")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                "{\"email\":123456,\"password\":123456}",
+            ))
+            .unwrap();
+
+        let _guard = tracing::subscriber::set_default(make_subscriber());
+        tracing::callsite::rebuild_interest_cache();
+
+        let resp = login_rejection_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(err.message, "Invalid request body");
+
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("JsonDataError"),
+            "missing class label: {logged}"
+        );
+        assert!(
+            !logged.contains("123456"),
+            "submitted value leaked: {logged}"
+        );
     }
 }

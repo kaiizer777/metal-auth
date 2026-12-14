@@ -1366,7 +1366,8 @@ async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
     let resp = app.dispatch(req).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // Stale CSRF cookie+header without a session cannot resolve a bound token: pinned residual.
+    // CSRF pair without a session carries no authority, so it proceeds
+    // as anonymous and initiation still starts.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/auth/oauth/google")
@@ -1375,8 +1376,8 @@ async fn test_security_oauth_initiation_requires_csrf_when_session_present() {
         .body(Body::empty())
         .unwrap();
     let resp = app.dispatch(req).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert_eq!(resp.error_code(), Some(ErrorCode::CsrfTokenInvalid));
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert!(extract_cookie_value(&resp.headers, "oauth_state").is_some());
 
     // A planted pair that matches itself but not the session's stored token is rejected.
     let req = Request::builder()

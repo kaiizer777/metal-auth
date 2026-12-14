@@ -278,3 +278,103 @@ where
 
     Ok(result.rows_affected())
 }
+
+pub async fn delete_expired_password_reset_tokens<'e, E>(executor: E) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let result = sqlx::query("DELETE FROM password_reset_tokens WHERE expires_at <= NOW()")
+        .execute(executor)
+        .await
+        .map_err(AppError::from)?;
+
+    Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use super::delete_expired_password_reset_tokens;
+
+    async fn test_pool() -> Option<PgPool> {
+        dotenvy::dotenv().ok();
+        let url = match std::env::var("DATABASE_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "DATABASE_URL must be set in CI"
+                );
+                return None;
+            }
+        };
+        Some(
+            crate::db::init_pool(&crate::Config {
+                database_url: url,
+                ..Default::default()
+            })
+            .await
+            .expect("failed to initialize test database pool"),
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_expired_password_reset_tokens_deletes_only_expired() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash) VALUES ($1, 'hash') RETURNING id",
+        )
+        .bind(format!("reset_reap_{}@example.com", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .expect("insert user");
+        let expired_hash = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
+        let live_hash = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
+        let now = Utc::now();
+        for (hash, expires_at) in [
+            (&expired_hash, now - chrono::Duration::hours(1)),
+            (&live_hash, now + chrono::Duration::hours(1)),
+        ] {
+            sqlx::query(
+                "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
+            )
+            .bind(hash.as_slice())
+            .bind(user_id)
+            .bind(expires_at)
+            .execute(&pool)
+            .await
+            .expect("insert reset token");
+        }
+
+        let deleted = delete_expired_password_reset_tokens(&pool)
+            .await
+            .expect("delete expired reset tokens");
+        assert!(deleted >= 1);
+
+        let expired_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE token_hash = $1")
+                .bind(expired_hash.as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count expired");
+        assert_eq!(expired_left, 0);
+        let live_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE token_hash = $1")
+                .bind(live_hash.as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count live");
+        assert_eq!(live_left, 1);
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    }
+}

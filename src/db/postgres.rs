@@ -209,6 +209,10 @@ impl TokenStore for PostgresStore {
     async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
         auth::delete_expired_verification_tokens(&self.pool).await
     }
+
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        auth::delete_expired_password_reset_tokens(&self.pool).await
+    }
 }
 
 #[async_trait]
@@ -769,6 +773,12 @@ impl TokenStore for PostgresTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_expired_verification_tokens(&mut **tx).await
+    }
+
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::delete_expired_password_reset_tokens(&mut **tx).await
     }
 }
 

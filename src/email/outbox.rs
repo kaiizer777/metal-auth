@@ -300,6 +300,9 @@ async fn run_outbox_maintenance(
     if let Err(e) = store.tokens().delete_expired_verification_tokens().await {
         error!(err = %e, "failed to delete expired verification tokens{phase}");
     }
+    if let Err(e) = store.tokens().delete_expired_password_reset_tokens().await {
+        error!(err = %e, "failed to delete expired password reset tokens{phase}");
+    }
     if let Err(e) = store
         .outbox()
         .cleanup_sent_outbox(config.sent_retention)
@@ -694,6 +697,13 @@ mod tests {
         async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
             let now = Utc::now();
             let mut rows = self.verification.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(_, expires_at)| *expires_at > now);
+            Ok((before - rows.len()) as u64)
+        }
+        async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+            let now = Utc::now();
+            let mut rows = self.reset.lock().unwrap();
             let before = rows.len();
             rows.retain(|(_, expires_at)| *expires_at > now);
             Ok((before - rows.len()) as u64)
@@ -1634,15 +1644,16 @@ mod tests {
         let expired_token = vec![1u8; 32];
         let live_token = vec![2u8; 32];
         let expired_reset = vec![3u8; 32];
+        let live_reset = vec![4u8; 32];
         let tokens = Arc::new(FakeTokenStore {
             verification: std::sync::Mutex::new(vec![
                 (expired_token.clone(), now - ChronoDuration::hours(1)),
                 (live_token.clone(), now + ChronoDuration::hours(1)),
             ]),
-            reset: std::sync::Mutex::new(vec![(
-                expired_reset.clone(),
-                now - ChronoDuration::hours(1),
-            )]),
+            reset: std::sync::Mutex::new(vec![
+                (expired_reset.clone(), now - ChronoDuration::hours(1)),
+                (live_reset.clone(), now + ChronoDuration::hours(1)),
+            ]),
         });
 
         let mut old_failed = fake_msg(
@@ -1698,6 +1709,7 @@ mod tests {
             loop {
                 if !sessions.contains(expired_session)
                     && !tokens.contains_verification(&expired_token)
+                    && !tokens.contains_reset(&expired_reset)
                     && !outbox_contains(old_failed_id)
                 {
                     break;
@@ -1714,8 +1726,12 @@ mod tests {
             "live verification token must survive"
         );
         assert!(
-            tokens.contains_reset(&expired_reset),
-            "reset tokens are out of scope and must survive"
+            !tokens.contains_reset(&expired_reset),
+            "expired reset token must be reaped"
+        );
+        assert!(
+            tokens.contains_reset(&live_reset),
+            "live reset token must survive"
         );
         assert!(
             outbox_contains(fresh_failed_id),

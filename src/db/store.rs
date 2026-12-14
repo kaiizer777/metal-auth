@@ -113,6 +113,8 @@ pub trait TokenStore: Send + Sync {
     async fn delete_user_password_reset_tokens(&self, user_id: Uuid) -> Result<u64, AppError>;
     async fn delete_verification_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError>;
     async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError>;
+    /// MongoDB relies on its TTL index (`idx_password_reset_tokens_ttl`) instead of this reap.
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError>;
 }
 
 /// Storage operations for transactional email outbox records.

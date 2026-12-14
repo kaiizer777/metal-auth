@@ -490,6 +490,11 @@ impl TokenStore for MongoStore {
         let db = self.db.clone();
         bounded(async move { auth::delete_expired_verification_tokens(&db, None).await }).await
     }
+
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        // The `idx_password_reset_tokens_ttl` TTL index reaps expired tokens.
+        Ok(0)
+    }
 }
 
 #[async_trait]
@@ -1590,6 +1595,14 @@ impl TokenStore for MongoTx {
             }
         })
         .await
+    }
+
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        // The `idx_password_reset_tokens_ttl` TTL index reaps expired tokens.
+        Ok(0)
     }
 }
 

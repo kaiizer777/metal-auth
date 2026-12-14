@@ -325,8 +325,97 @@ where
     Ok(result.rows_affected())
 }
 
+pub async fn delete_expired_password_reset_tokens<'e, E>(executor: E) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result =
+        sqlx::query("DELETE FROM password_reset_tokens WHERE expires_at <= UTC_TIMESTAMP(6)")
+            .execute(executor)
+            .await
+            .map_err(AppError::from)?;
+
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::Duration as ChronoDuration;
+
+    use super::*;
+
+    async fn test_pool() -> Option<sqlx::MySqlPool> {
+        dotenvy::dotenv().ok();
+        let url = std::env::var("MYSQL_DATABASE_URL")
+            .or_else(|_| std::env::var("MYSQL_URL"))
+            .or_else(|_| std::env::var("DATABASE_URL"));
+        let Ok(url) = url else {
+            return None;
+        };
+        Some(
+            sqlx::MySqlPool::connect(&url)
+                .await
+                .expect("connect mysql test pool"),
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_expired_password_reset_tokens_deletes_only_expired() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let user = create_user(
+            &pool,
+            &format!("reset_reap_{}@example.com", Uuid::new_v4()),
+            "hash",
+        )
+        .await
+        .expect("insert user");
+        let expired_hash = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
+        let live_hash = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
+        let now = Utc::now();
+        for (hash, expires_at) in [
+            (&expired_hash, now - ChronoDuration::hours(1)),
+            (&live_hash, now + ChronoDuration::hours(1)),
+        ] {
+            sqlx::query(
+                "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(hash.as_slice())
+            .bind(user.id)
+            .bind(expires_at)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("insert reset token");
+        }
+
+        let deleted = delete_expired_password_reset_tokens(&pool)
+            .await
+            .expect("delete expired reset tokens");
+        assert!(deleted >= 1);
+
+        let expired_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE token_hash = ?")
+                .bind(expired_hash.as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count expired");
+        assert_eq!(expired_left, 0);
+        let live_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE token_hash = ?")
+                .bind(live_hash.as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count live");
+        assert_eq!(live_left, 1);
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user.id)
+            .execute(&pool)
+            .await;
+    }
+
     #[test]
     fn test_email_normalization_logic() {
         let input = "  User.Name@Example.COM  ";

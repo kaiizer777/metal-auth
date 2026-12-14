@@ -18,7 +18,20 @@ use std::sync::{
 };
 
 use chrono::Utc;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+/// Canonical email form: trim, NFC, lowercase, NFC again — lowercasing can
+/// emit decomposed sequences, so NFC must be last for stored bytes to match.
+pub(crate) fn normalize_email(email: &str) -> String {
+    email
+        .trim()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
+}
 
 use crate::{
     auth::models::{validate_email, validate_password},
@@ -126,7 +139,7 @@ impl AuthServiceImpl {
             .await
             .map_err(|_| AppError::Internal)??;
 
-        let normalized_email = email.trim().to_lowercase();
+        let normalized_email = normalize_email(email);
 
         let mut tx = self.store.begin().await?;
 
@@ -278,7 +291,7 @@ impl AuthServiceImpl {
         email: &str,
         password: &str,
     ) -> AppResult<AuthenticatedLogin> {
-        let normalized_email = email.trim().to_lowercase();
+        let normalized_email = normalize_email(email);
 
         let maybe_user = self
             .store
@@ -426,7 +439,7 @@ impl AuthServiceImpl {
     /// exists. Unregistered requests run rolled-back dummy work instead.
     pub async fn request_password_reset(&self, email: &str) -> AppResult<()> {
         validate_email(email)?;
-        let normalized_email = email.trim().to_lowercase();
+        let normalized_email = normalize_email(email);
 
         // Always run the same SELECT — round-trip cost is structurally identical
         let maybe_user = self
@@ -2116,6 +2129,82 @@ mod tests {
 
         sender.release.notify_one();
         wait_mailer_delivered(&sender).await;
+    }
+
+    #[test]
+    fn normalize_email_canonical_forms_match() {
+        let precomposed = normalize_email("  CAF\u{c9}@Example.COM  ");
+        let decomposed = normalize_email(&format!("CAFE\u{301}@EXAMPLE.COM"));
+        assert_eq!(precomposed, decomposed);
+        assert_eq!(precomposed, "caf\u{e9}@example.com");
+        assert_eq!(normalize_email(&precomposed), precomposed);
+        assert_eq!(normalize_email("   "), "");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn signup_decomposed_login_precomposed_same_user() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let suffix = Uuid::new_v4().simple();
+        let decomposed = format!("cafe\u{301}{suffix}@example.com");
+        let precomposed = format!("caf\u{e9}{suffix}@example.com");
+        let password = fixture_password();
+
+        ctx.service
+            .signup(&decomposed, &password)
+            .await
+            .expect("signup decomposed");
+        let expected: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(normalize_email(&precomposed))
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("stored user");
+        sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+            .bind(expected)
+            .execute(&ctx.pool)
+            .await
+            .expect("mark verified");
+        let auth = ctx
+            .service
+            .login_with_proof(&precomposed, &password)
+            .await
+            .expect("login precomposed");
+        assert_eq!(auth.user_id, expected);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn signup_precomposed_login_decomposed_same_user() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let suffix = Uuid::new_v4().simple();
+        let precomposed = format!("caf\u{e9}{suffix}@example.com");
+        let decomposed = format!("cafe\u{301}{suffix}@example.com");
+        let password = fixture_password();
+
+        ctx.service
+            .signup(&precomposed, &password)
+            .await
+            .expect("signup precomposed");
+        let expected: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(normalize_email(&decomposed))
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("stored user");
+        sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+            .bind(expected)
+            .execute(&ctx.pool)
+            .await
+            .expect("mark verified");
+        let auth = ctx
+            .service
+            .login_with_proof(&decomposed, &password)
+            .await
+            .expect("login decomposed");
+        assert_eq!(auth.user_id, expected);
     }
 
     #[tokio::test]

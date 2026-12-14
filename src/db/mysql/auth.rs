@@ -15,7 +15,7 @@ pub async fn create_user<'e, E>(
 where
     E: Executor<'e, Database = MySql>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     let id = Uuid::new_v4();
     let now = Utc::now();
 
@@ -71,7 +71,7 @@ pub async fn get_user_by_email<'e, E>(executor: E, email: &str) -> Result<Option
 where
     E: Executor<'e, Database = MySql>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     sqlx::query_as::<MySql, User>(
         r#"
         SELECT id, email, password_hash, email_verified, created_at, updated_at
@@ -419,8 +419,14 @@ mod tests {
     #[test]
     fn test_email_normalization_logic() {
         let input = "  User.Name@Example.COM  ";
-        let normalized = input.trim().to_lowercase();
-        assert_eq!(normalized, "user.name@example.com");
+        assert_eq!(
+            crate::auth::service::normalize_email(input),
+            "user.name@example.com"
+        );
+        let precomposed = crate::auth::service::normalize_email("caf\u{e9}@example.com");
+        let decomposed = crate::auth::service::normalize_email("cafe\u{301}@example.com");
+        assert_eq!(precomposed, decomposed);
+        assert_eq!(precomposed.as_bytes(), "caf\u{e9}@example.com".as_bytes());
     }
 
     #[test]

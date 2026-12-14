@@ -15,7 +15,7 @@ pub async fn create_user<'e, E>(
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     let row = sqlx::query_as::<Postgres, User>(
         r#"
         INSERT INTO users (email, password_hash)
@@ -58,7 +58,7 @@ pub async fn get_user_by_email<'e, E>(executor: E, email: &str) -> Result<Option
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     sqlx::query_as::<Postgres, User>(
         r#"
         SELECT id, email, password_hash, email_verified, created_at, updated_at
@@ -298,6 +298,14 @@ mod tests {
     use uuid::Uuid;
 
     use super::delete_expired_password_reset_tokens;
+
+    #[test]
+    fn email_normalization_maps_canonical_forms_to_same_bytes() {
+        let precomposed = crate::auth::service::normalize_email("CAF\u{c9}@Example.COM");
+        let decomposed = crate::auth::service::normalize_email("CAFE\u{301}@EXAMPLE.COM");
+        assert_eq!(precomposed, decomposed);
+        assert_eq!(precomposed, "caf\u{e9}@example.com");
+    }
 
     async fn test_pool() -> Option<PgPool> {
         dotenvy::dotenv().ok();

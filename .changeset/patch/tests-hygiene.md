@@ -1,0 +1,1 @@
+Email addresses created or looked up through MongoDB and OAuth sign-in are now normalized to the same canonical form as password accounts, so equivalent address spellings resolve to one identity. The package manifest no longer repeats its repository URL as a homepage, and the MySQL and MongoDB test helpers now fail loudly instead of reporting a skip that could never happen.

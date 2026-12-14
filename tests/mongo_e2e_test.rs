@@ -357,10 +357,7 @@ async fn test_mongo_complete_auth_journey() {
 
 #[tokio::test]
 async fn test_mongo_http_and_service_journey() {
-    let Some(app) = setup_mongo_test_app().await else {
-        eprintln!("skipping test_mongo_http_and_service_journey: MONGODB_URI not set");
-        return;
-    };
+    let app = setup_mongo_test_app().await;
 
     // 1. Backend routing verification
     assert_eq!(app.state.store().backend(), DatabaseBackend::Mongodb);

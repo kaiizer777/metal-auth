@@ -7,7 +7,6 @@ edition = "2024"
 rust-version = "1.94"
 description = "A composable, modular authentication library for Rust"
 repository = "https://github.com/kaiizer777/metal-auth"
-homepage = "https://github.com/kaiizer777/metal-auth"
 documentation = "https://docs.rs/metal-auth"
 authors = ["Saif"]
 license = "MIT"

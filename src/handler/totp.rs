@@ -97,7 +97,8 @@ impl TwoFactorChallengeRequest {
     }
 }
 
-/// Body of every identity-changing TOTP or OAuth route: exactly one fresh-auth proof.
+/// Body of the routes that take a fresh-auth proof — `totp_enroll`,
+/// `totp_disable`, and OAuth `unlink_account`: exactly one fresh-auth proof.
 #[derive(Deserialize)]
 pub struct FreshProofRequest {
     pub password: Option<String>,
@@ -273,7 +274,10 @@ async fn verify_password_proof(
 /// same way. Refuses unverified emails and an already enabled secret. Rate-limited like every
 /// other TOTP route: enrollment spends ten Argon2id hashes on the shared blocking pool, so an
 /// unthrottled reroll loop is a CPU-exhaustion vector for the whole instance. Its own
-/// `totp:enroll:*` keys keep that throttle off the budget code verification needs.
+/// `totp:enroll:*` keys keep that throttle off the budget code verification needs. The verified
+/// password proof is re-checked against the live credential under the `users` row lock (see
+/// `ensure_password_proof_current`); the residual window is the gap between that commit and
+/// `enroll_totp` acquiring its own lock.
 pub async fn totp_enroll(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -314,7 +318,14 @@ pub async fn totp_enroll(
         return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "user", rejection);
     }
 
-    if let Err(error) = verify_fresh_proof(&state, auth_user.user_id, &proof, &client_ip).await {
+    let verified = match verify_fresh_proof(&state, auth_user.user_id, &proof, &client_ip).await {
+        Ok(verified) => verified,
+        Err(error) => return service_error_response(error),
+    };
+    if let VerifiedProof::Password(verified_hash) = &verified
+        && let Err(error) =
+            ensure_password_proof_current(&state, auth_user.user_id, verified_hash).await
+    {
         return service_error_response(error);
     }
 
@@ -980,4 +991,185 @@ pub fn routes(state: AppState) -> Result<Router, AppError> {
         .with_state(state);
 
     Ok(protected.merge(public))
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::to_bytes;
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::{
+        config::{Config, TotpConfig},
+        crypto::hash_password,
+        db::DbPoolOptions,
+        email::EmailDispatcher,
+        error::ErrorResponse,
+    };
+
+    struct DbTestContext {
+        state: AppState,
+        pool: PgPool,
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    async fn setup_db_context() -> Option<DbTestContext> {
+        let guard = crate::db::DB_TEST_LOCK.lock().await;
+        dotenvy::dotenv().ok();
+        let url = match std::env::var("DATABASE_URL") {
+            Ok(url) => url,
+            Err(_) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "DATABASE_URL must be set in CI: DB-backed tests must never skip silently"
+                );
+                eprintln!("SKIP: DB-backed totp handler tests need DATABASE_URL");
+                return None;
+            }
+        };
+        let pool = crate::db::init_pool_with_options(
+            &url,
+            DbPoolOptions {
+                max_connections: 5,
+                min_connections: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("DATABASE_URL is set, so the DB-backed test must connect");
+        crate::db::outbox::discard_claimable_outbox(&pool)
+            .await
+            .expect("clear claimable outbox residue");
+
+        let cfg = Config {
+            database_url: url,
+            totp: TotpConfig {
+                encryption_key: Some(
+                    "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
+                ),
+                ..TotpConfig::default()
+            },
+            ..Config::default()
+        };
+        let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+            None,
+            std::time::Duration::from_secs(10),
+        ));
+        let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
+            .expect("AppState::with_dispatcher");
+        Some(DbTestContext {
+            state,
+            pool,
+            _guard: guard,
+        })
+    }
+
+    fn fixture_password() -> String {
+        format!("Fixture-{}-Aa1!", Uuid::new_v4().simple())
+    }
+
+    async fn create_verified_user(ctx: &DbTestContext, password: &str) -> Uuid {
+        let password_hash = hash_password(password, &ctx.state.config.auth).expect("hash");
+        sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, email_verified) \
+             VALUES ($1, $2, TRUE) RETURNING id",
+        )
+        .bind(format!(
+            "handler-totp-{}@example.com",
+            Uuid::new_v4().simple()
+        ))
+        .bind(password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("insert user")
+    }
+
+    fn auth_user(user_id: Uuid) -> AuthUser {
+        AuthUser {
+            user_id,
+            session_hash: String::new(),
+            session_type: "cookie".to_string(),
+        }
+    }
+
+    // Deterministic superseded-hash interleave: verify a proof, replace the
+    // stored hash as a committed reset would, then the re-check must reject.
+    // The in-flight race itself is not staged at the handler boundary.
+    #[tokio::test]
+    async fn password_proof_recheck_rejects_superseded_hash() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let password = fixture_password();
+        let user_id = create_verified_user(&ctx, &password).await;
+
+        let verified = verify_fresh_proof(
+            &ctx.state,
+            user_id,
+            &FreshAuthProof::Password(password),
+            "127.0.0.1",
+        )
+        .await
+        .expect("verify current password");
+        let VerifiedProof::Password(verified_hash) = verified else {
+            panic!("password proof must carry the verified PHC");
+        };
+
+        ensure_password_proof_current(&ctx.state, user_id, &verified_hash)
+            .await
+            .expect("untouched hash stays current");
+
+        let new_hash = hash_password(&fixture_password(), &ctx.state.config.auth).expect("hash");
+        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            .bind(user_id)
+            .bind(new_hash)
+            .execute(&ctx.pool)
+            .await
+            .expect("supersede credential");
+
+        assert!(matches!(
+            ensure_password_proof_current(&ctx.state, user_id, &verified_hash).await,
+            Err(AppError::InvalidCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn totp_enroll_accepts_current_password_and_rejects_wrong() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let password = fixture_password();
+        let user_id = create_verified_user(&ctx, &password).await;
+
+        let resp = totp_enroll(
+            State(ctx.state.clone()),
+            auth_user(user_id),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(FreshProofRequest {
+                password: Some(password),
+                totp_code: None,
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = totp_enroll(
+            State(ctx.state.clone()),
+            auth_user(user_id),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(FreshProofRequest {
+                password: Some("wrong-password".to_string()),
+                totp_code: None,
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::InvalidCredentials);
+    }
 }

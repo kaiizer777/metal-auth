@@ -465,7 +465,7 @@ impl OAuthService {
             return Err(AppError::OAuthEmailRequired);
         };
 
-        let normalized = raw_email.trim().to_lowercase();
+        let normalized = crate::auth::service::normalize_email(raw_email);
         if normalized.is_empty() {
             self.log_callback_failure(ctx.provider_id, "email_required");
             return Err(AppError::OAuthEmailRequired);
@@ -886,7 +886,7 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
-        let email = email.trim().to_lowercase();
+        let email = crate::auth::service::normalize_email(email);
 
         // Case A: identity already linked to a user.
         if let Some(link) = self
@@ -1099,7 +1099,7 @@ impl OAuthService {
             return Err(AppError::OAuthEmailRequired);
         };
 
-        let email = raw_email.trim().to_lowercase();
+        let email = crate::auth::service::normalize_email(raw_email);
         if email.is_empty() {
             return Err(AppError::OAuthEmailRequired);
         }

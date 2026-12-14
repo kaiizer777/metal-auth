@@ -109,10 +109,15 @@ async fn test_mongo_complete_auth_journey() {
         .await
         .expect("verify: claim outbox");
     assert!(claimed_batch.iter().any(|item| item.id == outbox.id));
+    let claimed_deadline = claimed_batch
+        .iter()
+        .find(|item| item.id == outbox.id)
+        .expect("claimed row")
+        .next_retry_at;
 
     store
         .outbox()
-        .mark_outbox_sent(outbox.id)
+        .mark_outbox_sent(outbox.id, claimed_deadline)
         .await
         .expect("verify: mark outbox sent");
 

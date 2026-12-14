@@ -51,6 +51,7 @@ where
         next_retry_at: now,
         created_at: now,
         sent_at: None,
+        failed_at: None,
         error_log: None,
     })
 }
@@ -62,12 +63,16 @@ pub async fn claim_pending_outbox(
 ) -> Result<Vec<EmailOutbox>, AppError> {
     let mut tx = pool.begin().await.map_err(AppError::from)?;
     let now = Utc::now();
-    let lease_expires_at =
+    let lease_expires_raw =
         now + ChronoDuration::from_std(lock_duration).unwrap_or(ChronoDuration::seconds(300));
+    // DATETIME(6) stores microseconds; truncate once so the returned
+    // deadline equals the stored value byte-for-byte at settle time.
+    let lease_expires_at = DateTime::from_timestamp_micros(lease_expires_raw.timestamp_micros())
+        .unwrap_or(lease_expires_raw);
 
     let mut rows = sqlx::query_as::<MySql, EmailOutbox>(
         r#"
-        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         FROM email_outbox
         WHERE (status = ? AND next_retry_at <= ?)
            OR (status = ? AND next_retry_at <= ?)
@@ -117,7 +122,11 @@ pub async fn claim_pending_outbox(
     Ok(rows)
 }
 
-pub async fn mark_outbox_sent<'e, E>(executor: E, id: Uuid) -> Result<(), AppError>
+pub async fn mark_outbox_sent<'e, E>(
+    executor: E,
+    id: Uuid,
+    lease_deadline: DateTime<Utc>,
+) -> Result<(), AppError>
 where
     E: Executor<'e, Database = MySql>,
 {
@@ -125,12 +134,13 @@ where
         r#"
         UPDATE email_outbox
         SET status = ?, sent_at = UTC_TIMESTAMP(6), error_log = NULL
-        WHERE id = ? AND status = ?
+        WHERE id = ? AND status = ? AND next_retry_at = ?
         "#,
     )
     .bind(OUTBOX_STATUS_SENT)
     .bind(id)
     .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(lease_deadline)
     .execute(executor)
     .await
     .map_err(AppError::from)?;
@@ -145,6 +155,7 @@ where
 pub async fn record_outbox_retry<'e, E>(
     executor: E,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     _retry_count: i32,
     next_retry_at: DateTime<Utc>,
     error_log: &str,
@@ -156,7 +167,7 @@ where
         r#"
         UPDATE email_outbox
         SET status = ?, retry_count = retry_count + 1, next_retry_at = ?, error_log = ?
-        WHERE id = ? AND status = ?
+        WHERE id = ? AND status = ? AND next_retry_at = ?
         "#,
     )
     .bind(OUTBOX_STATUS_PENDING)
@@ -164,6 +175,7 @@ where
     .bind(error_log)
     .bind(id)
     .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(lease_deadline)
     .execute(executor)
     .await
     .map_err(AppError::from)?;
@@ -178,6 +190,7 @@ where
 pub async fn mark_outbox_failed<'e, E>(
     executor: E,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     error_log: &str,
 ) -> Result<(), AppError>
 where
@@ -186,14 +199,15 @@ where
     let result = sqlx::query(
         r#"
         UPDATE email_outbox
-        SET status = ?, retry_count = retry_count + 1, error_log = ?
-        WHERE id = ? AND status = ?
+        SET status = ?, retry_count = retry_count + 1, failed_at = UTC_TIMESTAMP(6), error_log = ?
+        WHERE id = ? AND status = ? AND next_retry_at = ?
         "#,
     )
     .bind(OUTBOX_STATUS_FAILED)
     .bind(error_log)
     .bind(id)
     .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(lease_deadline)
     .execute(executor)
     .await
     .map_err(AppError::from)?;
@@ -241,7 +255,7 @@ where
     let result = sqlx::query(
         r#"
         DELETE FROM email_outbox
-        WHERE status = ? AND created_at < ?
+        WHERE status = ? AND failed_at < ?
         "#,
     )
     .bind(OUTBOX_STATUS_FAILED)
@@ -283,9 +297,68 @@ pub async fn discard_claimable_outbox(pool: &MySqlPool) -> Result<u64, AppError>
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    async fn test_pool() -> Option<MySqlPool> {
+        dotenvy::dotenv().ok();
+        let url = ["MYSQL_DATABASE_URL", "MYSQL_URL", "DATABASE_URL"]
+            .iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|u| u.starts_with("mysql://"))
+            })?;
+        let options = crate::db::DbPoolOptions {
+            max_connections: 5,
+            min_connections: 0,
+            ..Default::default()
+        };
+        Some(
+            crate::db::init_mysql_pool_with_options(&url, options)
+                .await
+                .expect("connect mysql test pool"),
+        )
+    }
+
+    #[tokio::test]
+    async fn claim_then_settle_with_returned_deadline_affects_one_row() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let row = insert_outbox(
+            &pool,
+            "trunc@example.com",
+            "verification",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("insert outbox");
+        let claimed = claim_pending_outbox(&pool, 50, Duration::from_secs(60))
+            .await
+            .expect("claim outbox");
+        let claimed_row = claimed
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .clone();
+        mark_outbox_sent(&pool, row.id, claimed_row.next_retry_at)
+            .await
+            .expect("settle with returned deadline");
+        let status: String = sqlx::query_scalar("SELECT status FROM email_outbox WHERE id = ?")
+            .bind(row.id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch status");
+        assert_eq!(status, OUTBOX_STATUS_SENT);
+        let _ = sqlx::query("DELETE FROM email_outbox WHERE id = ?")
+            .bind(row.id)
+            .execute(&pool)
+            .await;
+    }
+
     #[test]
     fn test_outbox_claim_placeholders() {
-        let q = "SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log FROM email_outbox WHERE (status = ? AND next_retry_at <= ?) OR (status = ? AND next_retry_at <= ?) ORDER BY next_retry_at ASC LIMIT ? FOR UPDATE SKIP LOCKED";
+        let q = "SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log FROM email_outbox WHERE (status = ? AND next_retry_at <= ?) OR (status = ? AND next_retry_at <= ?) ORDER BY next_retry_at ASC LIMIT ? FOR UPDATE SKIP LOCKED";
         assert_eq!(q.matches('?').count(), 5);
     }
 }

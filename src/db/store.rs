@@ -113,6 +113,8 @@ pub trait TokenStore: Send + Sync {
     async fn delete_user_password_reset_tokens(&self, user_id: Uuid) -> Result<u64, AppError>;
     async fn delete_verification_tokens_for_user(&self, user_id: Uuid) -> Result<u64, AppError>;
     async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError>;
+    /// MongoDB relies on its TTL index (`idx_password_reset_tokens_ttl`) instead of this reap.
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError>;
 }
 
 /// Storage operations for transactional email outbox records.
@@ -129,15 +131,25 @@ pub trait OutboxStore: Send + Sync {
         batch_size: u32,
         lock_duration: Duration,
     ) -> Result<Vec<EmailOutbox>, AppError>;
-    async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError>;
+    async fn mark_outbox_sent(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+    ) -> Result<(), AppError>;
     async fn record_outbox_retry(
         &self,
         id: Uuid,
+        lease_deadline: DateTime<Utc>,
         retry_count: i32,
         next_retry_at: DateTime<Utc>,
         error_log: &str,
     ) -> Result<(), AppError>;
-    async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError>;
+    async fn mark_outbox_failed(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+        error_log: &str,
+    ) -> Result<(), AppError>;
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError>;
     async fn cleanup_failed_outbox(&self, retention_duration: Duration) -> Result<u64, AppError>;
     async fn recover_stale_processing(&self, stale_duration: Duration) -> Result<u64, AppError>;

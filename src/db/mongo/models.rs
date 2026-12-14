@@ -269,6 +269,8 @@ pub struct EmailOutboxDoc {
     pub next_retry_at: bson::DateTime,
     pub created_at: bson::DateTime,
     pub sent_at: Option<bson::DateTime>,
+    #[serde(default)]
+    pub failed_at: Option<bson::DateTime>,
     pub error_log: Option<String>,
 }
 
@@ -284,6 +286,7 @@ impl std::fmt::Debug for EmailOutboxDoc {
             .field("next_retry_at", &self.next_retry_at)
             .field("created_at", &self.created_at)
             .field("sent_at", &self.sent_at)
+            .field("failed_at", &self.failed_at)
             .field("error_log", &self.error_log)
             .finish()
     }
@@ -301,6 +304,7 @@ impl From<EmailOutboxDoc> for EmailOutbox {
             next_retry_at: doc.next_retry_at.to_chrono(),
             created_at: doc.created_at.to_chrono(),
             sent_at: doc.sent_at.map(|dt| dt.to_chrono()),
+            failed_at: doc.failed_at.map(|dt| dt.to_chrono()),
             error_log: doc.error_log,
         }
     }
@@ -318,6 +322,7 @@ impl From<&EmailOutbox> for EmailOutboxDoc {
             next_retry_at: bson::DateTime::from_chrono(o.next_retry_at),
             created_at: bson::DateTime::from_chrono(o.created_at),
             sent_at: o.sent_at.map(bson::DateTime::from_chrono),
+            failed_at: o.failed_at.map(bson::DateTime::from_chrono),
             error_log: o.error_log.clone(),
         }
     }
@@ -602,6 +607,7 @@ mod tests {
             next_retry_at: bson::DateTime::from_chrono(now),
             created_at: bson::DateTime::from_chrono(now),
             sent_at: None,
+            failed_at: None,
             error_log: None,
         };
         let outbox_dbg = format!("{outbox_doc:?}");
@@ -648,5 +654,28 @@ mod tests {
         assert_eq!(roundtrip_user.email, user.email);
         assert_eq!(roundtrip_user.password_hash, user.password_hash);
         assert_eq!(roundtrip_user.email_verified, user.email_verified);
+    }
+
+    #[test]
+    fn outbox_doc_without_failed_at_deserializes_as_none() {
+        let now = Utc::now();
+        let doc = EmailOutboxDoc {
+            id: bson::Uuid::new(),
+            recipient: "bob@example.com".into(),
+            email_type: "verification".into(),
+            payload: serde_json::json!({}),
+            status: "failed".into(),
+            retry_count: 1,
+            next_retry_at: bson::DateTime::from_chrono(now),
+            created_at: bson::DateTime::from_chrono(now),
+            sent_at: None,
+            failed_at: Some(bson::DateTime::from_chrono(now)),
+            error_log: None,
+        };
+        let mut bson_doc = bson::to_document(&doc).expect("serialize EmailOutboxDoc to bson");
+        assert!(bson_doc.remove("failed_at").is_some());
+        let roundtrip: EmailOutboxDoc =
+            bson::from_document(bson_doc).expect("deserialize without failed_at");
+        assert_eq!(roundtrip.failed_at, None);
     }
 }

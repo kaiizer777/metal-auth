@@ -15,7 +15,7 @@ pub async fn create_user<'e, E>(
 where
     E: Executor<'e, Database = MySql>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     let id = Uuid::new_v4();
     let now = Utc::now();
 
@@ -71,7 +71,7 @@ pub async fn get_user_by_email<'e, E>(executor: E, email: &str) -> Result<Option
 where
     E: Executor<'e, Database = MySql>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     sqlx::query_as::<MySql, User>(
         r#"
         SELECT id, email, password_hash, email_verified, created_at, updated_at
@@ -325,13 +325,114 @@ where
     Ok(result.rows_affected())
 }
 
+pub async fn delete_expired_password_reset_tokens<'e, E>(executor: E) -> Result<u64, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result =
+        sqlx::query("DELETE FROM password_reset_tokens WHERE expires_at <= UTC_TIMESTAMP(6)")
+            .execute(executor)
+            .await
+            .map_err(AppError::from)?;
+
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::Duration as ChronoDuration;
+
+    use super::*;
+
+    async fn test_pool() -> Option<sqlx::MySqlPool> {
+        dotenvy::dotenv().ok();
+        let url = ["MYSQL_DATABASE_URL", "MYSQL_URL", "DATABASE_URL"]
+            .iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|u| u.starts_with("mysql://"))
+            })?;
+        let options = crate::db::DbPoolOptions {
+            max_connections: 5,
+            min_connections: 0,
+            ..Default::default()
+        };
+        Some(
+            crate::db::init_mysql_pool_with_options(&url, options)
+                .await
+                .expect("connect mysql test pool"),
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_expired_password_reset_tokens_deletes_only_expired() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let user = create_user(
+            &pool,
+            &format!("reset_reap_{}@example.com", Uuid::new_v4()),
+            "hash",
+        )
+        .await
+        .expect("insert user");
+        let expired_hash = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
+        let live_hash = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
+        let now = Utc::now();
+        for (hash, expires_at) in [
+            (&expired_hash, now - ChronoDuration::hours(1)),
+            (&live_hash, now + ChronoDuration::hours(1)),
+        ] {
+            sqlx::query(
+                "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(hash.as_slice())
+            .bind(user.id)
+            .bind(expires_at)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("insert reset token");
+        }
+
+        let deleted = delete_expired_password_reset_tokens(&pool)
+            .await
+            .expect("delete expired reset tokens");
+        assert!(deleted >= 1);
+
+        let expired_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE token_hash = ?")
+                .bind(expired_hash.as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count expired");
+        assert_eq!(expired_left, 0);
+        let live_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE token_hash = ?")
+                .bind(live_hash.as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count live");
+        assert_eq!(live_left, 1);
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user.id)
+            .execute(&pool)
+            .await;
+    }
+
     #[test]
     fn test_email_normalization_logic() {
         let input = "  User.Name@Example.COM  ";
-        let normalized = input.trim().to_lowercase();
-        assert_eq!(normalized, "user.name@example.com");
+        assert_eq!(
+            crate::auth::service::normalize_email(input),
+            "user.name@example.com"
+        );
+        let precomposed = crate::auth::service::normalize_email("caf\u{e9}@example.com");
+        let decomposed = crate::auth::service::normalize_email("cafe\u{301}@example.com");
+        assert_eq!(precomposed, decomposed);
+        assert_eq!(precomposed.as_bytes(), "caf\u{e9}@example.com".as_bytes());
     }
 
     #[test]

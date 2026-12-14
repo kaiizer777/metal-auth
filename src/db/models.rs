@@ -166,6 +166,7 @@ pub struct EmailOutbox {
     pub next_retry_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub sent_at: Option<DateTime<Utc>>,
+    pub failed_at: Option<DateTime<Utc>>,
     pub error_log: Option<String>,
 }
 
@@ -182,6 +183,7 @@ impl std::fmt::Debug for EmailOutbox {
             .field("next_retry_at", &self.next_retry_at)
             .field("created_at", &self.created_at)
             .field("sent_at", &self.sent_at)
+            .field("failed_at", &self.failed_at)
             .field("error_log", &self.error_log)
             .finish()
     }
@@ -331,6 +333,7 @@ mod tests {
             next_retry_at: now,
             created_at: now,
             sent_at: None,
+            failed_at: None,
             error_log: None,
         };
 
@@ -401,6 +404,7 @@ mod tests {
             next_retry_at: now,
             created_at: now,
             sent_at: None,
+            failed_at: None,
             error_log: None,
         };
         assert!(!format!("{outbox:?}").contains("raw-single-use-token"));

@@ -303,7 +303,15 @@ pub async fn init_mysql_pool_with_options(
         .min_connections(options.min_connections)
         .acquire_timeout(options.acquire_timeout)
         .idle_timeout(options.idle_timeout)
-        .max_lifetime(options.max_lifetime);
+        .max_lifetime(options.max_lifetime)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET time_zone = '+00:00'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        });
 
     let mut attempts = 0;
     let mut backoff = options.initial_backoff;
@@ -506,6 +514,68 @@ mod tests {
             }
             other => panic!("expected ConfigError::InvalidValue, got {:?}", other),
         }
+    }
+
+    #[cfg(feature = "mysql")]
+    #[tokio::test]
+    async fn mysql_pool_sets_session_time_zone_to_utc_offset() {
+        dotenvy::dotenv().ok();
+        let url = ["MYSQL_DATABASE_URL", "MYSQL_URL", "DATABASE_URL"]
+            .iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|u| u.starts_with("mysql://"))
+            });
+        let Some(url) = url else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "MYSQL_DATABASE_URL (or MYSQL_URL/DATABASE_URL) with a mysql:// URL must be set in CI"
+            );
+            return;
+        };
+
+        let options = DbPoolOptions {
+            max_connections: 1,
+            min_connections: 1,
+            ..Default::default()
+        };
+        let pool = init_mysql_pool_with_options(&url, options)
+            .await
+            .expect("failed to initialize MySQL pool");
+
+        let tz: String = sqlx::query_scalar("SELECT @@session.time_zone")
+            .fetch_one(&pool)
+            .await
+            .expect("read session time_zone");
+        assert_eq!(tz, "+00:00");
+
+        let id = uuid::Uuid::new_v4();
+        let email = format!("tz-{}@example.com", id.simple());
+        let id_bytes = id.as_bytes().to_vec();
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, 'x')")
+            .bind(&id_bytes)
+            .bind(&email)
+            .execute(&pool)
+            .await
+            .expect("insert omitting created_at");
+
+        let created_at: chrono::NaiveDateTime =
+            sqlx::query_scalar("SELECT created_at FROM users WHERE id = ?")
+                .bind(&id_bytes)
+                .fetch_one(&pool)
+                .await
+                .expect("read created_at");
+        let drift = (chrono::Utc::now().naive_utc() - created_at)
+            .num_seconds()
+            .abs();
+        assert!(drift <= 2, "created_at drift {drift}s exceeds 2s");
+
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(&id_bytes)
+            .execute(&pool)
+            .await
+            .expect("delete test user");
     }
 
     #[test]

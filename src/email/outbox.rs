@@ -130,7 +130,7 @@ async fn deliver_single_message(
                     "outbox lease expired after send; skipping sent settle for reclaim"
                 );
             } else {
-                match store.mark_outbox_sent(id).await {
+                match store.mark_outbox_sent(id, lease_deadline).await {
                     Ok(()) => {
                         info!(op = "outbox_delivery", id = %id, email_type = %email_type, "outbox email sent")
                     }
@@ -166,7 +166,7 @@ async fn mark_failed(
         );
         return;
     }
-    if let Err(e) = store.mark_outbox_failed(id, err_msg).await {
+    if let Err(e) = store.mark_outbox_failed(id, lease_deadline, err_msg).await {
         error!(op = "outbox_delivery", id = %id, err = %e, "database error marking outbox as failed")
     }
 }
@@ -197,7 +197,7 @@ async fn handle_delivery_failure(
             err = %err_msg,
             "outbox delivery exhausted max retries; marked failed"
         );
-        if let Err(e) = store.mark_outbox_failed(id, err_msg).await {
+        if let Err(e) = store.mark_outbox_failed(id, lease_deadline, err_msg).await {
             error!(
                 op = "outbox_delivery",
                 id = %id,
@@ -220,7 +220,7 @@ async fn handle_delivery_failure(
         // Pass the incremented count through: the Mongo impl sets it, the SQL
         // impls increment past it to the same value.
         if let Err(e) = store
-            .record_outbox_retry(id, next_retry_count, next_retry_at, err_msg)
+            .record_outbox_retry(id, lease_deadline, next_retry_count, next_retry_at, err_msg)
             .await
         {
             error!(
@@ -278,7 +278,7 @@ pub async fn run_outbox_worker(
 }
 
 /// Runs every log-only maintenance reap; one failure never blocks the rest
-/// or delivery. Failed rows reuse `sent_retention` (age from `created_at`).
+/// or delivery. Failed rows reuse `sent_retention` (age from `failed_at`).
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 async fn run_outbox_maintenance(
     store: &dyn DatabaseStore,
@@ -299,6 +299,9 @@ async fn run_outbox_maintenance(
     }
     if let Err(e) = store.tokens().delete_expired_verification_tokens().await {
         error!(err = %e, "failed to delete expired verification tokens{phase}");
+    }
+    if let Err(e) = store.tokens().delete_expired_password_reset_tokens().await {
+        error!(err = %e, "failed to delete expired password reset tokens{phase}");
     }
     if let Err(e) = store
         .outbox()
@@ -395,6 +398,7 @@ mod tests {
             next_retry_at: Utc::now() - ChronoDuration::seconds(1),
             created_at: Utc::now(),
             sent_at: None,
+            failed_at: None,
             error_log: None,
         }
     }
@@ -450,10 +454,17 @@ mod tests {
             Ok(claimed)
         }
 
-        async fn mark_outbox_sent(&self, id: uuid::Uuid) -> Result<(), AppError> {
+        async fn mark_outbox_sent(
+            &self,
+            id: uuid::Uuid,
+            lease_deadline: chrono::DateTime<Utc>,
+        ) -> Result<(), AppError> {
             let mut rows = self.rows.lock().unwrap();
             match rows.iter_mut().find(|r| r.id == id) {
-                Some(row) if row.status == crate::db::models::OUTBOX_STATUS_PROCESSING => {
+                Some(row)
+                    if row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                        && row.next_retry_at == lease_deadline =>
+                {
                     row.status = crate::db::models::OUTBOX_STATUS_SENT.into();
                     row.sent_at = Some(Utc::now());
                     Ok(())
@@ -466,6 +477,7 @@ mod tests {
         async fn record_outbox_retry(
             &self,
             id: uuid::Uuid,
+            lease_deadline: chrono::DateTime<Utc>,
             retry_count: i32,
             next_retry_at: chrono::DateTime<Utc>,
             error_log: &str,
@@ -473,6 +485,7 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             if let Some(row) = rows.iter_mut().find(|r| r.id == id)
                 && row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                && row.next_retry_at == lease_deadline
             {
                 row.retry_count = retry_count;
                 row.next_retry_at = next_retry_at;
@@ -485,13 +498,16 @@ mod tests {
         async fn mark_outbox_failed(
             &self,
             id: uuid::Uuid,
+            lease_deadline: chrono::DateTime<Utc>,
             error_log: &str,
         ) -> Result<(), AppError> {
             let mut rows = self.rows.lock().unwrap();
             if let Some(row) = rows.iter_mut().find(|r| r.id == id)
                 && row.status == crate::db::models::OUTBOX_STATUS_PROCESSING
+                && row.next_retry_at == lease_deadline
             {
                 row.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+                row.failed_at = Some(Utc::now());
                 row.error_log = Some(error_log.into());
             }
             Ok(())
@@ -510,7 +526,8 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             let before = rows.len();
             rows.retain(|r| {
-                !(r.status == crate::db::models::OUTBOX_STATUS_FAILED && r.created_at < cutoff)
+                !(r.status == crate::db::models::OUTBOX_STATUS_FAILED
+                    && r.failed_at.is_some_and(|failed_at| failed_at < cutoff))
             });
             Ok((before - rows.len()) as u64)
         }
@@ -680,6 +697,13 @@ mod tests {
         async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
             let now = Utc::now();
             let mut rows = self.verification.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(_, expires_at)| *expires_at > now);
+            Ok((before - rows.len()) as u64)
+        }
+        async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+            let now = Utc::now();
+            let mut rows = self.reset.lock().unwrap();
             let before = rows.len();
             rows.retain(|(_, expires_at)| *expires_at > now);
             Ok((before - rows.len()) as u64)
@@ -1558,6 +1582,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_cleanup_failed_uses_failure_age_not_creation_age() {
+        use crate::db::store::OutboxStore as _;
+
+        let now = Utc::now();
+        let mut recent_failure = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        recent_failure.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        recent_failure.created_at = now - ChronoDuration::days(10);
+        recent_failure.failed_at = Some(now - ChronoDuration::days(1));
+        let recent_id = recent_failure.id;
+
+        let mut long_failure = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        long_failure.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        long_failure.created_at = now - ChronoDuration::hours(1);
+        long_failure.failed_at = Some(now - ChronoDuration::days(10));
+        let long_id = long_failure.id;
+
+        let mut null_failure = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        null_failure.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        null_failure.created_at = now - ChronoDuration::days(10);
+        let null_id = null_failure.id;
+
+        let store = FakeOutboxStore::with_rows(vec![recent_failure, long_failure, null_failure]);
+        let deleted = store
+            .cleanup_failed_outbox(Duration::from_secs(7 * 24 * 3600))
+            .await
+            .expect("cleanup failed outbox");
+        assert_eq!(deleted, 1);
+        let remaining: Vec<uuid::Uuid> = store
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert!(remaining.contains(&recent_id));
+        assert!(!remaining.contains(&long_id));
+        assert!(remaining.contains(&null_id));
+    }
+
+    #[tokio::test]
     async fn worker_reaps_expired_sessions_tokens_and_failed_rows() {
         let now = Utc::now();
         let expired_session = uuid::Uuid::new_v4();
@@ -1571,15 +1644,16 @@ mod tests {
         let expired_token = vec![1u8; 32];
         let live_token = vec![2u8; 32];
         let expired_reset = vec![3u8; 32];
+        let live_reset = vec![4u8; 32];
         let tokens = Arc::new(FakeTokenStore {
             verification: std::sync::Mutex::new(vec![
                 (expired_token.clone(), now - ChronoDuration::hours(1)),
                 (live_token.clone(), now + ChronoDuration::hours(1)),
             ]),
-            reset: std::sync::Mutex::new(vec![(
-                expired_reset.clone(),
-                now - ChronoDuration::hours(1),
-            )]),
+            reset: std::sync::Mutex::new(vec![
+                (expired_reset.clone(), now - ChronoDuration::hours(1)),
+                (live_reset.clone(), now + ChronoDuration::hours(1)),
+            ]),
         });
 
         let mut old_failed = fake_msg(
@@ -1588,6 +1662,7 @@ mod tests {
         );
         old_failed.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
         old_failed.created_at = now - ChronoDuration::days(10);
+        old_failed.failed_at = Some(now - ChronoDuration::days(10));
         let old_failed_id = old_failed.id;
         let mut fresh_failed = fake_msg(
             crate::db::models::EMAIL_TYPE_VERIFICATION,
@@ -1634,6 +1709,7 @@ mod tests {
             loop {
                 if !sessions.contains(expired_session)
                     && !tokens.contains_verification(&expired_token)
+                    && !tokens.contains_reset(&expired_reset)
                     && !outbox_contains(old_failed_id)
                 {
                     break;
@@ -1650,8 +1726,12 @@ mod tests {
             "live verification token must survive"
         );
         assert!(
-            tokens.contains_reset(&expired_reset),
-            "reset tokens are out of scope and must survive"
+            !tokens.contains_reset(&expired_reset),
+            "expired reset token must be reaped"
+        );
+        assert!(
+            tokens.contains_reset(&live_reset),
+            "live reset token must survive"
         );
         assert!(
             outbox_contains(fresh_failed_id),
@@ -1693,6 +1773,62 @@ mod tests {
             .await
             .expect("worker stops after shutdown")
             .expect("worker join");
+    }
+
+    #[tokio::test]
+    async fn settle_with_first_deadline_after_reclaim_is_noop() {
+        use crate::db::store::OutboxStore as _;
+
+        let store = FakeOutboxStore::with_rows(vec![fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        )]);
+        let first = store
+            .claim_pending_outbox(1, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let id = first.id;
+        {
+            let mut rows = store.rows.lock().unwrap();
+            rows.iter_mut().find(|r| r.id == id).unwrap().next_retry_at =
+                Utc::now() - ChronoDuration::seconds(1);
+        }
+        let second = store
+            .claim_pending_outbox(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_ne!(first.next_retry_at, second.next_retry_at);
+        store
+            .mark_outbox_sent(id, first.next_retry_at)
+            .await
+            .unwrap();
+        store
+            .record_outbox_retry(
+                id,
+                first.next_retry_at,
+                1,
+                Utc::now() + ChronoDuration::seconds(30),
+                "stale error",
+            )
+            .await
+            .unwrap();
+        store
+            .mark_outbox_failed(id, first.next_retry_at, "stale fatal")
+            .await
+            .unwrap();
+        let row = store.row(id);
+        assert_eq!(row.status, crate::db::models::OUTBOX_STATUS_PROCESSING);
+        assert_eq!(row.next_retry_at, second.next_retry_at);
+        assert_eq!(row.retry_count, 0);
+        assert!(row.error_log.is_none());
+        assert!(row.sent_at.is_none());
+        assert!(row.failed_at.is_none());
     }
 
     #[test]

@@ -379,10 +379,15 @@ async fn test_mysql_outbox_lifecycle() {
         .await
         .expect("claim outbox");
     assert!(claimed.iter().any(|o| o.id == outbox.id));
+    let claimed_deadline = claimed
+        .iter()
+        .find(|o| o.id == outbox.id)
+        .expect("claimed row")
+        .next_retry_at;
 
     store
         .outbox()
-        .mark_outbox_sent(outbox.id)
+        .mark_outbox_sent(outbox.id, claimed_deadline)
         .await
         .expect("mark outbox sent");
 }

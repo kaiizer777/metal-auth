@@ -482,6 +482,13 @@ impl TokenStore for FakeTokens {
         data.verification_tokens.retain(|t| t.expires_at > now);
         Ok((before - data.verification_tokens.len()) as u64)
     }
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        let now = Utc::now();
+        let mut data = lock(&self.0)?;
+        let before = data.reset_tokens.len();
+        data.reset_tokens.retain(|t| t.expires_at > now);
+        Ok((before - data.reset_tokens.len()) as u64)
+    }
 }
 
 // ─── OutboxStore ─────────────────────────────────────────────────────────────
@@ -506,6 +513,7 @@ impl OutboxStore for FakeOutbox {
             next_retry_at: now,
             created_at: now,
             sent_at: None,
+            failed_at: None,
             error_log: None,
         };
         lock(&self.0)?.outbox.push(row.clone());
@@ -538,10 +546,15 @@ impl OutboxStore for FakeOutbox {
         }
         Ok(claimed)
     }
-    async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
+    async fn mark_outbox_sent(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         let mut data = lock(&self.0)?;
         if let Some(row) = data.outbox.iter_mut().find(|r| r.id == id)
             && row.status == OUTBOX_STATUS_PROCESSING
+            && row.next_retry_at == lease_deadline
         {
             row.status = OUTBOX_STATUS_SENT.to_string();
             row.sent_at = Some(Utc::now());
@@ -552,6 +565,7 @@ impl OutboxStore for FakeOutbox {
     async fn record_outbox_retry(
         &self,
         id: Uuid,
+        lease_deadline: DateTime<Utc>,
         retry_count: i32,
         next_retry_at: DateTime<Utc>,
         error_log: &str,
@@ -559,6 +573,7 @@ impl OutboxStore for FakeOutbox {
         let mut data = lock(&self.0)?;
         if let Some(row) = data.outbox.iter_mut().find(|r| r.id == id)
             && row.status == OUTBOX_STATUS_PROCESSING
+            && row.next_retry_at == lease_deadline
         {
             row.status = OUTBOX_STATUS_PENDING.to_string();
             row.retry_count = retry_count;
@@ -567,12 +582,19 @@ impl OutboxStore for FakeOutbox {
         }
         Ok(())
     }
-    async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
+    async fn mark_outbox_failed(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+        error_log: &str,
+    ) -> Result<(), AppError> {
         let mut data = lock(&self.0)?;
         if let Some(row) = data.outbox.iter_mut().find(|r| r.id == id)
             && row.status == OUTBOX_STATUS_PROCESSING
+            && row.next_retry_at == lease_deadline
         {
             row.status = OUTBOX_STATUS_FAILED.to_string();
+            row.failed_at = Some(Utc::now());
             row.error_log = Some(error_log.to_string());
         }
         Ok(())

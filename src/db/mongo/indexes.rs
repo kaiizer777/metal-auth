@@ -171,6 +171,14 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), AppError> {
             )
             .build(),
         IndexModel::builder()
+            .keys(doc! { "status": 1, "failed_at": 1 })
+            .options(
+                IndexOptions::builder()
+                    .name("idx_outbox_status_failed_at".to_string())
+                    .build(),
+            )
+            .build(),
+        IndexModel::builder()
             .keys(doc! { "recipient": 1 })
             .options(
                 IndexOptions::builder()

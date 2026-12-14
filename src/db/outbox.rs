@@ -23,7 +23,7 @@ where
         r#"
         INSERT INTO email_outbox (recipient, email_type, payload, status, retry_count, next_retry_at)
         VALUES ($1, $2, $3, $4, 0, NOW())
-        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         "#,
     )
     .bind(recipient)
@@ -59,7 +59,7 @@ pub async fn claim_pending_outbox(
             LIMIT $3
             FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         "#,
     )
     .bind(OUTBOX_STATUS_PROCESSING)
@@ -134,7 +134,8 @@ where
 
 /// Purges terminally failed outbox messages older than the retention duration.
 ///
-/// Age is measured from `created_at`; no failure timestamp exists.
+/// Age is measured from `failed_at`. Rows with `failed_at IS NULL` (failed
+/// before the column existed) are never removed by this purge.
 /// Only `status = 'failed'` rows are removed.
 pub async fn cleanup_failed_outbox<'e, E>(
     executor: E,
@@ -148,7 +149,7 @@ where
     let result = sqlx::query(
         r#"
         DELETE FROM email_outbox
-        WHERE status = $1 AND created_at < $2
+        WHERE status = $1 AND failed_at < $2
         "#,
     )
     .bind(OUTBOX_STATUS_FAILED)
@@ -163,7 +164,11 @@ where
 ///
 /// Verifies `status = 'processing'` to ensure the worker holds an active claim lease.
 /// Returns `Ok(true)` if updated, `Ok(false)` if claim was lost.
-pub async fn mark_outbox_sent<'e, E>(executor: E, id: Uuid) -> Result<bool, sqlx::Error>
+pub async fn mark_outbox_sent<'e, E>(
+    executor: E,
+    id: Uuid,
+    lease_deadline: DateTime<Utc>,
+) -> Result<bool, sqlx::Error>
 where
     E: Executor<'e, Database = Postgres>,
 {
@@ -171,12 +176,13 @@ where
         r#"
         UPDATE email_outbox
         SET status = $1, sent_at = NOW(), error_log = NULL
-        WHERE id = $2 AND status = $3
+        WHERE id = $2 AND status = $3 AND next_retry_at = $4
         "#,
     )
     .bind(OUTBOX_STATUS_SENT)
     .bind(id)
     .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(lease_deadline)
     .execute(executor)
     .await?;
 
@@ -190,6 +196,7 @@ where
 pub async fn record_outbox_retry<'e, E>(
     executor: E,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     next_retry_at: DateTime<Utc>,
     error_log: &str,
 ) -> Result<bool, sqlx::Error>
@@ -200,7 +207,7 @@ where
         r#"
         UPDATE email_outbox
         SET status = $1, retry_count = retry_count + 1, next_retry_at = $2, error_log = $3
-        WHERE id = $4 AND status = $5
+        WHERE id = $4 AND status = $5 AND next_retry_at = $6
         "#,
     )
     .bind(OUTBOX_STATUS_PENDING)
@@ -208,6 +215,7 @@ where
     .bind(error_log)
     .bind(id)
     .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(lease_deadline)
     .execute(executor)
     .await?;
 
@@ -221,6 +229,7 @@ where
 pub async fn mark_outbox_failed<'e, E>(
     executor: E,
     id: Uuid,
+    lease_deadline: DateTime<Utc>,
     error_log: &str,
 ) -> Result<bool, sqlx::Error>
 where
@@ -229,14 +238,15 @@ where
     let result = sqlx::query(
         r#"
         UPDATE email_outbox
-        SET status = $1, retry_count = retry_count + 1, error_log = $2
-        WHERE id = $3 AND status = $4
+        SET status = $1, retry_count = retry_count + 1, failed_at = clock_timestamp(), error_log = $2
+        WHERE id = $3 AND status = $4 AND next_retry_at = $5
         "#,
     )
     .bind(OUTBOX_STATUS_FAILED)
     .bind(error_log)
     .bind(id)
     .bind(OUTBOX_STATUS_PROCESSING)
+    .bind(lease_deadline)
     .execute(executor)
     .await?;
 
@@ -253,7 +263,7 @@ where
 {
     sqlx::query_as::<Postgres, EmailOutbox>(
         r#"
-        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         FROM email_outbox
         WHERE id = $1
         "#,
@@ -376,6 +386,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_failed_outbox_uses_failure_age_not_creation_age() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+
+        let recent_failure_id = Uuid::new_v4();
+        let long_failure_id = Uuid::new_v4();
+        let null_failure_id = Uuid::new_v4();
+
+        // Created long ago, failed recently: must survive a 7-day purge.
+        sqlx::query(
+            r#"
+            INSERT INTO email_outbox (
+                id, recipient, email_type, payload, status, retry_count,
+                next_retry_at, created_at, failed_at
+            )
+            VALUES (
+                $1, $2, 'verification', '{}'::jsonb, $3, 1,
+                NOW(), NOW() - INTERVAL '10 days', NOW() - INTERVAL '1 day'
+            )
+            "#,
+        )
+        .bind(recent_failure_id)
+        .bind(format!("recent_failure_{}@example.com", recent_failure_id))
+        .bind(OUTBOX_STATUS_FAILED)
+        .execute(&pool)
+        .await
+        .expect("insert recently failed row");
+
+        // Created recently, failed long ago: must be purged.
+        sqlx::query(
+            r#"
+            INSERT INTO email_outbox (
+                id, recipient, email_type, payload, status, retry_count,
+                next_retry_at, created_at, failed_at
+            )
+            VALUES (
+                $1, $2, 'verification', '{}'::jsonb, $3, 1,
+                NOW(), NOW() - INTERVAL '1 hour', NOW() - INTERVAL '10 days'
+            )
+            "#,
+        )
+        .bind(long_failure_id)
+        .bind(format!("long_failure_{}@example.com", long_failure_id))
+        .bind(OUTBOX_STATUS_FAILED)
+        .execute(&pool)
+        .await
+        .expect("insert long-failed row");
+
+        // Failed before `failed_at` existed: NULL must survive.
+        sqlx::query(
+            r#"
+            INSERT INTO email_outbox (
+                id, recipient, email_type, payload, status, retry_count,
+                next_retry_at, created_at, failed_at
+            )
+            VALUES (
+                $1, $2, 'verification', '{}'::jsonb, $3, 1,
+                NOW(), NOW() - INTERVAL '10 days', NULL
+            )
+            "#,
+        )
+        .bind(null_failure_id)
+        .bind(format!("null_failure_{}@example.com", null_failure_id))
+        .bind(OUTBOX_STATUS_FAILED)
+        .execute(&pool)
+        .await
+        .expect("insert NULL failed_at row");
+
+        let deleted = cleanup_failed_outbox(&pool, Duration::from_secs(7 * 24 * 3600))
+            .await
+            .expect("cleanup failed outbox");
+        assert!(deleted >= 1);
+
+        let recent = get_outbox_by_id(&pool, recent_failure_id)
+            .await
+            .expect("fetch recent-failure row");
+        assert!(recent.is_some(), "recently failed row must survive");
+
+        let long = get_outbox_by_id(&pool, long_failure_id)
+            .await
+            .expect("fetch long-failure row");
+        assert!(long.is_none(), "long-failed row must be purged");
+
+        let null_failed = get_outbox_by_id(&pool, null_failure_id)
+            .await
+            .expect("fetch NULL-failed_at row");
+        assert!(null_failed.is_some(), "NULL failed_at row must survive");
+
+        let _ = sqlx::query("DELETE FROM email_outbox WHERE id IN ($1, $2)")
+            .bind(recent_failure_id)
+            .bind(null_failure_id)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mark_outbox_failed_stamps_settlement_time_in_held_transaction() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+
+        let recipient = format!("held_tx_{}@example.com", Uuid::new_v4());
+        let row = insert_outbox(&pool, &recipient, "verification", json!({}))
+            .await
+            .expect("insert outbox");
+        let claimed = claim_pending_outbox(&pool, 50, Duration::from_secs(60))
+            .await
+            .expect("claim outbox");
+        let claimed_deadline = claimed
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .next_retry_at;
+
+        let mut tx = pool.begin().await.expect("begin tx");
+        // Hold the tx open: NOW() would stamp tx start, not settlement.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let settled_before = Utc::now();
+        let updated = mark_outbox_failed(&mut *tx, row.id, claimed_deadline, "held tx failure")
+            .await
+            .expect("mark failed in tx");
+        let settled_after = Utc::now();
+        tx.commit().await.expect("commit tx");
+        assert!(updated);
+
+        let after = get_outbox_by_id(&pool, row.id)
+            .await
+            .expect("fetch row")
+            .expect("row exists");
+        let failed_at = after.failed_at.expect("failed_at stamped");
+        let slack = ChronoDuration::milliseconds(500);
+        assert!(
+            failed_at >= settled_before - slack && failed_at <= settled_after + slack,
+            "failed_at {failed_at} outside settlement window {settled_before}..{settled_after}"
+        );
+
+        let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
+            .bind(row.id)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
     async fn mark_outbox_sent_enforces_processing_status_claim() {
         let _guard = crate::db::DB_TEST_LOCK.lock().await;
         let Some(pool) = test_pool().await else {
@@ -388,7 +544,7 @@ mod tests {
             .expect("insert outbox");
 
         // Status is pending: mark_outbox_sent must return false
-        let updated = mark_outbox_sent(&pool, row.id)
+        let updated = mark_outbox_sent(&pool, row.id, row.next_retry_at)
             .await
             .expect("mark outbox sent on pending");
         assert!(!updated);
@@ -404,9 +560,14 @@ mod tests {
             .await
             .expect("claim outbox");
         assert!(claimed.iter().any(|r| r.id == row.id));
+        let claimed_deadline = claimed
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .next_retry_at;
 
         // Now status is processing: mark_outbox_sent must return true
-        let updated_processing = mark_outbox_sent(&pool, row.id)
+        let updated_processing = mark_outbox_sent(&pool, row.id, claimed_deadline)
             .await
             .expect("mark outbox sent on processing");
         assert!(updated_processing);
@@ -419,12 +580,72 @@ mod tests {
         assert!(row_after_sent.sent_at.is_some());
 
         // Second call when already sent: must return false (CAS lease ownership)
-        let second_update = mark_outbox_sent(&pool, row.id)
+        let second_update = mark_outbox_sent(&pool, row.id, claimed_deadline)
             .await
             .expect("mark outbox sent on already sent");
         assert!(!second_update);
 
         // Cleanup
+        let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
+            .bind(row.id)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn settle_with_wrong_lease_deadline_is_noop() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+
+        let recipient = format!("cas_wrong_{}@example.com", Uuid::new_v4());
+        let row = insert_outbox(&pool, &recipient, "verification", json!({}))
+            .await
+            .expect("insert outbox");
+        let claimed = claim_pending_outbox(&pool, 50, Duration::from_secs(60))
+            .await
+            .expect("claim outbox");
+        let claimed_deadline = claimed
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .next_retry_at;
+        let wrong_deadline = claimed_deadline + ChronoDuration::seconds(60);
+
+        assert!(
+            !mark_outbox_sent(&pool, row.id, wrong_deadline)
+                .await
+                .expect("mark sent wrong deadline")
+        );
+        assert!(
+            !record_outbox_retry(
+                &pool,
+                row.id,
+                wrong_deadline,
+                Utc::now() + ChronoDuration::seconds(30),
+                "stale error",
+            )
+            .await
+            .expect("record retry wrong deadline")
+        );
+        assert!(
+            !mark_outbox_failed(&pool, row.id, wrong_deadline, "stale fatal")
+                .await
+                .expect("mark failed wrong deadline")
+        );
+
+        let after = get_outbox_by_id(&pool, row.id)
+            .await
+            .expect("get outbox")
+            .expect("row exists");
+        assert_eq!(after.status, OUTBOX_STATUS_PROCESSING);
+        assert_eq!(after.next_retry_at, claimed_deadline);
+        assert_eq!(after.retry_count, 0);
+        assert!(after.error_log.is_none());
+        assert!(after.sent_at.is_none());
+        assert!(after.failed_at.is_none());
+
         let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")
             .bind(row.id)
             .execute(&pool)
@@ -445,13 +666,13 @@ mod tests {
 
         // Pending status: retry returns false
         let next_retry = Utc::now() + ChronoDuration::seconds(30);
-        let retry_res = record_outbox_retry(&pool, row.id, next_retry, "err")
+        let retry_res = record_outbox_retry(&pool, row.id, row.next_retry_at, next_retry, "err")
             .await
             .expect("record retry");
         assert!(!retry_res);
 
         // Pending status: failed returns false
-        let failed_res = mark_outbox_failed(&pool, row.id, "err")
+        let failed_res = mark_outbox_failed(&pool, row.id, row.next_retry_at, "err")
             .await
             .expect("mark failed");
         assert!(!failed_res);
@@ -461,11 +682,22 @@ mod tests {
             .await
             .expect("claim outbox");
         assert!(claimed.iter().any(|r| r.id == row.id));
+        let claimed_deadline = claimed
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .next_retry_at;
 
         // Processing status: record_outbox_retry returns true
-        let retry_ok = record_outbox_retry(&pool, row.id, next_retry, "transient error")
-            .await
-            .expect("record retry processing");
+        let retry_ok = record_outbox_retry(
+            &pool,
+            row.id,
+            claimed_deadline,
+            next_retry,
+            "transient error",
+        )
+        .await
+        .expect("record retry processing");
         assert!(retry_ok);
 
         let row_retried = get_outbox_by_id(&pool, row.id)
@@ -489,9 +721,14 @@ mod tests {
             .await
             .expect("claim outbox again");
         assert!(claimed_again.iter().any(|r| r.id == row.id));
+        let claimed_deadline = claimed_again
+            .iter()
+            .find(|r| r.id == row.id)
+            .expect("claimed row")
+            .next_retry_at;
 
         // Now processing: mark_outbox_failed returns true
-        let failed_ok = mark_outbox_failed(&pool, row.id, "fatal error")
+        let failed_ok = mark_outbox_failed(&pool, row.id, claimed_deadline, "fatal error")
             .await
             .expect("mark failed processing");
         assert!(failed_ok);
@@ -502,6 +739,7 @@ mod tests {
             .expect("row exists");
         assert_eq!(row_failed.status, OUTBOX_STATUS_FAILED);
         assert_eq!(row_failed.retry_count, 2);
+        assert!(row_failed.failed_at.is_some());
 
         // Cleanup
         let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")

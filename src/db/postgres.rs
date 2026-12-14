@@ -209,6 +209,10 @@ impl TokenStore for PostgresStore {
     async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
         auth::delete_expired_verification_tokens(&self.pool).await
     }
+
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        auth::delete_expired_password_reset_tokens(&self.pool).await
+    }
 }
 
 #[async_trait]
@@ -230,22 +234,40 @@ impl OutboxStore for PostgresStore {
         outbox::claim_pending_outbox(&self.pool, batch_size, lock_duration).await
     }
 
-    async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
-        outbox::mark_outbox_sent(&self.pool, id).await
+    async fn mark_outbox_sent(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        outbox::mark_outbox_sent(&self.pool, id, lease_deadline).await
     }
 
     async fn record_outbox_retry(
         &self,
         id: Uuid,
+        lease_deadline: DateTime<Utc>,
         retry_count: i32,
         next_retry_at: DateTime<Utc>,
         error_log: &str,
     ) -> Result<(), AppError> {
-        outbox::record_outbox_retry(&self.pool, id, retry_count, next_retry_at, error_log).await
+        outbox::record_outbox_retry(
+            &self.pool,
+            id,
+            lease_deadline,
+            retry_count,
+            next_retry_at,
+            error_log,
+        )
+        .await
     }
 
-    async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
-        outbox::mark_outbox_failed(&self.pool, id, error_log).await
+    async fn mark_outbox_failed(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+        error_log: &str,
+    ) -> Result<(), AppError> {
+        outbox::mark_outbox_failed(&self.pool, id, lease_deadline, error_log).await
     }
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {
@@ -752,6 +774,12 @@ impl TokenStore for PostgresTx {
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::delete_expired_verification_tokens(&mut **tx).await
     }
+
+    async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::delete_expired_password_reset_tokens(&mut **tx).await
+    }
 }
 
 #[async_trait]
@@ -778,28 +806,46 @@ impl OutboxStore for PostgresTx {
         )))
     }
 
-    async fn mark_outbox_sent(&self, id: Uuid) -> Result<(), AppError> {
+    async fn mark_outbox_sent(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
-        outbox::mark_outbox_sent(&mut **tx, id).await
+        outbox::mark_outbox_sent(&mut **tx, id, lease_deadline).await
     }
 
     async fn record_outbox_retry(
         &self,
         id: Uuid,
+        lease_deadline: DateTime<Utc>,
         retry_count: i32,
         next_retry_at: DateTime<Utc>,
         error_log: &str,
     ) -> Result<(), AppError> {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
-        outbox::record_outbox_retry(&mut **tx, id, retry_count, next_retry_at, error_log).await
+        outbox::record_outbox_retry(
+            &mut **tx,
+            id,
+            lease_deadline,
+            retry_count,
+            next_retry_at,
+            error_log,
+        )
+        .await
     }
 
-    async fn mark_outbox_failed(&self, id: Uuid, error_log: &str) -> Result<(), AppError> {
+    async fn mark_outbox_failed(
+        &self,
+        id: Uuid,
+        lease_deadline: DateTime<Utc>,
+        error_log: &str,
+    ) -> Result<(), AppError> {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
-        outbox::mark_outbox_failed(&mut **tx, id, error_log).await
+        outbox::mark_outbox_failed(&mut **tx, id, lease_deadline, error_log).await
     }
 
     async fn cleanup_sent_outbox(&self, retention_duration: Duration) -> Result<u64, AppError> {

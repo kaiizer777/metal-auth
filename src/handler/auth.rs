@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{Extension, State, rejection::JsonRejection},
     handler::Handler,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -651,14 +651,18 @@ async fn issue_session_after_gate(
 
 /// POST /auth/logout
 ///
-/// Revokes the session server-side through the auth service and clears the
-/// session cookie. Unauthenticated requests stay 204 with no `Set-Cookie`.
+/// Revokes the session server-side through the auth service. Both cookies
+/// are cleared only when CSRF middleware propagated the validated session
+/// matching the presented session cookie; dead-session, bearer-only, and
+/// bare-mount logouts revoke idempotently and stay 204 with no `Set-Cookie`.
 ///
 /// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
-/// no CSRF middleware, so a cross-site POST can force a logout. The hardened
-/// mount wraps it in `csrf_middleware`; prefer that mount.
+/// no CSRF middleware, so a cross-site POST can force a logout (revocation
+/// only — it cannot clear cookies). The hardened mount wraps it in
+/// `csrf_middleware`; prefer that mount.
 pub async fn logout(
     State(state): State<AuthHandlerState>,
+    bound_session: Option<Extension<Session>>,
     headers: HeaderMap,
     peer: PeerAddr,
 ) -> Response {
@@ -680,8 +684,15 @@ pub async fn logout(
         .as_ref()
         .map_or("sid", |c| c.session.cookie_name.as_str());
 
-    let raw_id_opt =
-        read_session_cookie(&headers, cookie_name).or_else(|| read_bearer_token(&headers));
+    let cookie_raw_id = read_session_cookie(&headers, cookie_name);
+    // Revocation below is unconditional on a presented credential; clearing
+    // additionally requires the middleware-propagated session to match it.
+    let clears_cookies = bound_session.as_ref().is_some_and(|Extension(session)| {
+        cookie_raw_id
+            .as_deref()
+            .is_some_and(|raw| session.token_hash == SessionService::hash_raw_id(raw))
+    });
+    let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&headers));
 
     let Some(ref raw_id) = raw_id_opt else {
         // Unauthenticated logout: return 204 without revoking credentials or clearing cookies.
@@ -696,6 +707,9 @@ pub async fn logout(
     }
 
     let mut response = StatusCode::NO_CONTENT.into_response();
+    if !clears_cookies {
+        return response;
+    }
     if let Some(ref cfg) = state.config {
         let clear_cookie = match clear_session_cookie(cfg.as_ref()) {
             Ok(hv) => hv,
@@ -1129,7 +1143,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn logout_handler_returns_no_content() {
         let state = create_test_state();
-        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
+        let resp = logout(State(state), None, HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
@@ -1145,7 +1159,7 @@ mod tests {
             axum::http::HeaderValue::from_static("Bearer test-token"),
         );
 
-        let resp = logout(State(state), headers, PeerAddr(None)).await;
+        let resp = logout(State(state), None, headers, PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -1519,9 +1533,28 @@ mod tests {
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
+        let raw_id = "mock_session_id";
+        let now = chrono::Utc::now();
+        let session = Session {
+            id: uuid::Uuid::new_v4(),
+            user_id: uuid::Uuid::new_v4(),
+            token_hash: SessionService::hash_raw_id(raw_id),
+            created_at: now,
+            last_active_at: now,
+            absolute_expires_at: now,
+            session_type: "cookie".to_string(),
+            csrf_token: None,
+        };
+
         let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, "sid=mock_session_id".parse().unwrap());
-        let resp = logout(State(state), headers, PeerAddr(None)).await;
+        headers.insert(header::COOKIE, format!("sid={raw_id}").parse().unwrap());
+        let resp = logout(
+            State(state),
+            Some(Extension(session)),
+            headers,
+            PeerAddr(None),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
         let cookies: Vec<_> = resp
@@ -1546,12 +1579,29 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn logout_with_dead_session_cookie_does_not_clear_cookies() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool);
+        state.config = Some(Arc::new(Config::default()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "sid=mock_session_id".parse().unwrap());
+        let resp = logout(State(state), None, headers, PeerAddr(None)).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unauthenticated_does_not_clear_cookies() {
         let mut state = create_test_state();
         let config = Config::default();
         state.config = Some(Arc::new(config));
 
-        let resp = logout(State(state), HeaderMap::new(), PeerAddr(None)).await;
+        let resp = logout(State(state), None, HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!resp.headers().contains_key(header::SET_COOKIE));
     }

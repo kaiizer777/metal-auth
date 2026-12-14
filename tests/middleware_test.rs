@@ -600,6 +600,120 @@ async fn test_logout_with_session_cookie_requires_csrf() {
 }
 
 #[tokio::test]
+async fn test_logout_with_missing_session_cookie_does_not_clear_cookies() {
+    let Some((pool, state)) = setup_live_db().await else {
+        panic!("DATABASE_URL must be set: DB-backed tests require a live database")
+    };
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrate test DB");
+
+    let app = metal_auth::handler::create_router(state.clone()).expect("create_router");
+    let missing_raw = format!("missing-session-{}", Uuid::new_v4().simple());
+    let cookie_name = state.config.session.cookie_name.clone();
+
+    for with_pair in [false, true] {
+        let mut cookie = format!("{cookie_name}={missing_raw}");
+        let mut builder = Request::builder().method(Method::POST).uri("/auth/logout");
+        if with_pair {
+            cookie.push_str(&format!("; csrf_token={BOUND_CSRF_TOKEN}"));
+            builder = builder.header("x-csrf-token", BOUND_CSRF_TOKEN);
+        }
+        let req = builder
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "with_pair={with_pair}"
+        );
+        assert_eq!(
+            resp.headers().get_all(header::SET_COOKIE).iter().count(),
+            0,
+            "dead-session logout must not clear cookies, with_pair={with_pair}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_logout_with_expired_session_cookie_does_not_clear_cookies() {
+    let Some((pool, state)) = setup_live_db().await else {
+        panic!("DATABASE_URL must be set: DB-backed tests require a live database")
+    };
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrate test DB");
+
+    let user_id = Uuid::new_v4();
+    let email = format!("mw_logout_expired_{}@example.com", user_id);
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, true)",
+    )
+    .bind(user_id)
+    .bind(&email)
+    .bind("test_placeholder_hash")
+    .execute(&pool)
+    .await
+    .expect("insert test user");
+
+    let raw_session = format!("raw-{}", Uuid::new_v4().simple());
+    let token_hash = metal_auth::SessionService::hash_raw_id(&raw_session);
+    sqlx::query(
+        "INSERT INTO sessions \
+         (id, user_id, token_hash, session_type, csrf_token, \
+          created_at, last_active_at, absolute_expires_at) \
+         VALUES ($1, $2, $3, 'cookie', $4, \
+                 NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours', \
+                 NOW() - INTERVAL '1 hour')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(&token_hash)
+    .bind(BOUND_CSRF_TOKEN)
+    .execute(&pool)
+    .await
+    .expect("insert expired session");
+
+    let app = metal_auth::handler::create_router(state.clone()).expect("create_router");
+    let cookie_name = state.config.session.cookie_name.clone();
+
+    for with_pair in [false, true] {
+        let mut cookie = format!("{cookie_name}={raw_session}");
+        let mut builder = Request::builder().method(Method::POST).uri("/auth/logout");
+        if with_pair {
+            cookie.push_str(&format!("; csrf_token={BOUND_CSRF_TOKEN}"));
+            builder = builder.header("x-csrf-token", BOUND_CSRF_TOKEN);
+        }
+        let req = builder
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "with_pair={with_pair}"
+        );
+        assert_eq!(
+            resp.headers().get_all(header::SET_COOKIE).iter().count(),
+            0,
+            "expired-session logout must not clear cookies, with_pair={with_pair}"
+        );
+    }
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
 async fn test_cors_preflight_allows_csrf_token_header() {
     let state = dummy_app_state();
     let app = metal_auth::handler::create_router(state).expect("create_router");

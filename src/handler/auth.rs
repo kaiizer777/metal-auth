@@ -241,14 +241,37 @@ pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError
 
 // ─── Error mapping helpers ────────────────────────────────────────────────────
 
-/// Map a JSON extraction failure to a `VALIDATION_ERROR` 400.
+/// Map a JSON extraction failure to a `VALIDATION_ERROR` response.
+///
+/// A payload-too-large rejection keeps its 413 status (still
+/// `VALIDATION_ERROR`, message `"Request body too large"`); every other
+/// rejection is a 400. Only the rejection class and numeric status are
+/// logged — the rejection message can echo submitted values.
 pub(crate) fn json_rejection_response(rejection: JsonRejection) -> Response {
-    tracing::debug!(error = %rejection, "JSON parse/validation error");
+    let status = rejection.status();
+    let class = match &rejection {
+        JsonRejection::JsonDataError(_) => "JsonDataError",
+        JsonRejection::JsonSyntaxError(_) => "JsonSyntaxError",
+        JsonRejection::MissingJsonContentType(_) => "MissingJsonContentType",
+        JsonRejection::BytesRejection(_) => "BytesRejection",
+        _ => "JsonRejection",
+    };
+    tracing::debug!(
+        rejection_class = class,
+        status = status.as_u16(),
+        "JSON parse/validation error"
+    );
+
+    let (status, message) = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        (status, "Request body too large")
+    } else {
+        (StatusCode::BAD_REQUEST, "Invalid request body")
+    };
     let payload = ErrorResponse {
         code: ErrorCode::ValidationError,
-        message: "Invalid request body".to_string(),
+        message: message.to_string(),
     };
-    (StatusCode::BAD_REQUEST, Json(payload)).into_response()
+    (status, Json(payload)).into_response()
 }
 
 /// Map `AppError` to HTTP response following spec wire codes.
@@ -2022,5 +2045,112 @@ mod tests {
             .bind(expired_id)
             .execute(&pool)
             .await;
+    }
+
+    #[cfg(feature = "postgres")]
+    fn login_rejection_router() -> Router {
+        Router::new()
+            .route(
+                "/login",
+                axum::routing::post(login).layer(axum::extract::DefaultBodyLimit::max(64)),
+            )
+            .with_state(create_test_state())
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn oversized_login_body_returns_413() {
+        use tower::ServiceExt;
+
+        let oversized = format!("{{\"email\":\"{}\",\"password\":\"x\"}}", "a".repeat(200));
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/login")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(oversized))
+            .unwrap();
+
+        let resp = login_rejection_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(err.message, "Request body too large");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn numeric_login_body_returns_400_without_logging_value() {
+        use std::sync::{Arc, Mutex};
+
+        use tower::ServiceExt;
+
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Sink::default();
+        let make_subscriber = {
+            let sink = sink.clone();
+            move || {
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer({
+                        let sink = sink.clone();
+                        move || sink.clone()
+                    })
+                    .finish()
+            }
+        };
+        // A global default must exist before callsite interest is rebuilt, or
+        // callsites cache as disabled process-wide; the thread-local guard below
+        // is what captures this test's events.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/login")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                "{\"email\":123456,\"password\":123456}",
+            ))
+            .unwrap();
+
+        let _guard = tracing::subscriber::set_default(make_subscriber());
+        tracing::callsite::rebuild_interest_cache();
+
+        let resp = login_rejection_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(err.message, "Invalid request body");
+
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("JsonDataError"),
+            "missing class label: {logged}"
+        );
+        assert!(
+            !logged.contains("123456"),
+            "submitted value leaked: {logged}"
+        );
     }
 }

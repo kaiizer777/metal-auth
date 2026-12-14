@@ -1,6 +1,6 @@
 //! Static parity between the PostgreSQL and MySQL migration trees: every migration file is
-//! compiled in, parsed into one schema model, and compared. Neither tree may hold an object the
-//! other lacks; no database is required.
+//! discovered on disk at runtime, parsed into one schema model, and compared. Neither tree may
+//! hold an object the other lacks; no database is required.
 //!
 //! Declared representation boundaries, mapped rather than asserted equal: `UUID ≡ BINARY(16)`,
 //! `TIMESTAMPTZ ≡ DATETIME(6)`, `BYTEA ≡ VARBINARY(n)`, `JSONB ≡ JSON`, server-minted PostgreSQL
@@ -12,34 +12,47 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::LazyLock;
 
-macro_rules! tree {
-    ($dir:literal, $($file:literal),+ $(,)?) => {
-        [$(($file, include_str!(concat!("../migrations/", $dir, $file)))),+]
-    };
+static PG_FILES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| discover_migrations(""));
+static MYSQL_FILES: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| discover_migrations("mysql"));
+
+fn discover_migrations(subdir: &str) -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations")
+        .join(subdir);
+    let entries = std::fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("cannot read migration dir `{}`: {error}", dir.display()));
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| {
+            panic!("cannot read migration dir `{}`: {error}", dir.display())
+        });
+        let path = entry.path();
+        let is_sql = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"));
+        if is_sql && path.is_file() {
+            paths.push(path);
+        }
+    }
+    paths.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read migration `{name}`: {error}"));
+            (name, text)
+        })
+        .collect()
 }
-
-const PG_FILES: [(&str, &str); 8] = tree!(
-    "",
-    "20240101000000_create_users.sql",
-    "20240101000001_create_sessions.sql",
-    "20240101000002_create_verification_tokens.sql",
-    "20240101000003_create_password_reset_tokens.sql",
-    "20240101000005_create_email_outbox.sql",
-    "20240101000007_create_oauth_accounts.sql",
-    "20240101000008_create_totp.sql",
-    "20240101000009_create_shared_state.sql",
-);
-
-const MYSQL_FILES: [(&str, &str); 7] = tree!(
-    "mysql/",
-    "20240101000000_create_users.sql",
-    "20240101000001_create_sessions.sql",
-    "20240101000002_create_tokens.sql",
-    "20240101000003_create_email_outbox.sql",
-    "20240101000004_create_oauth_accounts.sql",
-    "20240101000005_create_totp.sql",
-    "20240101000006_create_shared_state.sql",
-);
 
 const DECLARED_TABLES: &str =
     "users sessions verification_tokens password_reset_tokens email_outbox
@@ -94,19 +107,26 @@ impl Index {
 }
 
 static TREES: LazyLock<(Schema, Schema)> = LazyLock::new(|| {
+    let pg_sources: Vec<&str> = PG_FILES.iter().map(|(_, text)| text.as_str()).collect();
+    let my_sources: Vec<&str> = MYSQL_FILES.iter().map(|(_, text)| text.as_str()).collect();
     (
-        parse(Dialect::Postgres, &PG_FILES),
-        parse(Dialect::MySql, &MYSQL_FILES),
+        parse(Dialect::Postgres, &pg_sources),
+        parse(Dialect::MySql, &my_sources),
     )
 });
 
 // ── Parser ───────────────────────────────────────────────────────────────────
 
-fn parse(dialect: Dialect, files: &[(&str, &str)]) -> Schema {
+fn parse(dialect: Dialect, files: &[impl AsRef<str>]) -> Schema {
     let mut schema = Schema::default();
-    for (_, source) in files {
+    for source in files {
+        let source = source.as_ref();
         for statement in split(&strip_comments(source), |c| c == ';') {
             let tokens = tokenize(statement);
+            if word(tokens.first().copied(), "alter") {
+                parse_alter(dialect, statement, &mut schema);
+                continue;
+            }
             if !word(tokens.first().copied(), "create") {
                 continue;
             }
@@ -119,6 +139,56 @@ fn parse(dialect: Dialect, files: &[(&str, &str)]) -> Schema {
         }
     }
     schema
+}
+
+fn parse_alter(dialect: Dialect, statement: &str, schema: &mut Schema) {
+    let clauses = split(statement, |c| c == ',');
+    let mut table = String::new();
+    for (index, clause) in clauses.iter().enumerate() {
+        let tokens = tokenize(clause);
+        let mut at = if index == 0 {
+            if !word(tokens.get(1).copied(), "table") {
+                panic!("unsupported ALTER statement: `{statement}`");
+            }
+            table = tokens[2].trim_matches('`').to_ascii_lowercase();
+            3
+        } else {
+            0
+        };
+        if !word(tokens.get(at).copied(), "add") {
+            panic!("unsupported ALTER clause in `{statement}`");
+        }
+        at += 1;
+        match tokens[at].to_ascii_uppercase().as_str() {
+            "COLUMN" => {
+                let column_tokens = &tokens[at + 1..];
+                append_column(dialect, column_tokens, &table, schema);
+            }
+            "INDEX" | "KEY" => {
+                let name = tokens[at + 1];
+                let columns = tokens[at + 2];
+                register_index(schema, name, &table, columns, false);
+            }
+            _ => {
+                let column_tokens = &tokens[at..];
+                append_column(dialect, column_tokens, &table, schema);
+            }
+        }
+    }
+}
+
+fn append_column(dialect: Dialect, tokens: &[&str], table: &str, schema: &mut Schema) {
+    let (column, _) = parse_column(dialect, tokens, table, schema);
+    let parsed = schema
+        .tables
+        .get_mut(table)
+        .unwrap_or_else(|| panic!("ALTER TABLE `{table}` targets a missing table"));
+    assert!(
+        !parsed.columns.iter().any(|c| c.name == column.name),
+        "duplicate column `{table}.{}`",
+        column.name
+    );
+    parsed.columns.push(column);
 }
 
 fn parse_table(dialect: Dialect, tokens: &[&str], schema: &mut Schema) {
@@ -615,7 +685,7 @@ fn email_uniqueness_is_case_insensitive_and_accent_sensitive() {
         "mysql email collation must compare bytes, not UCA weights"
     );
 
-    for (name, text) in MYSQL_FILES {
+    for (name, text) in &*MYSQL_FILES {
         let folded = text.contains("utf8mb4_0900_ai_ci") || text.contains("utf8mb4_0900_as_cs");
         assert!(
             !folded,
@@ -648,7 +718,7 @@ fn token_hash_length_checks_are_mirrored() {
     for (table, constraint, column) in expected {
         let declaration = format!("CONSTRAINT {constraint} CHECK (OCTET_LENGTH({column}) = 32)")
             .to_ascii_uppercase();
-        for (tree, files) in [("postgres", &PG_FILES[..]), ("mysql", &MYSQL_FILES[..])] {
+        for (tree, files) in [("postgres", &*PG_FILES), ("mysql", &*MYSQL_FILES)] {
             let present = files
                 .iter()
                 .any(|(_, text)| text.to_ascii_uppercase().contains(&declaration));
@@ -668,11 +738,11 @@ fn session_token_hash_is_varchar_64_on_both_engines() {
 
 #[test]
 fn every_table_and_index_is_guarded() {
-    for (name, text) in PG_FILES {
+    for (name, text) in &*PG_FILES {
         assert_eq!(unguarded_tables(text), 0, "{name}: unguarded CREATE TABLE");
         assert_eq!(unguarded_indexes(text), 0, "{name}: unguarded index");
     }
-    for (name, text) in MYSQL_FILES {
+    for (name, text) in &*MYSQL_FILES {
         let standalone = count(text, "CREATE INDEX") + count(text, "CREATE UNIQUE INDEX");
         assert_eq!(standalone, 0, "{name}: indexes belong in the table body");
         assert_eq!(unguarded_tables(text), 0, "{name}: unguarded CREATE TABLE");
@@ -694,7 +764,7 @@ fn count(haystack: &str, needle: &str) -> usize {
 
 #[test]
 fn no_migration_carries_a_rollback_script() {
-    for (name, text) in PG_FILES.into_iter().chain(MYSQL_FILES) {
+    for (name, text) in PG_FILES.iter().chain(MYSQL_FILES.iter()) {
         let upper = text.to_ascii_uppercase();
         let rollback = upper.contains("DOWN MIGRATION") || upper.contains("ROLLBACK");
         assert!(!rollback, "{name}: migrations are forward-only");
@@ -723,8 +793,8 @@ fn comparator_rejects_an_index_that_exists_in_one_tree_only() {
         CREATE INDEX IF NOT EXISTS idx_postgres_only ON t (id);";
     let mysql_sql =
         "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY, KEY idx_shared (id))";
-    let postgres = parse(Dialect::Postgres, &[("postgres", postgres_sql)]);
-    let mysql = parse(Dialect::MySql, &[("mysql", mysql_sql)]);
+    let postgres = parse(Dialect::Postgres, &[postgres_sql]);
+    let mysql = parse(Dialect::MySql, &[mysql_sql]);
     let problems = compare(&postgres, &mysql);
     let named = problems.iter().any(|p| p.contains("idx_postgres_only"));
     assert!(named, "one-sided index must fail loudly: {problems:?}");
@@ -737,8 +807,8 @@ fn comparator_rejects_a_different_on_delete_action() {
     let mysql_sql = "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS c (id BINARY(16) NOT NULL PRIMARY KEY,
             CONSTRAINT fk_c FOREIGN KEY (t_id) REFERENCES t(id) ON DELETE SET DEFAULT)";
-    let postgres = parse(Dialect::Postgres, &[("postgres", postgres_sql)]);
-    let mysql = parse(Dialect::MySql, &[("mysql", mysql_sql)]);
+    let postgres = parse(Dialect::Postgres, &[postgres_sql]);
+    let mysql = parse(Dialect::MySql, &[mysql_sql]);
     let problems = compare(&postgres, &mysql);
     let set_null = problems.iter().any(|p| p.contains("ON DELETE SET NULL"));
     let set_default = problems.iter().any(|p| p.contains("ON DELETE SET DEFAULT"));
@@ -755,10 +825,91 @@ fn comparator_rejects_two_indexes_with_the_same_shape() {
                    CONSTRAINT uq_t_id UNIQUE (id)
                );
                CREATE INDEX IF NOT EXISTS idx_t_id ON t (id);";
-    let duplicates = duplicate_shapes(&parse(Dialect::Postgres, &[("postgres", sql)]));
+    let duplicates = duplicate_shapes(&parse(Dialect::Postgres, &[sql]));
     assert_eq!(
         duplicates.len(),
         1,
         "duplicate index shapes: {duplicates:?}"
     );
+}
+
+#[test]
+fn discovery_matches_directory_listing() {
+    for (subdir, files) in [("", &*PG_FILES), ("mysql", &*MYSQL_FILES)] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(subdir);
+        let mut listed = Vec::new();
+        let entries = std::fs::read_dir(&dir).expect("migration dir");
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            let is_sql = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"));
+            if is_sql && path.is_file() {
+                listed.push(
+                    path.file_name()
+                        .expect("file name")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        listed.sort();
+        let discovered: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(discovered, listed, "discovery for `{subdir}`");
+    }
+}
+
+#[test]
+fn comparator_names_a_postgres_only_alter_column_and_index() {
+    let postgres_sql = "CREATE TABLE IF NOT EXISTS t (id UUID PRIMARY KEY);
+        ALTER TABLE t ADD COLUMN extra TEXT;
+        CREATE INDEX IF NOT EXISTS idx_extra ON t (extra);";
+    let mysql_sql = "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY)";
+    let postgres = parse(Dialect::Postgres, &[postgres_sql]);
+    let mysql = parse(Dialect::MySql, &[mysql_sql]);
+    let problems = compare(&postgres, &mysql);
+    let column_named = problems.iter().any(|p| p.contains("extra"));
+    let index_named = problems.iter().any(|p| p.contains("idx_extra"));
+    assert!(
+        column_named && index_named,
+        "one-sided ALTER column and index must be named: {problems:?}"
+    );
+}
+
+#[test]
+fn comparator_names_a_mysql_only_alter_column_and_index() {
+    let postgres_sql = "CREATE TABLE IF NOT EXISTS t (id UUID PRIMARY KEY);";
+    let mysql_sql = "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY);
+         ALTER TABLE t ADD COLUMN extra TEXT, ADD INDEX idx_extra (extra);";
+    let postgres = parse(Dialect::Postgres, &[postgres_sql]);
+    let mysql = parse(Dialect::MySql, &[mysql_sql]);
+    let problems = compare(&postgres, &mysql);
+    let column_named = problems.iter().any(|p| p.contains("extra"));
+    let index_named = problems.iter().any(|p| p.contains("idx_extra"));
+    assert!(
+        column_named && index_named,
+        "one-sided ALTER column and index must be named: {problems:?}"
+    );
+}
+
+#[test]
+fn alter_add_column_matches_across_dialect_shapes() {
+    let postgres_sql = "CREATE TABLE IF NOT EXISTS t (id UUID PRIMARY KEY);
+        ALTER TABLE t ADD COLUMN extra TEXT;
+        CREATE INDEX IF NOT EXISTS idx_extra ON t (extra);";
+    let mysql_sql = "CREATE TABLE IF NOT EXISTS t (id BINARY(16) NOT NULL PRIMARY KEY);
+         ALTER TABLE t ADD COLUMN extra TEXT, ADD INDEX idx_extra (extra);";
+    let postgres = parse(Dialect::Postgres, &[postgres_sql]);
+    let mysql = parse(Dialect::MySql, &[mysql_sql]);
+    let problems = compare(&postgres, &mysql);
+    assert!(problems.is_empty(), "ALTER shapes must agree: {problems:?}");
+}
+
+#[test]
+#[should_panic(expected = "missing table")]
+fn alter_on_a_missing_table_panics() {
+    let sql = "ALTER TABLE ghost ADD COLUMN extra TEXT;";
+    parse(Dialect::Postgres, &[sql]);
 }

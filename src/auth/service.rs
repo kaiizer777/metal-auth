@@ -140,6 +140,7 @@ impl AuthServiceImpl {
             .map_err(|_| AppError::Internal)??;
 
         let normalized_email = normalize_email(email);
+        validate_email(&normalized_email)?;
 
         let mut tx = self.store.begin().await?;
 
@@ -2058,6 +2059,17 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn signup_normalized_email_too_long_returns_before_db() {
+        let service = create_test_service();
+        let valid_password = format!("Val1d_{}", Uuid::new_v4());
+        // Raw is 185 bytes; each U+0344 expands under NFC, pushing it past 255.
+        let email = format!("{}@e.co", "\u{344}".repeat(90));
+        let res = service.signup(&email, &valid_password).await;
+        assert!(matches!(res, Err(AppError::InvalidEmail)));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn signup_short_password_returns_before_db() {
         let service = create_test_service();
         // default password_min_len == 8; dynamic string with length 5 < 8
@@ -2134,7 +2146,7 @@ mod tests {
     #[test]
     fn normalize_email_canonical_forms_match() {
         let precomposed = normalize_email("  CAF\u{c9}@Example.COM  ");
-        let decomposed = normalize_email(&format!("CAFE\u{301}@EXAMPLE.COM"));
+        let decomposed = normalize_email("CAFE\u{301}@EXAMPLE.COM");
         assert_eq!(precomposed, decomposed);
         assert_eq!(precomposed, "caf\u{e9}@example.com");
         assert_eq!(normalize_email(&precomposed), precomposed);

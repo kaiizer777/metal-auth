@@ -520,15 +520,19 @@ mod tests {
     #[tokio::test]
     async fn mysql_pool_sets_session_time_zone_to_utc_offset() {
         dotenvy::dotenv().ok();
-        let url = match std::env::var("DATABASE_URL") {
-            Ok(u) => u,
-            Err(_) => {
-                assert!(
-                    std::env::var_os("CI").is_none(),
-                    "DATABASE_URL must be set in CI"
-                );
-                return;
-            }
+        let url = ["MYSQL_DATABASE_URL", "MYSQL_URL", "DATABASE_URL"]
+            .iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|u| u.starts_with("mysql://"))
+            });
+        let Some(url) = url else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "MYSQL_DATABASE_URL (or MYSQL_URL/DATABASE_URL) with a mysql:// URL must be set in CI"
+            );
+            return;
         };
 
         let options = DbPoolOptions {

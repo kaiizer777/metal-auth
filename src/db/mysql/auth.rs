@@ -346,14 +346,20 @@ mod tests {
 
     async fn test_pool() -> Option<sqlx::MySqlPool> {
         dotenvy::dotenv().ok();
-        let url = std::env::var("MYSQL_DATABASE_URL")
-            .or_else(|_| std::env::var("MYSQL_URL"))
-            .or_else(|_| std::env::var("DATABASE_URL"));
-        let Ok(url) = url else {
-            return None;
+        let url = ["MYSQL_DATABASE_URL", "MYSQL_URL", "DATABASE_URL"]
+            .iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|u| u.starts_with("mysql://"))
+            })?;
+        let options = crate::db::DbPoolOptions {
+            max_connections: 5,
+            min_connections: 0,
+            ..Default::default()
         };
         Some(
-            sqlx::MySqlPool::connect(&url)
+            crate::db::init_mysql_pool_with_options(&url, options)
                 .await
                 .expect("connect mysql test pool"),
         )

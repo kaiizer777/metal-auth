@@ -125,7 +125,7 @@ fn decode_attempts(value: serde_json::Value) -> Result<Vec<i64>, AppError> {
     Ok(attempts)
 }
 
-fn is_deadlock(err: &AppError) -> bool {
+pub(crate) fn is_deadlock(err: &AppError) -> bool {
     let db = match err {
         AppError::Database(db) | AppError::DatabaseUnavailable(db) => db,
         _ => return false,
@@ -141,9 +141,9 @@ fn is_deadlock(err: &AppError) -> bool {
         })
 }
 
-const MAX_TX_ATTEMPTS: u32 = 5;
+pub(crate) const MAX_TX_ATTEMPTS: u32 = 5;
 
-async fn backoff(attempt: u32) {
+pub(crate) async fn backoff(attempt: u32) {
     tokio::time::sleep(Duration::from_millis(u64::from(attempt + 1) * 10)).await;
 }
 

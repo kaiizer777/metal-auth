@@ -371,10 +371,26 @@ impl TotpStore for MySqlStore {
         encrypted_secret: &[u8],
         backup_codes: serde_json::Value,
     ) -> Result<TotpSecret, AppError> {
-        let mut tx = self.pool.begin().await.map_err(AppError::from)?;
-        let secret = totp::upsert_secret(&mut tx, user_id, encrypted_secret, backup_codes).await?;
-        tx.commit().await.map_err(AppError::from)?;
-        Ok(secret)
+        // Concurrent enrollments can deadlock on lock order; InnoDB rolls
+        // back the victim, so retry the whole transaction from a fresh begin.
+        for attempt in 0..shared::MAX_TX_ATTEMPTS {
+            // Callee consumes the value; a retry must re-issue it whole.
+            let codes = backup_codes.clone();
+            let attempt_result = async {
+                let mut tx = self.pool.begin().await.map_err(AppError::from)?;
+                let secret = totp::upsert_secret(&mut tx, user_id, encrypted_secret, codes).await?;
+                tx.commit().await.map_err(AppError::from)?;
+                Ok(secret)
+            }
+            .await;
+            match attempt_result {
+                Err(err) if attempt + 1 < shared::MAX_TX_ATTEMPTS && shared::is_deadlock(&err) => {
+                    shared::backoff(attempt).await
+                }
+                result => return result,
+            }
+        }
+        unreachable!("retry loop always returns")
     }
 
     async fn enable_totp(&self, user_id: Uuid) -> Result<bool, AppError> {

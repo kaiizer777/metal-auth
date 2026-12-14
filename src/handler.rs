@@ -627,7 +627,12 @@ mod tests {
             ..valid_config()
         };
         assert_eq!(cfg.trust_proxy_hops, 0);
-        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        // Fail fast: default acquire timeout burns the 60s window before call 3.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         state.rate_limiter = Arc::new(crate::ratelimit::RateLimiter::with_config(
             state.config.rate_limit.clone(),

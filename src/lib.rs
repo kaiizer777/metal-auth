@@ -51,6 +51,14 @@
 //! its Nth-from-right entry (N = hops) is the client. Without connect info and without trusted hops,
 //! every request shares one collapsed `127.0.0.1` rate-limit bucket.
 //!
+//! ## JWT crypto provider
+//!
+//! This crate installs `aws_lc_rs` as the sole `jsonwebtoken` crypto
+//! provider. Do not enable a second provider (e.g. `rust_crypto`)
+//! downstream: with both features, `jsonwebtoken` falls back to a
+//! panic-only provider on first use. On Windows x86_64, building
+//! `aws-lc-sys` needs NASM installed or `AWS_LC_SYS_PREBUILT_NASM=1`.
+//!
 //! ## Extension Boundaries
 //!
 //! - [`session`]: Extension module reserved for future phase stateful session storage backends and lifecycle policies.

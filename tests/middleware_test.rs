@@ -169,7 +169,7 @@ async fn test_csrf_bearer_token_bypasses_check_on_post() {
 #[tokio::test]
 async fn test_csrf_missing_header_returns_403() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let app = bound_test_csrf_app(state);
 
     let req = Request::builder()
         .method(Method::POST)
@@ -189,7 +189,7 @@ async fn test_csrf_missing_header_returns_403() {
 #[tokio::test]
 async fn test_csrf_missing_cookie_returns_403() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let app = bound_test_csrf_app(state);
 
     let req = Request::builder()
         .method(Method::POST)
@@ -209,7 +209,7 @@ async fn test_csrf_missing_cookie_returns_403() {
 #[tokio::test]
 async fn test_csrf_token_mismatch_returns_403() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let app = bound_test_csrf_app(state);
 
     let req = Request::builder()
         .method(Method::POST)
@@ -230,7 +230,7 @@ async fn test_csrf_token_mismatch_returns_403() {
 #[tokio::test]
 async fn test_csrf_length_mismatch_returns_403_without_panic() {
     let state = dummy_app_state();
-    let app = test_csrf_app(state);
+    let app = bound_test_csrf_app(state);
 
     let req = Request::builder()
         .method(Method::POST)

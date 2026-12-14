@@ -1124,6 +1124,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_hs256_alg() {
+        let p = MicrosoftProvider::with_endpoints(
+            &test_ms_config(),
+            reqwest::Client::new(),
+            "https://login.microsoftonline.com/t/oauth2/v2.0/authorize",
+            "https://login.microsoftonline.com/t/oauth2/v2.0/token",
+            "https://login.microsoftonline.com/t/discovery/v2.0/keys",
+        )
+        .unwrap();
+
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("kid-1".to_string());
+        let key = jsonwebtoken::EncodingKey::from_secret(b"test-secret");
+        let hs_token = encode(&header, &valid_claims(TEST_TENANT_GUID), &key).unwrap();
+
+        let tok = TokenResponse {
+            access_token: "at".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: None,
+            expires_in: None,
+            id_token: Some(hs_token),
+            raw: HashMap::new(),
+        };
+        let err = p.fetch_user_info(&tok).await.unwrap_err();
+        assert!(matches!(err, AppError::OAuthIdTokenInvalid));
+    }
+
+    #[tokio::test]
     async fn rejects_missing_id_token() {
         let p = MicrosoftProvider::with_endpoints(
             &test_ms_config(),

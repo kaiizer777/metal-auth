@@ -1603,11 +1603,15 @@ mod tests {
             .header(header::COOKIE, "sid=mock_session_id")
             .body(axum::body::Body::empty())
             .unwrap();
+        // The session cookie's store is unresolvable here (lazy pool, no such
+        // database/user): classification runs before the pair check and an
+        // uninspectable session fails closed as 500. A bound session with no
+        // pair still returns `CsrfTokenMissing` — see the CSRF middleware tests.
         let post_resp = app.oneshot(post_req).await.unwrap();
-        assert_eq!(post_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = to_bytes(post_resp.into_body(), 1024).await.unwrap();
         let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(err.code, ErrorCode::CsrfTokenMissing);
+        assert_eq!(err.code, ErrorCode::InternalError);
     }
 
     #[tokio::test]

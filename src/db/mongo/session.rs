@@ -1,4 +1,4 @@
-//! MongoDB implementation of [`SessionStore`].
+//! MongoDB implementation of [`SessionStore`](crate::db::SessionStore).
 
 use bson::{DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};

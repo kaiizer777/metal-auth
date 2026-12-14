@@ -7,6 +7,9 @@ edition = "2024"
 rust-version = "1.94"
 description = "A composable, modular authentication library for Rust"
 repository = "https://github.com/kaiizer777/metal-auth"
+homepage = "https://github.com/kaiizer777/metal-auth"
+documentation = "https://docs.rs/metal-auth"
+authors = ["Saif"]
 license = "MIT"
 readme = "README.md"
 keywords = ["auth", "authentication", "session", "oauth2", "security"]
@@ -83,7 +86,7 @@ mongodb = ["dep:mongodb", "dep:bson"]
 test-utils = []
 
 [dev-dependencies]
-metal-auth = { path = ".", version = "0.1.0", default-features = false, features = ["test-utils"] }
+metal-auth = { path = ".", default-features = false, features = ["test-utils"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

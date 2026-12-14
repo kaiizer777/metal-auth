@@ -10,7 +10,7 @@ pub use crate::auth::models::UserResponse;
 ///
 /// Intentionally does NOT derive `Serialize` to prevent `password_hash`
 /// from ever leaking across API responses. Outbound serialization must
-/// use [`UserResponse`](crate::auth::models::UserResponse).
+/// use [`UserResponse`].
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(any(feature = "postgres", feature = "mysql"), derive(FromRow))]
 pub struct User {

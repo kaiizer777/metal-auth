@@ -1,4 +1,4 @@
-//! MongoDB implementation of [`SharedStateStore`].
+//! MongoDB implementation of [`SharedStateStore`](crate::db::SharedStateStore).
 
 use std::time::Duration;
 

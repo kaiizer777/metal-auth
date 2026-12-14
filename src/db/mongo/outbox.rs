@@ -1,4 +1,4 @@
-//! MongoDB implementation of [`OutboxStore`].
+//! MongoDB implementation of [`OutboxStore`](crate::db::OutboxStore).
 
 use std::{
     sync::Arc,

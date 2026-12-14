@@ -289,7 +289,7 @@ impl OAuthService {
         Ok((auth_url, set_cookie_str))
     }
 
-    /// Alias for [`get_authorization_url`].
+    /// Alias for [`Self::get_authorization_url`].
     pub fn initiate_flow(
         &self,
         provider_id: &str,

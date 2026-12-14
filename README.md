@@ -38,7 +38,7 @@
 
 ## Installation
 
-Coming soon (not yet published to crates.io).
+`cargo add metal-auth`
 
 ---
 

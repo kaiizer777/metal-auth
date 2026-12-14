@@ -1028,13 +1028,15 @@ async fn test_outbox_worker_reaps_expired_sessions_tokens_and_failed_rows() {
         )
         .await
         .expect("insert outbox row");
-        sqlx::query("UPDATE email_outbox SET status = $1, created_at = $2 WHERE id = $3")
-            .bind(OUTBOX_STATUS_FAILED)
-            .bind(created_at)
-            .bind(row.id)
-            .execute(pool)
-            .await
-            .expect("mark seeded row failed");
+        sqlx::query(
+            "UPDATE email_outbox SET status = $1, created_at = $2, failed_at = $2 WHERE id = $3",
+        )
+        .bind(OUTBOX_STATUS_FAILED)
+        .bind(created_at)
+        .bind(row.id)
+        .execute(pool)
+        .await
+        .expect("mark seeded row failed");
         row.id
     }
 

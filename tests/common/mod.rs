@@ -576,7 +576,7 @@ pub async fn get_outbox_rows_for_recipient(
     recipient: &str,
 ) -> Result<Vec<metal_auth::EmailOutbox>, sqlx::Error> {
     sqlx::query_as::<sqlx::Postgres, metal_auth::EmailOutbox>(
-        "SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log FROM email_outbox WHERE recipient = $1 ORDER BY created_at ASC",
+        "SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log FROM email_outbox WHERE recipient = $1 ORDER BY created_at ASC",
     )
     .bind(recipient)
     .fetch_all(pool)

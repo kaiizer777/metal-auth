@@ -38,7 +38,9 @@
 
 ## Installation
 
-`cargo add metal-auth`
+```bash
+cargo add metal-auth
+```
 
 ---
 

@@ -1204,7 +1204,7 @@ impl AppConfig {
     ///
     /// Returns typed `ConfigError::InvalidValue` on any out-of-range value.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         argon2_m_cost: u32,
         argon2_t_cost: u32,
         argon2_p_cost: u32,

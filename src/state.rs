@@ -324,6 +324,24 @@ mod tests {
 
     #[cfg(feature = "postgres")]
     #[tokio::test]
+    async fn with_configs_and_dispatcher_rejects_invalid_auth_config() {
+        let bad_config = Config {
+            auth: crate::config::AppConfig {
+                argon2_m_cost: 1,
+                ..crate::config::AppConfig::default()
+            },
+            ..valid_config()
+        };
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let result = AppState::with_configs_and_dispatcher(pool, bad_config, None);
+        assert!(
+            matches!(result, Err(AppError::Config(_))),
+            "invalid auth config must be rejected at the choke point"
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
     async fn app_state_initializes_session_service_and_rate_limiter() {
         let config = valid_config();
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();

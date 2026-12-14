@@ -101,7 +101,7 @@ impl AuthServiceImpl {
     /// Constructs the service and pre-computes the dummy Argon2id PHC string.
     ///
     /// Fails fast if config params are invalid or Argon2 construction fails.
-    pub fn new(
+    pub(crate) fn new(
         store: Arc<dyn DatabaseStore>,
         config: Arc<AppConfig>,
         dispatcher: Arc<EmailDispatcher>,

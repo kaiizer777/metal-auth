@@ -548,16 +548,41 @@ async fn test_create_router_mounts_security_headers_and_cache_control() {
 
 #[tokio::test]
 async fn test_logout_with_session_cookie_requires_csrf() {
-    let state = dummy_app_state();
+    let Some((pool, state)) = setup_live_db().await else {
+        panic!("DATABASE_URL must be set: DB-backed tests require a live database")
+    };
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrate test DB");
+
+    let user_id = Uuid::new_v4();
+    let email = format!("mw_logout_{}@example.com", user_id);
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, true)",
+    )
+    .bind(user_id)
+    .bind(&email)
+    .bind("test_placeholder_hash")
+    .execute(&pool)
+    .await
+    .expect("insert test user");
+
+    let (_session, raw_token) = state
+        .session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .expect("create cookie session");
+
     let app = metal_auth::handler::create_router(state.clone()).expect("create_router");
 
-    // Cookie session without CSRF header must be rejected with 403 CsrfTokenMissing
+    // Live bound session without CSRF header must be rejected with 403 CsrfTokenMissing
     let req = Request::builder()
         .method(Method::POST)
         .uri("/auth/logout")
         .header(
             header::COOKIE,
-            format!("{}=dummy-session-id", state.config.session.cookie_name),
+            format!("{}={raw_token}", state.config.session.cookie_name),
         )
         .body(Body::empty())
         .unwrap();
@@ -567,6 +592,11 @@ async fn test_logout_with_session_cookie_requires_csrf() {
     let body = to_bytes(resp.into_body(), 1024).await.unwrap();
     let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(err.code, ErrorCode::CsrfTokenMissing);
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
 }
 
 #[tokio::test]

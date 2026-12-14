@@ -2207,6 +2207,12 @@ mod tests {
     }
 
     #[test]
+    fn config_from_lookup_defaults_min_connections_when_absent() {
+        let cfg = Config::from_lookup(lookup_with(&[])).expect("load default min connections");
+        assert_eq!(cfg.min_connections, 2);
+    }
+
+    #[test]
     fn config_from_lookup_rejects_min_above_max() {
         assert!(matches!(
             Config::from_lookup(lookup_with(&[

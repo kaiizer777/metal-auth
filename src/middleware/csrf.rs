@@ -50,7 +50,7 @@ use crate::{
 /// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
 pub async fn csrf_middleware(
     State(state): State<AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Result<Response<Body>, AppError> {
     // 1. Bearer-only requests carry no ambient authority and are CSRF-safe.
@@ -87,21 +87,18 @@ pub async fn csrf_middleware(
     // 3. Classify the presented session before pair presence: an expired
     // or missing session carries no authority and proceeds as anonymous,
     // while an uninspectable lookup fails closed.
-    let extension_token = req
-        .extensions()
-        .get::<Session>()
-        .map(|session| session.csrf_token.clone());
+    let extension_session = req.extensions().get::<Session>().cloned();
     let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
-    let bound_token = match resolve_bound_csrf_token(extension_token, raw_session_id, &state).await
-    {
-        BoundCsrfToken::NoAuthority => return Ok(next.run(req).await),
-        BoundCsrfToken::Unavailable(error) => {
-            drop(error);
-            tracing::error!(event = "csrf_session_lookup_failed");
-            return Err(AppError::Internal);
-        }
-        BoundCsrfToken::Bound(token) => token,
-    };
+    let bound_session =
+        match resolve_bound_csrf_token(extension_session, raw_session_id, &state).await {
+            BoundCsrfToken::NoAuthority => return Ok(next.run(req).await),
+            BoundCsrfToken::Unavailable(error) => {
+                drop(error);
+                tracing::error!(event = "csrf_session_lookup_failed");
+                return Err(AppError::Internal);
+            }
+            BoundCsrfToken::Bound(session) => session,
+        };
 
     // 4. Mutating methods (POST, PUT, PATCH, DELETE) require cookie and
     // header both equal to the session's stored token.
@@ -121,7 +118,7 @@ pub async fn csrf_middleware(
         return Err(AppError::from_code(ErrorCode::CsrfTokenMissing));
     }
 
-    let Some(bound_token) = bound_token else {
+    let Some(bound_token) = bound_session.csrf_token.as_ref() else {
         tracing::warn!(event = "csrf_mismatch", reason = "unbound_token");
         return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
     };
@@ -149,13 +146,17 @@ pub async fn csrf_middleware(
         return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
     }
 
+    // Pair-valid only: the extension now proves bound authority, so handlers
+    // gated on cookie clearing can trust it (mirrors `require_auth`).
+    req.extensions_mut().insert(bound_session);
     Ok(next.run(req).await)
 }
 
 /// Classification of the session authority behind a request's CSRF token.
 enum BoundCsrfToken {
-    /// A live session resolved; its stored token (maybe `None`) binds the pair.
-    Bound(Option<String>),
+    /// A live session resolved; the full row binds the pair and, on the
+    /// mutating path only, propagates to the handler as an extension.
+    Bound(Session),
     /// No live session: no extension and no cookie, or the lookup reported
     /// the session missing or expired. The request carries no authority.
     NoAuthority,
@@ -168,13 +169,13 @@ enum BoundCsrfToken {
 /// explicit not-found or expired result means "no authority".
 fn classify_bound_token(lookup: Result<Session, AppError>) -> BoundCsrfToken {
     match lookup {
-        Ok(session) => BoundCsrfToken::Bound(session.csrf_token),
+        Ok(session) => BoundCsrfToken::Bound(session),
         Err(AppError::SessionNotFound | AppError::SessionExpired) => BoundCsrfToken::NoAuthority,
         Err(error) => BoundCsrfToken::Unavailable(error),
     }
 }
 
-/// Resolve the session's stored CSRF token.
+/// Resolve the live session binding a request's CSRF pair.
 ///
 /// Extension first: `require_auth` already validated the session and
 /// inserted its row, so never re-query. Fallback: resolve by the raw
@@ -182,12 +183,12 @@ fn classify_bound_token(lookup: Result<Session, AppError>) -> BoundCsrfToken {
 /// such as logout have no `require_auth` ahead of this middleware).
 /// At most one store lookup, and none without an extension or cookie.
 async fn resolve_bound_csrf_token(
-    extension_token: Option<Option<String>>,
+    extension_session: Option<Session>,
     raw_session_id: Option<String>,
     state: &AppState,
 ) -> BoundCsrfToken {
-    if let Some(token) = extension_token {
-        return BoundCsrfToken::Bound(token);
+    if let Some(session) = extension_session {
+        return BoundCsrfToken::Bound(session);
     }
 
     let Some(raw_id) = raw_session_id else {
@@ -210,13 +211,11 @@ pub async fn maybe_attach_csrf_cookie(
     next: Next,
     state: &AppState,
 ) -> Result<Response<Body>, AppError> {
-    let extension_token = req
-        .extensions()
-        .get::<Session>()
-        .map(|session| session.csrf_token.clone());
+    let extension_session = req.extensions().get::<Session>().cloned();
     let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
-    let bound_token = match resolve_bound_csrf_token(extension_token, raw_session_id, state).await {
-        BoundCsrfToken::Bound(token) => token,
+    let bound_token = match resolve_bound_csrf_token(extension_session, raw_session_id, state).await
+    {
+        BoundCsrfToken::Bound(session) => session.csrf_token,
         BoundCsrfToken::NoAuthority => None,
         BoundCsrfToken::Unavailable(error) => {
             drop(error);
@@ -941,11 +940,12 @@ mod tests {
     fn bound_token_classification_maps_lookup_outcomes() {
         assert!(matches!(
             classify_bound_token(Ok(bound_session(Some(BOUND_CSRF_TOKEN)))),
-            BoundCsrfToken::Bound(Some(ref token)) if token == BOUND_CSRF_TOKEN
+            BoundCsrfToken::Bound(ref session)
+                if session.csrf_token.as_deref() == Some(BOUND_CSRF_TOKEN)
         ));
         assert!(matches!(
             classify_bound_token(Ok(bound_session(None))),
-            BoundCsrfToken::Bound(None)
+            BoundCsrfToken::Bound(ref session) if session.csrf_token.is_none()
         ));
         assert!(matches!(
             classify_bound_token(Err(AppError::SessionNotFound)),

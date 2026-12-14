@@ -714,6 +714,119 @@ async fn test_logout_with_expired_session_cookie_does_not_clear_cookies() {
 }
 
 #[tokio::test]
+async fn test_logout_with_live_session_and_valid_pair_clears_cookies() {
+    let Some((pool, state)) = setup_live_db().await else {
+        panic!("DATABASE_URL must be set: DB-backed tests require a live database")
+    };
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrate test DB");
+
+    let user_id = Uuid::new_v4();
+    let email = format!("mw_logout_live_{}@example.com", user_id);
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, true)",
+    )
+    .bind(user_id)
+    .bind(&email)
+    .bind("test_placeholder_hash")
+    .execute(&pool)
+    .await
+    .expect("insert test user");
+
+    let (session, raw_token) = state
+        .session_service
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .expect("create cookie session");
+    let csrf_token = session
+        .csrf_token
+        .clone()
+        .expect("cookie session csrf token");
+
+    let app = metal_auth::handler::create_router(state.clone()).expect("create_router");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/logout")
+        .header(
+            header::COOKIE,
+            format!(
+                "{}={raw_token}; csrf_token={csrf_token}",
+                state.config.session.cookie_name
+            ),
+        )
+        .header("x-csrf-token", &csrf_token)
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|h| h.to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        cookies.len(),
+        2,
+        "live logout must clear both cookies: {cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.contains("sid=") && c.contains("Max-Age=0")),
+        "session cookie clear missing: {cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.contains("csrf_token=") && c.contains("Max-Age=0")),
+        "csrf cookie clear missing: {cookies:?}"
+    );
+
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+        .bind(&session.token_hash)
+        .fetch_one(&pool)
+        .await
+        .expect("count sessions");
+    assert_eq!(remaining, 0, "live logout must revoke the session row");
+
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+}
+
+#[tokio::test]
+async fn test_logout_without_cookies_does_not_set_cookie() {
+    let Some((pool, state)) = setup_live_db().await else {
+        panic!("DATABASE_URL must be set: DB-backed tests require a live database")
+    };
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("migrate test DB");
+
+    let app = metal_auth::handler::create_router(state).expect("create_router");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/logout")
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers().get_all(header::SET_COOKIE).iter().count(),
+        0,
+        "cookie-less logout must not set cookies"
+    );
+}
+
+#[tokio::test]
 async fn test_cors_preflight_allows_csrf_token_header() {
     let state = dummy_app_state();
     let app = metal_auth::handler::create_router(state).expect("create_router");

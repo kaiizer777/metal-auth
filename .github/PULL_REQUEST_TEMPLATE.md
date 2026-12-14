@@ -5,3 +5,7 @@
 ## Changes
 
 <!-- One bullet per distinct change, naming the concrete types, modules or files touched. Add further sections only when the content cannot fit these two. -->
+
+## Checklist
+
+- [ ] A `.changeset/` entry is included for every user-visible change.

@@ -27,6 +27,24 @@ To keep `metal-auth` maintainable, extensible, and clean as it grows, we strictl
 
 ---
 
+## Changesets & Release Notes
+
+- Every user-visible change ships with a short entry in `.changeset/`, in the bucket matching its impact:
+  - `.changeset/major/` — breaking changes
+  - `.changeset/minor/` — new features
+  - `.changeset/patch/` — fixes
+- Drop one Markdown file per change, named after the branch or issue (e.g. `.changeset/minor/oauth-pkce.md`). The body is description only — one or two sentences on what changed for users, not how it was implemented. No headings, label titles, or YAML frontmatter (`---`) inside the entry; the directory already encodes the level:
+  ```markdown
+  Add PKCE support to the OAuth 2.0 authorization code flow.
+  ```
+- Do not edit `CHANGELOG.md` by hand for unreleased work. At release time the entries are compiled into a dated section, inserted after the `## [Unreleased]` block, and the consumed entries are deleted:
+  ```bash
+  rustc --edition 2024 scripts/release.rs -o /tmp/release
+  /tmp/release v0.4.0
+  ```
+
+---
+
 ## Pull Request Process
 
 1. **Fork & Branch**: Create a feature or fix branch from `main` (e.g. `feat/oauth-google` or `fix/session-expiry`).
@@ -36,3 +54,4 @@ To keep `metal-auth` maintainable, extensible, and clean as it grows, we strictl
    - Run `cargo test` to ensure all tests pass.
 3. **Verification**: Verify that zero `mod.rs` files are introduced and no business logic has been placed into `src/lib.rs`.
 4. **Pull Request**: Open a PR with a concise, clear description of the change, linking any related issues.
+5. **Changeset**: Include a `.changeset/` entry for every user-visible change.

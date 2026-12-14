@@ -526,6 +526,18 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    struct RestoreMode(PathBuf, u32);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
     #[test]
     fn version_validation() {
         for v in ["v0.0.0", "v0.4.0", "v10.20.30"] {
@@ -884,6 +896,51 @@ mod tests {
         assert!(err.contains("version v0.4.0 already exists"), "{err}");
         assert_eq!(root.read(CHANGELOG_NAME), existing);
         assert!(root.join(".changeset/patch/fix.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cleanup_failure_after_write_preserves_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new();
+        root.write(CHANGELOG_NAME, HEADER.as_bytes());
+        root.write(".changeset/patch/fix.md", b"Fix the thing");
+        let bucket = root.join(".changeset/patch");
+        let original = fs::metadata(&bucket).unwrap().permissions().mode() & 0o777;
+        // Drops before `root` (reverse declaration order), so the
+        // fixture stays removable even if an assertion panics.
+        let _restore = RestoreMode(bucket.clone(), original);
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Root/CAP_DAC_OVERRIDE ignores directory write bits, so
+        // deletion would succeed and this test would prove
+        // nothing. Probe the bit instead of assuming a uid.
+        let probe = bucket.join(".release-test-probe");
+        if fs::write(&probe, b"probe").is_ok() {
+            let _ = fs::remove_file(&probe);
+            eprintln!(
+                "skipping cleanup-failure test: {bucket:?} still \
+                 writable at 0o500 (running as root?)"
+            );
+            return;
+        }
+
+        let err = run(&["v0.4.0".into()], &root.0, "2026-12-07").unwrap_err();
+        assert!(
+            err.contains("changelog updated but changeset cleanup failed"),
+            "{err}"
+        );
+        assert_eq!(
+            root.read(CHANGELOG_NAME),
+            format!(
+                "{HEADER}\n## [v0.4.0] - 2026-12-07\n\n\
+                 ### Fixed\n\n- Fix the thing\n"
+            )
+        );
+        let entry = root.join(".changeset/patch/fix.md");
+        assert!(entry.is_file(), "entry retained after cleanup failure");
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "Fix the thing");
     }
 
     #[test]

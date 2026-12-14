@@ -746,6 +746,10 @@ pub async fn unlink_account(
     peer: PeerAddr,
     body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
+    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+        return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
+    }
+
     let Json(request) = match body {
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
@@ -754,10 +758,6 @@ pub async fn unlink_account(
         Ok(proof) => proof,
         Err(error) => return service_error_response(error),
     };
-
-    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
-    }
 
     let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
     if let Err(response) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
@@ -1357,5 +1357,105 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .expect("Retry-After header on 429");
         assert!(retry_after >= 1);
+    }
+
+    #[cfg(feature = "postgres")]
+    fn unlink_test_router() -> Router {
+        use axum::{
+            body::Body,
+            extract::State,
+            http::Request,
+            middleware::{Next, from_fn_with_state},
+            routing::post,
+        };
+        use sqlx::PgPool;
+
+        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/postgres").unwrap();
+        let state =
+            AppState::with_configs_and_dispatcher(pool, crate::config::Config::default(), None)
+                .unwrap();
+        let user = AuthUser {
+            user_id: Uuid::new_v4(),
+            session_hash: String::new(),
+            session_type: "cookie".to_string(),
+        };
+        Router::new()
+            .route(
+                "/oauth/{provider}/unlink",
+                post(unlink_account).layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
+            )
+            .layer(from_fn_with_state(
+                user,
+                |State(user): State<AuthUser>, mut req: Request<Body>, next: Next| async move {
+                    req.extensions_mut().insert(user);
+                    next.run(req).await
+                },
+            ))
+            .with_state(state)
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn unlink_unsupported_provider_returns_404_before_body() {
+        use axum::{body::Body, body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/not-a-provider/unlink")
+            .header("content-type", "application/json")
+            .body(Body::from("{not-json"))
+            .unwrap();
+
+        let resp = unlink_test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::OAuthProviderNotFound);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn unlink_supported_provider_malformed_body_returns_400() {
+        use axum::{body::Body, body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/google/unlink")
+            .header("content-type", "application/json")
+            .body(Body::from("{not-json"))
+            .unwrap();
+
+        let resp = unlink_test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        assert_eq!(err.message, "Invalid request body");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn unlink_supported_provider_oversized_body_returns_413() {
+        use axum::{body::Body, body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/google/unlink")
+            .header("content-type", "application/json")
+            .body(Body::from("a".repeat(OAUTH_BODY_LIMIT + 1)))
+            .unwrap();
+
+        let resp = unlink_test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        assert_eq!(err.message, "Request body too large");
     }
 }

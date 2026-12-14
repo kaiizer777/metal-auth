@@ -1,4 +1,5 @@
-//! MongoDB implementation of [`UserStore`] and [`TokenStore`].
+//! MongoDB implementation of [`UserStore`](crate::db::UserStore) and
+//! [`TokenStore`](crate::db::TokenStore).
 
 use bson::{Binary, DateTime as BsonDateTime, doc};
 use chrono::{DateTime, Utc};

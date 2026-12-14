@@ -1,4 +1,4 @@
-//! MongoDB implementation of [`OAuthStore`].
+//! MongoDB implementation of [`OAuthStore`](crate::db::OAuthStore).
 
 use bson::{DateTime as BsonDateTime, doc};
 use chrono::Utc;

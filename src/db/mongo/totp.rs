@@ -1,4 +1,4 @@
-//! MongoDB implementation of [`TotpStore`].
+//! MongoDB implementation of [`TotpStore`](crate::db::TotpStore).
 
 use std::time::Duration;
 

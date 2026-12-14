@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     config::{AppConfig, Config},
     crypto::{generate_token, hash_token, verify_password},
-    db::{DatabaseStore, StoreTx},
+    db::{DatabaseStore, StoreTx, models::is_unusable_password_hash},
     error::AppError,
     totp::{
         backup,
@@ -637,27 +637,51 @@ impl TotpService {
         user_id: Uuid,
         password: String,
     ) -> Result<String, AppError> {
-        let password_hash = self
+        let stored = self
             .store
             .users()
             .get_user_by_id(user_id)
             .await?
-            .map(|user| user.password_hash)
-            .ok_or(AppError::InvalidCredentials)?;
+            .map(|user| user.password_hash);
+
+        // Absent, empty, or `$unusable$` hashes (OAuth-only accounts) verify
+        // against a dummy PHC at the configured cost and fail as
+        // `InvalidCredentials`, timing-identical to a wrong password — never
+        // a 500 from Argon2 failing to parse a sentinel. A malformed usable
+        // hash still surfaces its error.
+        let (password_hash, usable) = match stored {
+            Some(hash) if !is_unusable_password_hash(&hash) => (hash, true),
+            _ => (
+                format!(
+                    "$argon2id$v=19$m={},t={},p={}$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    self.auth_config.argon2_m_cost,
+                    self.auth_config.argon2_t_cost,
+                    self.auth_config.argon2_p_cost
+                ),
+                false,
+            ),
+        };
 
         // Argon2id is CPU-bound; never run it on the executor thread.
-        let (verified, verified_hash) = tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             verify_password(&password, &password_hash).map(|verified| (verified, password_hash))
         })
         .await
         .map_err(|err| {
             tracing::error!(error = %err, "password verification task failed");
             AppError::Internal
-        })??;
-        if !verified {
-            return Err(AppError::InvalidCredentials);
+        })?;
+
+        let (verified, verified_hash) = match outcome {
+            Ok(pair) => pair,
+            Err(err) if usable => return Err(err),
+            Err(_) => return Err(AppError::InvalidCredentials),
+        };
+        if usable && verified {
+            Ok(verified_hash)
+        } else {
+            Err(AppError::InvalidCredentials)
         }
-        Ok(verified_hash)
     }
 
     /// Commit a password-authorized disable, rejecting a proof whose credential was
@@ -1085,6 +1109,19 @@ mod tests {
 
     async fn create_user(ctx: &DbTestContext, verified: bool, password: &str) -> Uuid {
         create_user_with_email(ctx, verified, password).await.0
+    }
+
+    async fn create_user_with_raw_hash(ctx: &DbTestContext, password_hash: &str) -> Uuid {
+        let email = format!("totp-raw-{}@example.com", Uuid::new_v4().simple());
+        sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, email_verified) \
+             VALUES ($1, $2, TRUE) RETURNING id",
+        )
+        .bind(&email)
+        .bind(password_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("insert user with raw hash")
     }
 
     async fn credential_hash(ctx: &DbTestContext, user_id: Uuid) -> String {
@@ -2028,6 +2065,41 @@ mod tests {
                 .await,
             Err(AppError::TotpNotEnrolled)
         ));
+    }
+
+    #[tokio::test]
+    async fn disable_password_proof_without_usable_hash_is_invalid_credentials() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        // OAuth-provisioned sentinel, empty hash, and a missing user row all
+        // fail as `InvalidCredentials` — never `Internal` from Argon2 parsing
+        // a sentinel. The missing-row branch was already correct; pin it.
+        let unusable_id =
+            create_user_with_raw_hash(&ctx, crate::db::models::OAUTH_UNUSABLE_PASSWORD_HASH).await;
+        let empty_id = create_user_with_raw_hash(&ctx, "").await;
+        let real_id = create_user(&ctx, true, &fixture_password()).await;
+
+        for (label, user_id) in [
+            ("unusable", unusable_id),
+            ("empty", empty_id),
+            ("missing", Uuid::new_v4()),
+            ("wrong password", real_id),
+        ] {
+            let result = ctx
+                .service
+                .disable_totp(
+                    user_id,
+                    FreshAuthProof::Password("not-the-password".to_string()),
+                    "127.0.0.1",
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AppError::InvalidCredentials)),
+                "{label}: expected InvalidCredentials, got {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

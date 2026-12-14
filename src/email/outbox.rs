@@ -278,7 +278,7 @@ pub async fn run_outbox_worker(
 }
 
 /// Runs every log-only maintenance reap; one failure never blocks the rest
-/// or delivery. Failed rows reuse `sent_retention` (age from `created_at`).
+/// or delivery. Failed rows reuse `sent_retention` (age from `failed_at`).
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 async fn run_outbox_maintenance(
     store: &dyn DatabaseStore,
@@ -395,6 +395,7 @@ mod tests {
             next_retry_at: Utc::now() - ChronoDuration::seconds(1),
             created_at: Utc::now(),
             sent_at: None,
+            failed_at: None,
             error_log: None,
         }
     }
@@ -510,7 +511,8 @@ mod tests {
             let mut rows = self.rows.lock().unwrap();
             let before = rows.len();
             rows.retain(|r| {
-                !(r.status == crate::db::models::OUTBOX_STATUS_FAILED && r.created_at < cutoff)
+                !(r.status == crate::db::models::OUTBOX_STATUS_FAILED
+                    && r.failed_at.is_some_and(|failed_at| failed_at < cutoff))
             });
             Ok((before - rows.len()) as u64)
         }
@@ -1558,6 +1560,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_cleanup_failed_uses_failure_age_not_creation_age() {
+        use crate::db::store::OutboxStore as _;
+
+        let now = Utc::now();
+        let mut recent_failure = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        recent_failure.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        recent_failure.created_at = now - ChronoDuration::days(10);
+        recent_failure.failed_at = Some(now - ChronoDuration::days(1));
+        let recent_id = recent_failure.id;
+
+        let mut long_failure = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        long_failure.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        long_failure.created_at = now - ChronoDuration::hours(1);
+        long_failure.failed_at = Some(now - ChronoDuration::days(10));
+        let long_id = long_failure.id;
+
+        let mut null_failure = fake_msg(
+            crate::db::models::EMAIL_TYPE_VERIFICATION,
+            verification_payload_value(),
+        );
+        null_failure.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
+        null_failure.created_at = now - ChronoDuration::days(10);
+        let null_id = null_failure.id;
+
+        let store = FakeOutboxStore::with_rows(vec![recent_failure, long_failure, null_failure]);
+        let deleted = store
+            .cleanup_failed_outbox(Duration::from_secs(7 * 24 * 3600))
+            .await
+            .expect("cleanup failed outbox");
+        assert_eq!(deleted, 1);
+        let remaining: Vec<uuid::Uuid> = store
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert!(remaining.contains(&recent_id));
+        assert!(!remaining.contains(&long_id));
+        assert!(remaining.contains(&null_id));
+    }
+
+    #[tokio::test]
     async fn worker_reaps_expired_sessions_tokens_and_failed_rows() {
         let now = Utc::now();
         let expired_session = uuid::Uuid::new_v4();
@@ -1588,6 +1639,7 @@ mod tests {
         );
         old_failed.status = crate::db::models::OUTBOX_STATUS_FAILED.into();
         old_failed.created_at = now - ChronoDuration::days(10);
+        old_failed.failed_at = Some(now - ChronoDuration::days(10));
         let old_failed_id = old_failed.id;
         let mut fresh_failed = fake_msg(
             crate::db::models::EMAIL_TYPE_VERIFICATION,

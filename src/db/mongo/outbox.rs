@@ -45,6 +45,7 @@ pub async fn insert_outbox(
         next_retry_at: BsonDateTime::from_chrono(now),
         created_at: BsonDateTime::from_chrono(now),
         sent_at: None,
+        failed_at: None,
         error_log: None,
     };
 
@@ -235,6 +236,7 @@ pub async fn mark_outbox_failed(
     let update = doc! {
         "$set": {
             "status": OUTBOX_STATUS_FAILED,
+            "failed_at": BsonDateTime::from_chrono(Utc::now()),
             "error_log": error_log,
         },
         "$inc": {
@@ -289,7 +291,7 @@ pub async fn cleanup_failed_outbox(
 
     let filter = doc! {
         "status": OUTBOX_STATUS_FAILED,
-        "created_at": { "$lt": BsonDateTime::from_chrono(cutoff) }
+        "failed_at": { "$lt": BsonDateTime::from_chrono(cutoff) }
     };
     let coll = db.collection::<EmailOutboxDoc>(EMAIL_OUTBOX_COLLECTION);
     let res = match session.as_deref_mut() {

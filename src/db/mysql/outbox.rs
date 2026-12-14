@@ -51,6 +51,7 @@ where
         next_retry_at: now,
         created_at: now,
         sent_at: None,
+        failed_at: None,
         error_log: None,
     })
 }
@@ -67,7 +68,7 @@ pub async fn claim_pending_outbox(
 
     let mut rows = sqlx::query_as::<MySql, EmailOutbox>(
         r#"
-        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         FROM email_outbox
         WHERE (status = ? AND next_retry_at <= ?)
            OR (status = ? AND next_retry_at <= ?)
@@ -186,7 +187,7 @@ where
     let result = sqlx::query(
         r#"
         UPDATE email_outbox
-        SET status = ?, retry_count = retry_count + 1, error_log = ?
+        SET status = ?, retry_count = retry_count + 1, failed_at = UTC_TIMESTAMP(6), error_log = ?
         WHERE id = ? AND status = ?
         "#,
     )
@@ -241,7 +242,7 @@ where
     let result = sqlx::query(
         r#"
         DELETE FROM email_outbox
-        WHERE status = ? AND created_at < ?
+        WHERE status = ? AND failed_at < ?
         "#,
     )
     .bind(OUTBOX_STATUS_FAILED)
@@ -285,7 +286,7 @@ pub async fn discard_claimable_outbox(pool: &MySqlPool) -> Result<u64, AppError>
 mod tests {
     #[test]
     fn test_outbox_claim_placeholders() {
-        let q = "SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log FROM email_outbox WHERE (status = ? AND next_retry_at <= ?) OR (status = ? AND next_retry_at <= ?) ORDER BY next_retry_at ASC LIMIT ? FOR UPDATE SKIP LOCKED";
+        let q = "SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log FROM email_outbox WHERE (status = ? AND next_retry_at <= ?) OR (status = ? AND next_retry_at <= ?) ORDER BY next_retry_at ASC LIMIT ? FOR UPDATE SKIP LOCKED";
         assert_eq!(q.matches('?').count(), 5);
     }
 }

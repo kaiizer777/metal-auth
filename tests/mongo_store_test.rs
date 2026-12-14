@@ -277,6 +277,7 @@ fn test_mongo_models_bson_roundtrip() {
         error_log: None,
         created_at: bson::DateTime::from_chrono(now),
         sent_at: None,
+        failed_at: None,
     };
     let outbox_bson = bson::to_document(&outbox_doc).expect("serialize EmailOutboxDoc");
     let outbox_roundtrip: EmailOutboxDoc =
@@ -396,6 +397,7 @@ fn test_mongo_models_debug_redaction() {
         error_log: None,
         created_at: bson::DateTime::from_chrono(now),
         sent_at: None,
+        failed_at: None,
     };
     let debug = format!("{outbox:?}");
     assert!(!debug.contains("sensitive_recovery_url"));
@@ -952,6 +954,7 @@ async fn claim_pending_outbox_returns_rows_claimed_before_the_budget_elapses() {
             next_retry_at: bson::DateTime::from_chrono(now - chrono::Duration::seconds(1)),
             created_at: bson::DateTime::from_chrono(now),
             sent_at: None,
+            failed_at: None,
             error_log: None,
         })
         .collect();

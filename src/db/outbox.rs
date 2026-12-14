@@ -23,7 +23,7 @@ where
         r#"
         INSERT INTO email_outbox (recipient, email_type, payload, status, retry_count, next_retry_at)
         VALUES ($1, $2, $3, $4, 0, NOW())
-        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         "#,
     )
     .bind(recipient)
@@ -59,7 +59,7 @@ pub async fn claim_pending_outbox(
             LIMIT $3
             FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        RETURNING id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         "#,
     )
     .bind(OUTBOX_STATUS_PROCESSING)
@@ -134,7 +134,8 @@ where
 
 /// Purges terminally failed outbox messages older than the retention duration.
 ///
-/// Age is measured from `created_at`; no failure timestamp exists.
+/// Age is measured from `failed_at`. Rows with `failed_at IS NULL` (failed
+/// before the column existed) are never removed by this purge.
 /// Only `status = 'failed'` rows are removed.
 pub async fn cleanup_failed_outbox<'e, E>(
     executor: E,
@@ -148,7 +149,7 @@ where
     let result = sqlx::query(
         r#"
         DELETE FROM email_outbox
-        WHERE status = $1 AND created_at < $2
+        WHERE status = $1 AND failed_at < $2
         "#,
     )
     .bind(OUTBOX_STATUS_FAILED)
@@ -229,7 +230,7 @@ where
     let result = sqlx::query(
         r#"
         UPDATE email_outbox
-        SET status = $1, retry_count = retry_count + 1, error_log = $2
+        SET status = $1, retry_count = retry_count + 1, failed_at = NOW(), error_log = $2
         WHERE id = $3 AND status = $4
         "#,
     )
@@ -253,7 +254,7 @@ where
 {
     sqlx::query_as::<Postgres, EmailOutbox>(
         r#"
-        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, error_log
+        SELECT id, recipient, email_type, payload, status, retry_count, next_retry_at, created_at, sent_at, failed_at, error_log
         FROM email_outbox
         WHERE id = $1
         "#,
@@ -371,6 +372,104 @@ mod tests {
         let _ = sqlx::query("DELETE FROM email_outbox WHERE id IN ($1, $2)")
             .bind(fresh_sent_id)
             .bind(pending_id)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_failed_outbox_uses_failure_age_not_creation_age() {
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+
+        let recent_failure_id = Uuid::new_v4();
+        let long_failure_id = Uuid::new_v4();
+        let null_failure_id = Uuid::new_v4();
+
+        // Created long ago, failed recently: must survive a 7-day purge.
+        sqlx::query(
+            r#"
+            INSERT INTO email_outbox (
+                id, recipient, email_type, payload, status, retry_count,
+                next_retry_at, created_at, failed_at
+            )
+            VALUES (
+                $1, $2, 'verification', '{}'::jsonb, $3, 1,
+                NOW(), NOW() - INTERVAL '10 days', NOW() - INTERVAL '1 day'
+            )
+            "#,
+        )
+        .bind(recent_failure_id)
+        .bind(format!("recent_failure_{}@example.com", recent_failure_id))
+        .bind(OUTBOX_STATUS_FAILED)
+        .execute(&pool)
+        .await
+        .expect("insert recently failed row");
+
+        // Created recently, failed long ago: must be purged.
+        sqlx::query(
+            r#"
+            INSERT INTO email_outbox (
+                id, recipient, email_type, payload, status, retry_count,
+                next_retry_at, created_at, failed_at
+            )
+            VALUES (
+                $1, $2, 'verification', '{}'::jsonb, $3, 1,
+                NOW(), NOW() - INTERVAL '1 hour', NOW() - INTERVAL '10 days'
+            )
+            "#,
+        )
+        .bind(long_failure_id)
+        .bind(format!("long_failure_{}@example.com", long_failure_id))
+        .bind(OUTBOX_STATUS_FAILED)
+        .execute(&pool)
+        .await
+        .expect("insert long-failed row");
+
+        // Failed before `failed_at` existed: NULL must survive.
+        sqlx::query(
+            r#"
+            INSERT INTO email_outbox (
+                id, recipient, email_type, payload, status, retry_count,
+                next_retry_at, created_at, failed_at
+            )
+            VALUES (
+                $1, $2, 'verification', '{}'::jsonb, $3, 1,
+                NOW(), NOW() - INTERVAL '10 days', NULL
+            )
+            "#,
+        )
+        .bind(null_failure_id)
+        .bind(format!("null_failure_{}@example.com", null_failure_id))
+        .bind(OUTBOX_STATUS_FAILED)
+        .execute(&pool)
+        .await
+        .expect("insert NULL failed_at row");
+
+        let deleted = cleanup_failed_outbox(&pool, Duration::from_secs(7 * 24 * 3600))
+            .await
+            .expect("cleanup failed outbox");
+        assert!(deleted >= 1);
+
+        let recent = get_outbox_by_id(&pool, recent_failure_id)
+            .await
+            .expect("fetch recent-failure row");
+        assert!(recent.is_some(), "recently failed row must survive");
+
+        let long = get_outbox_by_id(&pool, long_failure_id)
+            .await
+            .expect("fetch long-failure row");
+        assert!(long.is_none(), "long-failed row must be purged");
+
+        let null_failed = get_outbox_by_id(&pool, null_failure_id)
+            .await
+            .expect("fetch NULL-failed_at row");
+        assert!(null_failed.is_some(), "NULL failed_at row must survive");
+
+        let _ = sqlx::query("DELETE FROM email_outbox WHERE id IN ($1, $2)")
+            .bind(recent_failure_id)
+            .bind(null_failure_id)
             .execute(&pool)
             .await;
     }
@@ -502,6 +601,7 @@ mod tests {
             .expect("row exists");
         assert_eq!(row_failed.status, OUTBOX_STATUS_FAILED);
         assert_eq!(row_failed.retry_count, 2);
+        assert!(row_failed.failed_at.is_some());
 
         // Cleanup
         let _ = sqlx::query("DELETE FROM email_outbox WHERE id = $1")

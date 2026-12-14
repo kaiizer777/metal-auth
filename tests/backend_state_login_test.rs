@@ -1316,9 +1316,7 @@ async fn live_mysql_bearer_journey() {
         eprintln!("SKIP live_mysql_bearer_journey: MYSQL_DATABASE_URL unset");
         return;
     }
-    let Some(app) = common::setup_mysql_test_app().await else {
-        return;
-    };
+    let app = common::setup_mysql_test_app().await;
     live_bearer_journey(&app).await;
 }
 
@@ -1329,9 +1327,7 @@ async fn live_mongodb_bearer_journey() {
         eprintln!("SKIP live_mongodb_bearer_journey: MONGODB_URI unset");
         return;
     }
-    let Some(app) = common::setup_mongo_test_app().await else {
-        return;
-    };
+    let app = common::setup_mongo_test_app().await;
     live_bearer_journey(&app).await;
     app.teardown_mongo().await;
 }
@@ -1344,7 +1340,7 @@ async fn mongo_race_app() -> Option<common::TestApp> {
         eprintln!("SKIP mongo race test: MONGODB_URI unset");
         return None;
     }
-    let app = common::setup_mongo_test_app().await?;
+    let app = common::setup_mongo_test_app().await;
     // Fences are inert on standalone pseudo-transactions: skip there.
     match app.state.store().begin().await {
         Ok(tx) => {

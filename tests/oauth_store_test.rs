@@ -163,18 +163,14 @@ async fn test_postgres() {
 #[cfg(feature = "mysql")]
 #[tokio::test]
 async fn test_mysql() {
-    let Some(app) = common::setup_mysql_test_app().await else {
-        return;
-    };
+    let app = common::setup_mysql_test_app().await;
     assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
 }
 
 #[cfg(feature = "mongodb")]
 #[tokio::test]
 async fn test_mongo() {
-    let Some(app) = common::setup_mongo_test_app().await else {
-        return;
-    };
+    let app = common::setup_mongo_test_app().await;
     assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
     app.teardown_mongo().await;
 }

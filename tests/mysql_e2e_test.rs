@@ -331,10 +331,7 @@ async fn test_mysql_complete_auth_journey() {
 
 #[tokio::test]
 async fn test_mysql_http_and_service_journey() {
-    let Some(app) = setup_mysql_test_app().await else {
-        eprintln!("skipping test_mysql_http_and_service_journey: MYSQL_DATABASE_URL not set");
-        return;
-    };
+    let app = setup_mysql_test_app().await;
 
     // 1. Backend routing verification
     assert_eq!(app.state.store().backend(), DatabaseBackend::Mysql);

@@ -722,7 +722,7 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
 /// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset, not a `mysql://` URL, or the
 /// database cannot be reached or migrated.
 #[cfg(feature = "mysql")]
-pub async fn setup_mysql_test_app() -> Option<TestApp> {
+pub async fn setup_mysql_test_app() -> TestApp {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
     }
@@ -790,7 +790,7 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
     let router = metal_auth::handler::create_router(state.clone())
         .expect("setup_mysql_test_app: create router");
 
-    Some(TestApp {
+    TestApp {
         router,
         #[cfg(feature = "postgres")]
         pool: None,
@@ -800,7 +800,7 @@ pub async fn setup_mysql_test_app() -> Option<TestApp> {
         client_ip: unique_test_client_ip(),
         #[cfg(feature = "mongodb")]
         mongo_guard: None,
-    })
+    }
 }
 
 /// Sanitizes and bounds a MongoDB database base name before appending a unique suffix.
@@ -919,7 +919,7 @@ impl MongoTestFixture {
 ///
 /// Each call uses an isolated database name to prevent race conditions.
 #[cfg(feature = "mongodb")]
-pub async fn setup_mongo_test_app() -> Option<TestApp> {
+pub async fn setup_mongo_test_app() -> TestApp {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
     }
@@ -1014,7 +1014,7 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         .expect("setup_mongo_test_app: create router");
     let guard = Arc::new(MongoTestGuard::new(client, db_name));
 
-    Some(TestApp {
+    TestApp {
         router,
         #[cfg(feature = "postgres")]
         pool: None,
@@ -1023,7 +1023,7 @@ pub async fn setup_mongo_test_app() -> Option<TestApp> {
         base_url: "https://example.com".into(),
         client_ip: unique_test_client_ip(),
         mongo_guard: Some(guard),
-    })
+    }
 }
 
 // ─── Session and TOTP journey helpers ────────────────────────────────────────

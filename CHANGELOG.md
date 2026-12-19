@@ -144,3 +144,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The failure-injection cleanup is bounded, so a stalled connect fails instead of hanging the suite.
 - Two-factor concurrency tests fail with a clear message instead of hanging, and prove lock ordering
   from `pg_locks` rather than elapsed time.
+
+## [v0.2.0] - 2026-12-19
+
+### Breaking Changes
+
+- Upgraded jsonwebtoken to 10 and unified tower-http on a single 0.6 version, exposed the `MIN_CONNECTIONS` environment variable for the database pool floor, made the rate limiter constructors fallible, and made concurrent TOTP enrollment retry the whole transaction on a MySQL deadlock. `RateLimiter::with_config` and `RateLimiter::with_config_and_capacity` now return `Result<Self, ConfigError>`, and `AppConfig::new` and `AuthServiceImpl::new` are crate-private; build auth state through `Config` and `AppState` instead.
+
+### Fixed
+
+- Requests with an expired or missing session now pass CSRF checks as anonymous, while live-session requests still require the matching token pair; TOTP enrolment, disable, and OAuth unlink take exactly one fresh proof rechecked against the live credential, unusable password hashes fail as invalid credentials, malformed bodies are rejected without logging submitted values, and oversized unlink bodies return too-large only for supported providers.
+
+- Outbox rows now record when delivery failed, are purged by failure age, and have settlement fenced to the claimed lease deadline with the failure timestamp stamped at settlement time, expired password-reset tokens are reaped during maintenance, and primary keys added by ALTER are honored. Emails are normalized to canonical NFC form for storage, lookup, and signup validation, MySQL sessions are pinned to UTC, migration discovery and ALTER parsing are checked in parity tests, and MySQL test URL precedence and test pools now resolve correctly and run migrations.
+
+- Email addresses created or looked up through MongoDB and OAuth sign-in are now normalized to the same canonical form as password accounts, so equivalent address spellings resolve to one identity. The package manifest no longer repeats its repository URL as a homepage, and the MySQL and MongoDB test helpers now fail loudly instead of reporting a skip that could never happen.

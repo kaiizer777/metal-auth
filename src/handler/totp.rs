@@ -465,7 +465,8 @@ pub async fn totp_backup(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
-    op_response(totp_backup_inner(&state, &headers, peer.0, request).await)
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(totp_backup_op(&state, &ctx, request).await)
 }
 
 async fn totp_backup_inner(
@@ -710,7 +711,8 @@ pub async fn totp_verify(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
-    op_response(totp_verify_inner(&state, &headers, peer.0, request).await)
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(totp_verify_op(&state, &ctx, request).await)
 }
 
 async fn totp_verify_inner(

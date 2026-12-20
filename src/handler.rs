@@ -247,7 +247,10 @@ impl From<AppError> for OpError {
 /// Convert an operation result into an Axum response, appending extra failure headers.
 ///
 /// Extra headers are appended (not replaced) so multiple `Set-Cookie` values survive.
-#[cfg(feature = "axum")]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub(crate) fn op_response(result: Result<HttpReply, OpError>) -> axum::response::Response {
     use axum::response::IntoResponse;
 

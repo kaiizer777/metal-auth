@@ -1,10 +1,6 @@
 //! ASVS L1 security headers middleware.
 
-use axum::{
-    body::Body,
-    http::{HeaderValue, Request, Response, header},
-    middleware::Next,
-};
+use http::{HeaderValue, header};
 
 /// Framework-neutral OWASP ASVS Level 1 security headers and auth route cache controls.
 pub fn apply_security_headers(method: &http::Method, path: &str, headers: &mut http::HeaderMap) {
@@ -40,15 +36,6 @@ pub fn apply_security_headers(method: &http::Method, path: &str, headers: &mut h
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     }
-}
-
-/// Middleware injecting OWASP ASVS Level 1 security headers and auth route cache controls.
-pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response<Body> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let mut res = next.run(req).await;
-    apply_security_headers(&method, &path, res.headers_mut());
-    res
 }
 
 #[cfg(test)]

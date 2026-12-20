@@ -1,9 +1,5 @@
 use std::num::ParseIntError;
 
-use axum::{
-    Json,
-    response::{IntoResponse, Response},
-};
 use http::{
     StatusCode,
     header::{HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue},
@@ -845,17 +841,6 @@ impl AppError {
             headers,
             body,
         }
-    }
-}
-
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        let reply = self.into_http_reply();
-        let mut resp = (reply.status, Json(reply.body)).into_response();
-        for (name, value) in reply.headers {
-            resp.headers_mut().insert(name, value);
-        }
-        resp
     }
 }
 

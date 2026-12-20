@@ -173,17 +173,6 @@ impl HttpReply {
     }
 }
 
-impl IntoResponse for HttpReply {
-    fn into_response(self) -> Response {
-        let mut response = (self.status, self.body).into_response();
-        let headers = response.headers_mut();
-        for (name, value) in self.headers {
-            headers.append(name, value);
-        }
-        response
-    }
-}
-
 /// Framework-neutral route descriptor for endpoint registration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteSpec {

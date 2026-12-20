@@ -1,12 +1,6 @@
 //! CSRF protection via Double Submit Cookie pattern bound to the
 //! authenticated session's stored token.
 
-use axum::{
-    body::Body,
-    extract::State,
-    http::{Request, Response},
-    middleware::Next,
-};
 #[cfg(test)]
 use axum::http::Method;
 use subtle::ConstantTimeEq;
@@ -165,38 +159,6 @@ pub async fn evaluate_csrf(
 /// # Scope Exemption: Apple OAuth `form_post` Callback
 /// Cross-site POSTs to `/oauth/apple/callback`, `/auth/oauth/apple/callback`, and
 /// `/api/auth/oauth/apple/callback` bypass CSRF header checks because Apple Sign In delivers
-/// `form_post` callbacks cross-origin and authenticates them via signed OAuth state. All other
-/// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
-pub async fn csrf_middleware(
-    State(state): State<AppState>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response<Body>, AppError> {
-    let extension_session = req.extensions().get::<Session>().cloned();
-    let outcome = evaluate_csrf(
-        &state,
-        req.method(),
-        req.uri().path(),
-        req.headers(),
-        extension_session,
-    )
-    .await?;
-
-    if let Some(bound_session) = outcome.bound_session {
-        req.extensions_mut().insert(bound_session);
-    }
-
-    let mut response = next.run(req).await;
-
-    if let Some(cookie_hv) = outcome.repair_cookie {
-        response
-            .headers_mut()
-            .append(axum::http::header::SET_COOKIE, cookie_hv);
-    }
-
-    Ok(response)
-}
-
 /// Classification of the session authority behind a request's CSRF token.
 enum BoundCsrfToken {
     /// A live session resolved; the full row binds the pair and, on the

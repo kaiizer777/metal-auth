@@ -1,11 +1,5 @@
 //! Authentication middleware and user extractor.
 
-use axum::{
-    body::Body,
-    extract::{FromRequestParts, State},
-    http::{Request, Response, request::Parts},
-    middleware::Next,
-};
 use uuid::Uuid;
 
 use crate::{
@@ -22,36 +16,6 @@ pub struct AuthUser {
     /// SHA-256 hash of the raw session token (NEVER the raw token).
     pub session_hash: String,
     pub session_type: String,
-}
-
-impl<S> FromRequestParts<S> for AuthUser
-where
-    S: Send + Sync,
-{
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or_else(|| AppError::from_code(ErrorCode::SessionNotFound))
-    }
-}
-
-impl<S> FromRequestParts<S> for Session
-where
-    S: Send + Sync,
-{
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or_else(|| AppError::from_code(ErrorCode::SessionNotFound))
-    }
 }
 
 /// Framework-neutral session resolution from cookie or bearer token.
@@ -71,21 +35,6 @@ pub async fn resolve_auth_session(
         session_type: session.session_type.clone(),
     };
     Ok((auth_user, session))
-}
-
-/// Axum middleware enforcing session authentication via cookie or bearer token.
-pub async fn require_auth(
-    State(state): State<AppState>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response<Body>, AppError> {
-    let (auth_user, session) = resolve_auth_session(&state, req.headers()).await?;
-
-    // Share the validated row with handlers (e.g. GET /auth/session) so they
-    // don't re-SELECT the same session `require_auth` just checked and touched.
-    req.extensions_mut().insert(auth_user);
-    req.extensions_mut().insert(session);
-    Ok(next.run(req).await)
 }
 
 #[cfg(test)]

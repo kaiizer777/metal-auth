@@ -695,20 +695,25 @@ mod core_backend_tests {
     #[cfg(all(not(feature = "postgres"), not(feature = "mysql"), feature = "mongodb"))]
     async fn backend_test_state() -> AppState {
         let db_name = "test_db";
+        let allow_non_transactional_standalone = false;
         let mut cfg = backend_config(
             DatabaseBackend::Mongodb,
             "mongodb://localhost:27017/test_db",
         );
         cfg.mongo = Some(metal_auth::config::MongoConfig {
             database_name: db_name.to_string(),
-            allow_non_transactional_standalone: false,
+            allow_non_transactional_standalone,
         });
         let options = mongodb::options::ClientOptions::parse(&cfg.database_url)
             .await
             .expect("parse-only mongo options");
         let client = mongodb::Client::with_options(options).expect("lazy mongo client");
-        let store: Arc<dyn DatabaseStore> =
-            Arc::new(metal_auth::MongoStore::new(client, db_name, false, true));
+        let store: Arc<dyn DatabaseStore> = Arc::new(metal_auth::MongoStore::new(
+            client,
+            db_name,
+            false,
+            allow_non_transactional_standalone,
+        ));
         AppState::with_configs_dispatcher_and_store(cfg, Some(offline_dispatcher()), store)
             .expect("mongo state")
     }
@@ -769,15 +774,22 @@ mod core_backend_tests {
     #[tokio::test]
     async fn evaluate_csrf_bearer_without_session_cookie_bypasses() {
         let state = backend_test_state().await;
-        let mut headers = HeaderMap::new();
+        let mut headers =
+            request_headers(&[("csrf_token", BOUND_CSRF_TOKEN)], Some(BOUND_CSRF_TOKEN));
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer token"),
         );
 
-        let outcome = evaluate_csrf(&state, &Method::POST, "/upload", &headers, None)
-            .await
-            .expect("bearer bypass");
+        let outcome = evaluate_bound(
+            &state,
+            &Method::POST,
+            "/upload",
+            &headers,
+            Some(BOUND_CSRF_TOKEN),
+        )
+        .await
+        .expect("bearer bypass");
         assert!(outcome.bound_session.is_none());
         assert!(outcome.repair_cookie.is_none());
     }

@@ -296,6 +296,12 @@ pub(crate) fn json_rejection_response(rejection: JsonRejection) -> Response {
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 /// Map a limiter rejection to the auth error carrying its Retry-After when locked out.
+///
+/// The auth routes pass a cooldown to every limiter call, so their window rejections are
+/// always lockouts; capacity saturation admits no attempt and has no window to advertise.
+/// A bare window rejection is not emitted here on purpose — the TOTP routes advertise
+/// theirs through `handler::totp::totp_rate_limit_exceeded_error`, which keeps their header
+/// a statement about the rejection that produced it.
 fn rate_limit_error(rejection: RateLimitRejection) -> AppError {
     if let RateLimitRejection::Lockout(secs) = rejection {
         return AppError::RateLimitExceededWithRetry(secs);
@@ -392,6 +398,10 @@ pub async fn login_op(
         .map(str::to_string);
     let normalized_email = normalize_email(&req.email);
 
+    // IP-only pre-charge: the CPU shield. A locked-out source IP never
+    // reaches Argon2. The account key is deliberately not charged here:
+    // charging it pre-auth would let anyone lock out a named victim from
+    // rotating IPs. It is charged after a failed credential check below.
     let limiter = state.limiter()?;
     if let Err(rejection) = limiter.check_ip(&ip).await {
         tracing::warn!(
@@ -409,6 +419,9 @@ pub async fn login_op(
     {
         Ok(proof) => proof,
         Err(e) => {
+            // Best-effort failure charge: its outcome never changes the
+            // response, which stays the original error for existent and
+            // nonexistent accounts alike (no oracle).
             if matches!(e, AppError::InvalidCredentials)
                 && let Err(rejection) = limiter
                     .record_failed_account_attempt(&normalized_email)
@@ -431,11 +444,16 @@ pub async fn login_op(
     };
     let user_id = proof.user_id;
 
+    // Reset rate limit attempts upon successful authentication for the account only.
     if let Err(e) = limiter.reset_account(&normalized_email).await {
         tracing::warn!(event = "rate_limiter_reset_failed", error = %e);
     }
 
+    // Second factor gate: password verified, no session until the code is accepted.
+    // Fail closed: an unavailable service or lookup error aborts login, never bypasses it.
     let Some(session_service) = &state.session_service else {
+        // Without a session service this router also has no way to redeem a challenge,
+        // so it must not hand one out at all.
         return match state.totp_service.is_totp_enabled(user_id).await {
             Ok(false) => Ok(HttpReply::json(
                 StatusCode::OK,
@@ -506,6 +524,8 @@ pub async fn login_op(
         ip = %ip,
         user_agent = %user_agent.as_deref().unwrap_or("unknown"),
     );
+    // `session_id_hash` is a SHA-256 of a 256-bit token, never the token: a correlator,
+    // not a credential. Every authentication event carries it; lifecycle events do not.
     tracing::info!(
         event = "login_success",
         user_id = %user_id,
@@ -523,6 +543,8 @@ pub async fn login_op(
     }
 
     let mut reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
+    // Cookie attachment fails closed: an encoding failure is a server-side bug (tokens are
+    // hex) and becomes a 500, never an empty Set-Cookie.
     if let Some(cfg) = &state.config {
         reply = reply.with_header(
             header::SET_COOKIE,
@@ -665,6 +687,8 @@ pub async fn logout_op(
         .map_or("sid", |c| c.session.cookie_name.as_str());
 
     let cookie_raw_id = read_session_cookie(&ctx.headers, cookie_name);
+    // Revocation below is unconditional on a presented credential; clearing
+    // additionally requires the middleware-propagated session to match it.
     let clears_cookies = bound_session.is_some_and(|session| {
         cookie_raw_id
             .as_deref()
@@ -673,9 +697,13 @@ pub async fn logout_op(
     let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&ctx.headers));
 
     let Some(ref raw_id) = raw_id_opt else {
+        // Unauthenticated logout: return 204 without revoking credentials or clearing
+        // cookies. Emitting Set-Cookie here would enable cross-site cookie deletion attacks.
         return Ok(HttpReply::empty(StatusCode::NO_CONTENT));
     };
 
+    // The service owns the single revocation primitive; the handler must not
+    // revoke a second time through the optional session service.
     state.service.logout(raw_id).await?;
 
     let mut reply = HttpReply::empty(StatusCode::NO_CONTENT);

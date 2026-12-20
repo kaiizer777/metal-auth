@@ -880,9 +880,10 @@ impl From<mongodb::error::Error> for AppError {
 /// Convenience alias used throughout the service and handler layers.
 pub type AppResult<T> = Result<T, AppError>;
 
-#[cfg(all(test, feature = "axum"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "axum")]
     use axum::response::IntoResponse;
 
     #[test]
@@ -1002,6 +1003,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "axum")]
     async fn test_app_error_status_codes_and_payloads() {
         let test_cases: Vec<(AppError, StatusCode, ErrorCode, &'static str)> = vec![
             (
@@ -1446,22 +1448,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn error_code_csrf_token_missing_maps_to_403() {
-        use axum::response::IntoResponse;
         let response = AppError::from_code(ErrorCode::CsrfTokenMissing).into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn error_code_rate_limit_exceeded_maps_to_429() {
-        use axum::response::IntoResponse;
         let response = AppError::from_code(ErrorCode::RateLimitExceeded).into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn session_401_responses_include_www_authenticate_header() {
-        use axum::response::IntoResponse;
         let session_errors = [
             AppError::SessionNotFound,
             AppError::SessionExpired,
@@ -1623,6 +1625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn oauth_rate_limit_emits_retry_after_header_when_present() {
         let with_retry = AppError::OAuthRateLimitExceeded {
             retry_after: Some(42),

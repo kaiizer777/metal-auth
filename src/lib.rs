@@ -20,7 +20,13 @@
 //!   DTOs ([`UserResponse`]).
 //! - **Error Handling** ([`AppError`], [`ConfigError`], [`ErrorCode`], [`ErrorResponse`]): Standardized typed
 //!   error codes, field-level configuration failures, and unified JSON response envelopes.
-//! - **HTTP Routing** (`axum` feature): Preconfigured Axum authentication route definitions (`auth_routes`, `handler::create_router`, `handler::cors_layer`), or framework-neutral [`handler::RequestContext`] / [`handler::HttpReply`] when `default-features = false`.
+//! - **HTTP Routing** (`axum` feature): Preconfigured Axum authentication route definitions
+//!   (`auth_routes`, `oauth_routes`, `session_routes`, `totp_routes`, `handler::create_router`,
+//!   `handler::cors_layer`). With any database backend feature, the framework-neutral operations
+//!   `handler::{auth,oauth,session,totp}::*_op` also compile without `axum`, using
+//!   [`handler::RequestContext`], [`handler::HttpReply`], [`handler::OpError`],
+//!   [`handler::parse_json_body`], [`handler::client_ip`], [`handler::resolve_client_ip`], and
+//!   [`handler::require_totp_key`].
 //!
 //! ## Configuration Source
 //!

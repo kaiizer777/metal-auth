@@ -1,4 +1,4 @@
-//! Axum route handlers for all 6 auth endpoints.
+//! Auth endpoint handlers and framework-neutral operations for all 6 auth endpoints.
 //!
 //! All error responses use envelope `{"code":"...","message":"..."}`.
 //! All success responses use `{"message":"..."}` or domain fields.
@@ -1147,17 +1147,15 @@ mod tests {
         use tower::ServiceExt;
 
         for content_type in [None, Some("text/plain")] {
-            let app = routes(create_test_state().service, test_config_with_totp_key())
-                .expect("routes");
+            let app =
+                routes(create_test_state().service, test_config_with_totp_key()).expect("routes");
             let mut builder = axum::http::Request::builder()
                 .method(axum::http::Method::POST)
                 .uri("/signup");
             if let Some(content_type) = content_type {
                 builder = builder.header("content-type", content_type);
             }
-            let req = builder
-                .body(axum::body::Body::from("{}"))
-                .unwrap();
+            let req = builder.body(axum::body::Body::from("{}")).unwrap();
 
             let resp = app.oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{content_type:?}");

@@ -183,10 +183,7 @@ pub(crate) async fn charge_totp_proof_budgets(
 }
 
 /// Turn a `totp:ip`/`totp:user` budget rejection into the 429 neutral failure.
-pub(crate) fn totp_budget_exceeded_error(
-    client_ip: &str,
-    exceeded: TotpBudgetExceeded,
-) -> OpError {
+pub(crate) fn totp_budget_exceeded_error(client_ip: &str, exceeded: TotpBudgetExceeded) -> OpError {
     totp_rate_limit_exceeded_error(
         client_ip,
         TOTP_KEY_PREFIX,
@@ -1339,12 +1336,8 @@ mod core_tests {
         let session = SessionConfig::default();
         let expected = build_clear_totp_challenge_cookie(&session).unwrap();
 
-        let success = finish_challenge_reply(
-            Ok(HttpReply::empty(StatusCode::OK)),
-            true,
-            &session,
-        )
-        .unwrap();
+        let success =
+            finish_challenge_reply(Ok(HttpReply::empty(StatusCode::OK)), true, &session).unwrap();
         assert_eq!(cookie_headers(&success), vec![&expected]);
 
         let unauthorized = finish_challenge_reply(
@@ -1364,7 +1357,9 @@ mod core_tests {
         let session = SessionConfig::default();
         for from_cookie in [true, false] {
             let error = finish_challenge_reply(
-                Err(OpError::from(AppError::ValidationError("wrong code".into()))),
+                Err(OpError::from(AppError::ValidationError(
+                    "wrong code".into(),
+                ))),
                 from_cookie,
                 &session,
             )
@@ -1383,12 +1378,8 @@ mod core_tests {
             cookie_domain: Some("bad\nvalue".into()),
             ..SessionConfig::default()
         };
-        let error = finish_challenge_reply(
-            Ok(HttpReply::empty(StatusCode::OK)),
-            true,
-            &session,
-        )
-        .unwrap_err();
+        let error = finish_challenge_reply(Ok(HttpReply::empty(StatusCode::OK)), true, &session)
+            .unwrap_err();
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

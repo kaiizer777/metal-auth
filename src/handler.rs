@@ -172,6 +172,10 @@ pub const INVALID_JSON_BODY_MESSAGE: &str = "Invalid request body";
 
 /// Failure class of a rejected JSON request body, shared by neutral parsing and the
 /// Axum extractor path so both emit the same status and envelope.
+///
+/// `PayloadTooLarge` maps to 413 with the `AppError::PayloadTooLarge` message;
+/// `Invalid` maps to 400 `VALIDATION_ERROR` with [`INVALID_JSON_BODY_MESSAGE`]. An Axum
+/// missing or non-JSON Content-Type rejection normalizes to `Invalid`, never 415.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonBodyError {
     PayloadTooLarge,
@@ -208,9 +212,12 @@ impl From<JsonBodyError> for OpError {
 
 /// Neutral failure returned by every extracted endpoint operation.
 ///
-/// Failures are never returned as `Ok(HttpReply)`; `headers` carries only extra headers the
-/// failure attaches in addition to the ones `AppError` already owns (cleared state cookies,
-/// TOTP `Retry-After`).
+/// Operations return `Ok(HttpReply)` only for success responses; every 4xx/5xx failure is
+/// `Err(OpError)`. `error` owns the status, wire code, safe message, logging, and standard
+/// headers (`Retry-After`, `WWW-Authenticate`); `headers` carries only extra headers the
+/// failure attaches in addition (cleared state or challenge cookies, TOTP `Retry-After`).
+/// The Axum path renders both through `op_response`, appending `headers` after the ones
+/// `AppError` already produced.
 #[derive(Debug)]
 pub struct OpError {
     pub error: AppError,
@@ -238,6 +245,8 @@ impl From<AppError> for OpError {
 }
 
 /// Convert an operation result into an Axum response, appending extra failure headers.
+///
+/// Extra headers are appended (not replaced) so multiple `Set-Cookie` values survive.
 #[cfg(feature = "axum")]
 pub(crate) fn op_response(result: Result<HttpReply, OpError>) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -280,9 +289,13 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
             })
 }
 
-/// Parse a JSON body with an explicit byte-size limit, matching the Axum `Json` extractor:
-/// `application/json` or `application/*+json` is required first, then the size limit, then
-/// the JSON syntax. A missing or non-JSON Content-Type normalizes to 400, never 415.
+/// Parse a JSON body with an explicit byte-size limit, matching the Axum `Json` extractor.
+///
+/// Content-Type is checked first: media type `application/json` or `application/*+json`
+/// (case-insensitive, parameters after `;` ignored) is accepted; missing or other media
+/// types are rejected as 400 [`INVALID_JSON_BODY_MESSAGE`], never 415. Then body length over
+/// `max_bytes` yields 413 (`AppError::PayloadTooLarge`), and only then is the body parsed as
+/// JSON, with malformed input yielding 400 [`INVALID_JSON_BODY_MESSAGE`].
 pub fn parse_json_body<T: DeserializeOwned>(
     headers: &HeaderMap,
     body: &[u8],

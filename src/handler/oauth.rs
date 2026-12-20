@@ -305,7 +305,11 @@ pub async fn oauth_initiate_op(
 ) -> Result<HttpReply, OpError> {
     let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
     if !SUPPORTED_PROVIDERS.contains(&provider) {
-        return Err(oauth_error(state, provider, AppError::OAuthProviderNotFound));
+        return Err(oauth_error(
+            state,
+            provider,
+            AppError::OAuthProviderNotFound,
+        ));
     }
 
     if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, provider, "initiate").await {
@@ -349,7 +353,11 @@ pub async fn oauth_link_initiate_op(
 ) -> Result<HttpReply, OpError> {
     let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return Err(oauth_error(state, &provider, AppError::OAuthProviderNotFound));
+        return Err(oauth_error(
+            state,
+            &provider,
+            AppError::OAuthProviderNotFound,
+        ));
     }
 
     if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "initiate").await {
@@ -543,7 +551,11 @@ async fn handle_callback_internal(
 ) -> Result<HttpReply, OpError> {
     let provider = params.provider;
     if !SUPPORTED_PROVIDERS.contains(&provider) {
-        return Err(oauth_error(state, provider, AppError::OAuthProviderNotFound));
+        return Err(oauth_error(
+            state,
+            provider,
+            AppError::OAuthProviderNotFound,
+        ));
     }
 
     let rate_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
@@ -658,8 +670,8 @@ async fn handle_callback_internal(
                     },
                 )?
             } else {
-                let location = HeaderValue::from_str(sanitized_redirect)
-                    .map_err(|_| AppError::Internal)?;
+                let location =
+                    HeaderValue::from_str(sanitized_redirect).map_err(|_| AppError::Internal)?;
                 HttpReply::redirect(StatusCode::FOUND, location)
             };
 
@@ -719,8 +731,8 @@ async fn handle_callback_internal(
                 HttpReply::json(StatusCode::OK, &account)?
             } else {
                 let sanitized_redirect = safe_oauth_redirect(&redirect_url);
-                let location = HeaderValue::from_str(sanitized_redirect)
-                    .map_err(|_| AppError::Internal)?;
+                let location =
+                    HeaderValue::from_str(sanitized_redirect).map_err(|_| AppError::Internal)?;
                 HttpReply::redirect(StatusCode::FOUND, location)
             };
 
@@ -757,7 +769,11 @@ pub async fn link_account_op(
     req: LinkRequest,
 ) -> Result<HttpReply, OpError> {
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return Err(oauth_error(state, &provider, AppError::OAuthProviderNotFound));
+        return Err(oauth_error(
+            state,
+            &provider,
+            AppError::OAuthProviderNotFound,
+        ));
     }
     let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
     if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "link").await {
@@ -814,7 +830,11 @@ pub async fn unlink_account_op(
     body: Result<FreshProofRequest, JsonBodyError>,
 ) -> Result<HttpReply, OpError> {
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return Err(oauth_error(state, &provider, AppError::OAuthProviderNotFound));
+        return Err(oauth_error(
+            state,
+            &provider,
+            AppError::OAuthProviderNotFound,
+        ));
     }
 
     let request = body.map_err(OpError::from)?;
@@ -1162,10 +1182,7 @@ mod tests {
         let url = "https://accounts.google.com/o/oauth2/v2/auth?state=abc";
 
         let mut headers = HeaderMap::new();
-        headers.insert(
-            header::ACCEPT,
-            HeaderValue::from_static("application/json"),
-        );
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         let reply = initiate_response(&headers, url.to_string(), cookie).unwrap();
         assert_eq!(reply.status, StatusCode::OK);
         assert!(header_values(&reply.headers, header::LOCATION).is_empty());
@@ -1177,10 +1194,7 @@ mod tests {
         // in a second field.
         let mut split_headers = HeaderMap::new();
         split_headers.append(header::ACCEPT, HeaderValue::from_static("text/html"));
-        split_headers.append(
-            header::ACCEPT,
-            HeaderValue::from_static("application/json"),
-        );
+        split_headers.append(header::ACCEPT, HeaderValue::from_static("application/json"));
         let reply = initiate_response(&split_headers, url.to_string(), cookie).unwrap();
         assert_eq!(reply.status, StatusCode::OK);
         assert!(header_values(&reply.headers, header::LOCATION).is_empty());
@@ -1588,14 +1602,9 @@ mod tests {
         let ctx = RequestContext::new(HeaderMap::new(), None);
         let redirect_url = Some(format!("/{}", "a".repeat(MAX_REDIRECT_URL_LEN)));
 
-        let error = oauth_initiate_op(
-            &state,
-            "google",
-            &ctx,
-            InitiateQuery { redirect_url },
-        )
-        .await
-        .unwrap_err();
+        let error = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url })
+            .await
+            .unwrap_err();
 
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         assert!(has_clear_state_cookie(&error.headers));
@@ -1614,14 +1623,9 @@ mod tests {
         let peer = Some(format!("{ip}:4000").parse().unwrap());
         let ctx = RequestContext::new(HeaderMap::new(), peer);
 
-        let error = oauth_initiate_op(
-            &state,
-            "google",
-            &ctx,
-            InitiateQuery { redirect_url: None },
-        )
-        .await
-        .unwrap_err();
+        let error = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url: None })
+            .await
+            .unwrap_err();
 
         assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
         let retry_after = header_values(&error.headers, header::RETRY_AFTER)
@@ -1668,7 +1672,10 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(invalid_body.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(invalid_body.error.response_message(), "Invalid request body");
+        assert_eq!(
+            invalid_body.error.response_message(),
+            "Invalid request body"
+        );
         assert!(invalid_body.headers.is_empty());
     }
 }

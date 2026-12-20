@@ -3,12 +3,7 @@ use http::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "axum")]
-use axum::{
-    Router,
-    extract::State,
-    http::HeaderMap,
-    response::Response,
-};
+use axum::{Router, extract::State, http::HeaderMap, response::Response};
 
 use crate::{
     db::models::Session,
@@ -136,10 +131,7 @@ pub async fn list_sessions_op(
 }
 
 #[cfg(feature = "axum")]
-pub async fn list_sessions(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-) -> Response {
+pub async fn list_sessions(State(state): State<AppState>, auth_user: AuthUser) -> Response {
     op_response(list_sessions_op(&state, &auth_user).await)
 }
 
@@ -170,10 +162,7 @@ pub async fn delete_all_sessions_op(
 }
 
 #[cfg(feature = "axum")]
-pub async fn delete_all_sessions(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-) -> Response {
+pub async fn delete_all_sessions(State(state): State<AppState>, auth_user: AuthUser) -> Response {
     op_response(delete_all_sessions_op(&state, &auth_user).await)
 }
 

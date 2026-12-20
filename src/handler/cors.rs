@@ -1,4 +1,4 @@
-use axum::http::{
+use http::{
     Method,
     header::{HeaderName, HeaderValue},
 };
@@ -6,6 +6,64 @@ use std::str::FromStr;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::{config::Config, error::ConfigError};
+
+/// Framework-neutral CORS policy derived from [`Config`].
+///
+/// Empty `allowed_origins` denies all cross-origin requests by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorsPolicy {
+    pub allowed_origins: Vec<HeaderValue>,
+    pub allowed_methods: Vec<Method>,
+    pub allowed_headers: Vec<HeaderName>,
+    pub allow_credentials: bool,
+}
+
+impl CorsPolicy {
+    /// Parse and validate a [`CorsPolicy`] from the application configuration.
+    pub fn from_config(cfg: &Config) -> Result<Self, ConfigError> {
+        let mut allowed_origins = Vec::with_capacity(cfg.allowed_origins.len());
+        for raw in &cfg.allowed_origins {
+            let trimmed = raw.trim();
+            if trimmed == "*" {
+                continue;
+            }
+            let val = HeaderValue::from_str(trimmed).map_err(|source| ConfigError::InvalidOrigin {
+                value: trimmed.to_string(),
+                source,
+            })?;
+            allowed_origins.push(val);
+        }
+
+        let mut allowed_methods = Vec::with_capacity(cfg.allowed_methods.len());
+        for raw in &cfg.allowed_methods {
+            let trimmed = raw.trim();
+            let method =
+                Method::from_str(trimmed).map_err(|source| ConfigError::InvalidMethod {
+                    value: trimmed.to_string(),
+                    source,
+                })?;
+            allowed_methods.push(method);
+        }
+
+        let mut allowed_headers = Vec::with_capacity(cfg.allowed_headers.len());
+        for raw in &cfg.allowed_headers {
+            let trimmed = raw.trim();
+            let header =
+                HeaderName::from_str(trimmed).map_err(|source| ConfigError::InvalidHeader {
+                    value: trimmed.to_string(),
+                    source,
+                })?;
+            allowed_headers.push(header);
+        }
+
+        Ok(Self {
+            allowed_origins,
+            allowed_methods,
+            allowed_headers,
+            allow_credentials: true,
+        })
+    }
+}
 
 /// Construct a `CorsLayer` from the application configuration.
 ///
@@ -15,51 +73,18 @@ use crate::{config::Config, error::ConfigError};
 ///
 /// Returns an error if any origin, method, or header in `cfg` cannot be parsed.
 pub fn cors_layer(cfg: &Config) -> Result<CorsLayer, ConfigError> {
-    let mut origins = Vec::with_capacity(cfg.allowed_origins.len());
-    for raw in &cfg.allowed_origins {
-        let trimmed = raw.trim();
-        if trimmed == "*" {
-            continue;
-        }
-        let val = HeaderValue::from_str(trimmed).map_err(|source| ConfigError::InvalidOrigin {
-            value: trimmed.to_string(),
-            source,
-        })?;
-        origins.push(val);
-    }
-
-    let allow_origin = if origins.is_empty() {
+    let policy = CorsPolicy::from_config(cfg)?;
+    let allow_origin = if policy.allowed_origins.is_empty() {
         AllowOrigin::list([])
     } else {
-        AllowOrigin::list(origins)
+        AllowOrigin::list(policy.allowed_origins)
     };
-
-    let mut methods = Vec::with_capacity(cfg.allowed_methods.len());
-    for raw in &cfg.allowed_methods {
-        let trimmed = raw.trim();
-        let method = Method::from_str(trimmed).map_err(|source| ConfigError::InvalidMethod {
-            value: trimmed.to_string(),
-            source,
-        })?;
-        methods.push(method);
-    }
-
-    let mut headers = Vec::with_capacity(cfg.allowed_headers.len());
-    for raw in &cfg.allowed_headers {
-        let trimmed = raw.trim();
-        let header =
-            HeaderName::from_str(trimmed).map_err(|source| ConfigError::InvalidHeader {
-                value: trimmed.to_string(),
-                source,
-            })?;
-        headers.push(header);
-    }
 
     Ok(CorsLayer::new()
         .allow_origin(allow_origin)
-        .allow_methods(AllowMethods::list(methods))
-        .allow_headers(AllowHeaders::list(headers))
-        .allow_credentials(true))
+        .allow_methods(AllowMethods::list(policy.allowed_methods))
+        .allow_headers(AllowHeaders::list(policy.allowed_headers))
+        .allow_credentials(policy.allow_credentials))
 }
 
 #[cfg(test)]

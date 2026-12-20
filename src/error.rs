@@ -2,12 +2,12 @@ use std::num::ParseIntError;
 
 use axum::{
     Json,
-    http::{
-        StatusCode,
-        header::{InvalidHeaderName, InvalidHeaderValue},
-        method::InvalidMethod,
-    },
     response::{IntoResponse, Response},
+};
+use http::{
+    StatusCode,
+    header::{HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue},
+    method::InvalidMethod,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +106,14 @@ pub enum ErrorCode {
 pub struct ErrorResponse {
     pub code: ErrorCode,
     pub message: String,
+}
+
+/// Framework-neutral HTTP error reply produced by [`AppError::into_http_reply`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpReply {
+    pub status: StatusCode,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: ErrorResponse,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -710,9 +718,9 @@ pub(crate) fn truncate_for_log(input: &str) -> &str {
     }
 }
 
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        match &self {
+impl AppError {
+    fn log_error(&self) {
+        match self {
             Self::Config(err) => tracing::error!(error = %err, "configuration error"),
             Self::Database(err) => tracing::error!(error = %err, "internal database error"),
             Self::DatabaseUnavailable(err) => tracing::error!(error = %err, "database unavailable"),
@@ -785,20 +793,23 @@ impl IntoResponse for AppError {
                 tracing::error!("transactions not supported on this database deployment")
             }
         }
+    }
+
+    /// Render this error into a framework-neutral HTTP reply, emitting structured logs.
+    #[must_use]
+    pub fn into_http_reply(self) -> HttpReply {
+        self.log_error();
 
         let retry_after = match &self {
             Self::OAuthRateLimitExceeded { retry_after } => *retry_after,
             _ => None,
         };
         let status = self.status_code();
-        let payload = ErrorResponse::from(&self);
-        let mut resp = (status, Json(payload)).into_response();
+        let body = ErrorResponse::from(&self);
+        let mut headers = Vec::new();
 
         if let Some(secs) = retry_after {
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from(secs),
-            );
+            headers.push((http::header::RETRY_AFTER, HeaderValue::from(secs)));
         }
 
         // RFC 6750 §3.1: Bearer 401s must carry a WWW-Authenticate challenge.
@@ -806,14 +817,27 @@ impl IntoResponse for AppError {
             self,
             Self::SessionNotFound | Self::SessionExpired | Self::SessionInvalid
         ) {
-            resp.headers_mut().insert(
-                axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static(
-                    r#"Bearer realm="metal-auth", error="invalid_token""#,
-                ),
-            );
+            headers.push((
+                http::header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(r#"Bearer realm="metal-auth", error="invalid_token""#),
+            ));
         }
 
+        HttpReply {
+            status,
+            headers,
+            body,
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let reply = self.into_http_reply();
+        let mut resp = (reply.status, Json(reply.body)).into_response();
+        for (name, value) in reply.headers {
+            resp.headers_mut().insert(name, value);
+        }
         resp
     }
 }

@@ -207,3 +207,18 @@ required-features = ["postgres", "axum"]
 name = "user_row_lock_strength_test"
 path = "tests/user_row_lock_strength_test.rs"
 required-features = ["postgres", "axum"]
+
+[[test]]
+name = "mysql_e2e_test"
+path = "tests/mysql_e2e_test.rs"
+required-features = ["mysql", "axum"]
+
+[[test]]
+name = "mongo_e2e_test"
+path = "tests/mongo_e2e_test.rs"
+required-features = ["mongodb", "axum"]
+
+[[test]]
+name = "dotenv_isolation_test"
+path = "tests/dotenv_isolation_test.rs"
+required-features = ["postgres", "axum"]

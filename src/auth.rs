@@ -23,6 +23,61 @@ pub use models::*;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use service::{AuthService, AuthServiceImpl, AuthenticatedLogin};
 
+/// Framework-neutral authentication core holding validated [`AppState`].
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[derive(Clone)]
+pub struct AuthCore {
+    state: AppState,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+impl AuthCore {
+    /// Initializes an `AuthCore` instance with the given configuration and a default `EmailDispatcher`.
+    pub async fn new(cfg: Config) -> Result<Self, AppError> {
+        let dispatcher = state::create_email_dispatcher(&cfg, None);
+        Self::with_dispatcher(cfg, dispatcher).await
+    }
+
+    /// Initializes an `AuthCore` instance from the process environment.
+    pub async fn from_env() -> Result<Self, AppError> {
+        Self::new(Config::from_env()?).await
+    }
+
+    /// Initializes an `AuthCore` instance with the given configuration and a configured [`SharedEmailSender`].
+    pub async fn with_email_sender(
+        cfg: Config,
+        sender: SharedEmailSender,
+    ) -> Result<Self, AppError> {
+        let dispatcher = state::create_email_dispatcher(&cfg, Some(sender));
+        Self::with_dispatcher(cfg, dispatcher).await
+    }
+
+    /// Constructs an `AuthCore` instance with an explicit [`EmailDispatcher`].
+    pub async fn with_dispatcher(
+        cfg: Config,
+        dispatcher: Arc<EmailDispatcher>,
+    ) -> Result<Self, AppError> {
+        let state = AppState::with_dispatcher_for_backend(cfg, dispatcher).await?;
+        Self::from_state(state)
+    }
+
+    /// Constructs an `AuthCore` instance from an existing [`AppState`].
+    pub fn from_state(state: AppState) -> Result<Self, AppError> {
+        state.config.validate()?;
+        Ok(Self { state })
+    }
+
+    /// Returns a reference to the inner [`AppState`].
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Consumes the `AuthCore` instance and returns the inner [`AppState`].
+    pub fn into_state(self) -> AppState {
+        self.state
+    }
+}
+
 /// Main authentication facade providing the configured HTTP [`Router`].
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 #[derive(Clone)]
@@ -37,8 +92,8 @@ impl Auth {
     /// Reads no environment and no file: everything, including the auth settings, comes
     /// from `cfg`.
     pub async fn new(cfg: Config) -> Result<Self, AppError> {
-        let dispatcher = state::create_email_dispatcher(&cfg, None);
-        Self::with_dispatcher(cfg, dispatcher).await
+        let core = AuthCore::new(cfg).await?;
+        Self::from_state(core.into_state())
     }
 
     /// Initializes an `Auth` instance from the process environment.
@@ -46,7 +101,8 @@ impl Auth {
     /// The only constructor that reads the environment. A deployment that configures the
     /// library from env calls this instead of [`Auth::new`].
     pub async fn from_env() -> Result<Self, AppError> {
-        Self::new(Config::from_env()?).await
+        let core = AuthCore::from_env().await?;
+        Self::from_state(core.into_state())
     }
 
     /// Initializes an `Auth` instance with the given configuration and a configured [`SharedEmailSender`].
@@ -54,8 +110,8 @@ impl Auth {
         cfg: Config,
         sender: SharedEmailSender,
     ) -> Result<Self, AppError> {
-        let dispatcher = state::create_email_dispatcher(&cfg, Some(sender));
-        Self::with_dispatcher(cfg, dispatcher).await
+        let core = AuthCore::with_email_sender(cfg, sender).await?;
+        Self::from_state(core.into_state())
     }
 
     /// Constructs an `Auth` instance with an explicit [`EmailDispatcher`].
@@ -63,8 +119,8 @@ impl Auth {
         cfg: Config,
         dispatcher: Arc<EmailDispatcher>,
     ) -> Result<Self, AppError> {
-        let state = AppState::with_dispatcher_for_backend(cfg, dispatcher).await?;
-        Self::from_state(state)
+        let core = AuthCore::with_dispatcher(cfg, dispatcher).await?;
+        Self::from_state(core.into_state())
     }
 
     /// Constructs an `Auth` instance from an existing [`AppState`].

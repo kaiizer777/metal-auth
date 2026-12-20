@@ -54,14 +54,13 @@ where
     }
 }
 
-/// Axum middleware enforcing session authentication via cookie or bearer token.
-pub async fn require_auth(
-    State(state): State<AppState>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response<Body>, AppError> {
-    let raw_id = read_session_cookie(req.headers(), &state.config.session.cookie_name)
-        .or_else(|| read_bearer_token(req.headers()))
+/// Framework-neutral session resolution from cookie or bearer token.
+pub async fn resolve_auth_session(
+    state: &AppState,
+    headers: &http::HeaderMap,
+) -> Result<(AuthUser, Session), AppError> {
+    let raw_id = read_session_cookie(headers, &state.config.session.cookie_name)
+        .or_else(|| read_bearer_token(headers))
         .ok_or_else(|| AppError::from_code(ErrorCode::SessionNotFound))?;
 
     let session = state.session_service.get_session(&raw_id).await?;
@@ -71,6 +70,16 @@ pub async fn require_auth(
         session_hash: session.token_hash.clone(),
         session_type: session.session_type.clone(),
     };
+    Ok((auth_user, session))
+}
+
+/// Axum middleware enforcing session authentication via cookie or bearer token.
+pub async fn require_auth(
+    State(state): State<AppState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Result<Response<Body>, AppError> {
+    let (auth_user, session) = resolve_auth_session(&state, req.headers()).await?;
 
     // Share the validated row with handlers (e.g. GET /auth/session) so they
     // don't re-SELECT the same session `require_auth` just checked and touched.

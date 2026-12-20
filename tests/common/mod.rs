@@ -4,6 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "axum")]
 use axum::{
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode, header},
@@ -236,6 +237,7 @@ pub async fn truncate_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 /// Structured test response envelope providing parsed JSON, status, raw body string, and headers.
 #[derive(Debug, Clone)]
+#[cfg(feature = "axum")]
 pub struct TestResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -243,6 +245,7 @@ pub struct TestResponse {
     pub body_str: String,
 }
 
+#[cfg(feature = "axum")]
 impl TestResponse {
     pub async fn from_response(resp: axum::response::Response) -> Self {
         let status = resp.status();
@@ -282,6 +285,7 @@ impl TestResponse {
 
 /// Shared test harness managing an in-memory Axum router, live PostgreSQL connection pool,
 /// capturing email sender, and synchronous dispatch helpers.
+#[cfg(feature = "axum")]
 #[derive(Clone)]
 pub struct TestApp {
     pub router: axum::Router,
@@ -306,6 +310,7 @@ fn unique_test_client_ip() -> String {
     format!("203.0.{}.{}", (n / 254) % 256 + 1, n % 254 + 1)
 }
 
+#[cfg(feature = "axum")]
 impl TestApp {
     /// Dispatches an arbitrary HTTP request against the test router.
     pub async fn dispatch(&self, req: Request<Body>) -> TestResponse {

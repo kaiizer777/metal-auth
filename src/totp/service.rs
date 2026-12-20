@@ -995,6 +995,7 @@ mod tests {
         session::SessionService,
         totp::crypto::{TOTP_STEP_SECS, current_totp_counter, generate_totp},
     };
+    #[cfg(feature = "axum")]
     use axum::{
         Json,
         body::to_bytes,
@@ -2888,6 +2889,7 @@ mod tests {
         assert_eq!(count_rows(&ctx.pool, "sessions", user_id).await, 0);
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn auth_router_without_totp_routes_refuses_a_two_factor_login() {
         use crate::handler::auth::routes_with_state;

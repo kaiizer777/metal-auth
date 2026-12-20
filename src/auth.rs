@@ -1,7 +1,10 @@
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use std::sync::Arc;
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 use axum::Router;
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
@@ -9,7 +12,6 @@ use crate::{
     config::Config,
     email::{dispatcher::EmailDispatcher, hook::SharedEmailSender},
     error::AppError,
-    handler,
     state::{self, AppState},
 };
 
@@ -18,7 +20,11 @@ pub mod models;
 pub mod service;
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use crate::handler::auth_routes;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use crate::handler::auth::routes as auth_routes;
 pub use models::*;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use service::{AuthService, AuthServiceImpl, AuthenticatedLogin};
@@ -79,13 +85,19 @@ impl AuthCore {
 }
 
 /// Main authentication facade providing the configured HTTP [`Router`].
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 #[derive(Clone)]
 pub struct Auth {
     pub router: Router,
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 impl Auth {
     /// Initializes an `Auth` instance with the given configuration and a default `EmailDispatcher`.
     ///
@@ -126,7 +138,7 @@ impl Auth {
     /// Constructs an `Auth` instance from an existing [`AppState`].
     pub fn from_state(state: AppState) -> Result<Self, AppError> {
         state.config.validate()?;
-        let router = handler::create_router(state)?;
+        let router = crate::adapter::axum::router::create_router(state)?;
         Ok(Self { router })
     }
 

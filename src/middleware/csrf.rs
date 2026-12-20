@@ -254,24 +254,6 @@ pub async fn compute_csrf_cookie_repair(
     }
 }
 
-/// Attach the session-bound CSRF cookie on safe methods when the
-/// presented cookie differs from the session's stored token.
-pub async fn maybe_attach_csrf_cookie(
-    req: Request<Body>,
-    next: Next,
-    state: &AppState,
-) -> Result<Response<Body>, AppError> {
-    let extension_session = req.extensions().get::<Session>().cloned();
-    let repair_cookie = compute_csrf_cookie_repair(req.headers(), extension_session, state).await?;
-    let mut response = next.run(req).await;
-
-    if let Some(cookie_hv) = repair_cookie {
-        response.headers_mut().append("set-cookie", cookie_hv);
-    }
-
-    Ok(response)
-}
-
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;

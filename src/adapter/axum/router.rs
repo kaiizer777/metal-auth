@@ -13,11 +13,9 @@ use tower_http::trace::TraceLayer;
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use crate::adapter::axum::middleware::security_headers_middleware;
-use crate::{
-    config::Config,
-    error::{AppError, ConfigError},
-    handler::cors::CorsPolicy,
-};
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+use crate::error::AppError;
+use crate::{config::Config, error::ConfigError, handler::cors::CorsPolicy};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use crate::{
     handler::{auth, oauth, require_totp_key, session, totp},

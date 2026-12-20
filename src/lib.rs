@@ -64,13 +64,13 @@
 //! - [`session`]: Extension module reserved for future phase stateful session storage backends and lifecycle policies.
 //! - [`oauth`]: Extension module reserved for future phase OAuth2 and OpenID Connect (OIDC) identity provider integrations.
 
+pub mod adapter;
 pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod email;
 pub mod error;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod handler;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
@@ -83,7 +83,12 @@ pub mod totp;
 
 pub use auth::UserResponse;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use auth::{Auth, AuthService, AuthServiceImpl, AuthenticatedLogin};
+pub use auth::{AuthService, AuthServiceImpl, AuthenticatedLogin};
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use auth::Auth;
 pub use config::{
     AppConfig, Config, DatabaseBackend, MongoConfig, OAuthConfig, ProviderConfig, RateLimitConfig,
     SessionConfig, TotpConfig, redact_url,
@@ -106,11 +111,23 @@ pub use email::{
     PasswordResetEmailPayload, SharedEmailSender, VerificationEmailPayload,
 };
 pub use error::{AppError, AppResult, ConfigError, DbError, ErrorCode, ErrorResponse};
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use handler::{
+    auth::routes as auth_routes, oauth::routes as oauth_routes, session::routes as session_routes,
+    totp::routes as totp_routes,
+};
+#[cfg(feature = "axum")]
+pub use adapter::axum::middleware::security_headers_middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use handler::{auth_routes, oauth_routes, session_routes, totp_routes};
-pub use middleware::security_headers_middleware;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use middleware::{AuthUser, csrf_middleware, require_auth};
+pub use middleware::AuthUser;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use adapter::axum::middleware::{csrf_middleware, require_auth};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use oauth::{
     AppleProvider, DiscordProvider, FacebookProvider, GitHubProvider, GoogleProvider,

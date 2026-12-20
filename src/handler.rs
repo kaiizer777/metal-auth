@@ -10,14 +10,32 @@ use crate::{
     error::{AppError, ConfigError},
 };
 
-#[cfg(feature = "axum")]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use crate::adapter::axum::router::create_router;
+
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub mod auth;
 pub mod cors;
-#[cfg(feature = "axum")]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub mod oauth;
-#[cfg(feature = "axum")]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub mod session;
-#[cfg(feature = "axum")]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub mod totp;
 
 /// Client address for audit logs and rate-limit keys.

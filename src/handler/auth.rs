@@ -1454,13 +1454,18 @@ mod tests {
             token: dynamic_token,
         };
 
-        let _ = verify_email(
+        let first = verify_email(
             State(state.clone()),
             HeaderMap::new(),
             PeerAddr(None),
             Ok(Json(payload.clone())),
         )
         .await;
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "one request must consume one limiter attempt"
+        );
 
         let resp = verify_email(
             State(state),
@@ -1591,13 +1596,18 @@ mod tests {
             new_password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
         };
 
-        let _ = reset_password(
+        let first = reset_password(
             State(state.clone()),
             HeaderMap::new(),
             PeerAddr(None),
             Ok(Json(payload.clone())),
         )
         .await;
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "one request must consume one limiter attempt"
+        );
 
         let resp = reset_password(
             State(state),
@@ -1916,6 +1926,151 @@ mod tests {
     fn unique_peer_ip() -> String {
         let bytes = uuid::Uuid::new_v4().into_bytes();
         format!("10.{}.{}.{}", bytes[0], bytes[1], bytes[2])
+    }
+
+    #[cfg(feature = "postgres")]
+    fn state_with_in_memory_limiter(max_attempts: u32) -> AuthHandlerState {
+        let mut state = create_test_state();
+        state.config = Some(Arc::new(limited_config(max_attempts)));
+        state.rate_limiter = Some(Arc::new(
+            RateLimiter::with_config(
+                RateLimitConfig {
+                    enabled: true,
+                    max_attempts,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        ));
+        state
+    }
+
+    #[cfg(feature = "postgres")]
+    fn router_with_in_memory_limiter(max_attempts: u32) -> Router {
+        routes_with_state(state_with_in_memory_limiter(max_attempts)).expect("auth routes")
+    }
+
+    #[cfg(feature = "postgres")]
+    fn body_rejection_request(
+        uri: &str,
+        ip: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri)
+            .header("x-forwarded-for", ip);
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        builder
+            .body(axum::body::Body::from(body.as_bytes().to_vec()))
+            .unwrap()
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn assert_body_rejections_charge_ip_limiter(uri: &str) {
+        use tower::ServiceExt;
+
+        let app = router_with_in_memory_limiter(1);
+        let variants: [(Option<&str>, &str); 3] = [
+            (Some("application/json"), "{not valid json"),
+            (None, "{}"),
+            (Some("text/plain"), "{}"),
+        ];
+
+        for (content_type, body) in variants {
+            let ip = unique_peer_ip();
+
+            let first = app
+                .clone()
+                .oneshot(body_rejection_request(uri, &ip, content_type, body))
+                .await
+                .unwrap();
+            assert_eq!(
+                first.status(),
+                StatusCode::BAD_REQUEST,
+                "{uri} {content_type:?}: body rejection"
+            );
+            let err: ErrorResponse =
+                serde_json::from_slice(&to_bytes(first.into_body(), 1024).await.unwrap()).unwrap();
+            assert_eq!(err.code, ErrorCode::ValidationError);
+            assert_eq!(err.message, "Invalid request body");
+
+            let second = app
+                .clone()
+                .oneshot(body_rejection_request(uri, &ip, content_type, body))
+                .await
+                .unwrap();
+            assert_eq!(
+                second.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{uri} {content_type:?}: exhausted IP"
+            );
+            assert!(second.headers().contains_key(header::RETRY_AFTER));
+            let err: ErrorResponse =
+                serde_json::from_slice(&to_bytes(second.into_body(), 1024).await.unwrap()).unwrap();
+            assert_eq!(err.code, ErrorCode::RateLimitExceeded);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn verify_body_rejections_charge_ip_limiter() {
+        assert_body_rejections_charge_ip_limiter("/verify").await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn reset_password_body_rejections_charge_ip_limiter() {
+        assert_body_rejections_charge_ip_limiter("/password/reset").await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn verify_oversized_body_charges_ip_limiter() {
+        use axum::extract::DefaultBodyLimit;
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route(
+                "/verify",
+                axum::routing::post(verify_email).layer(DefaultBodyLimit::max(64)),
+            )
+            .with_state(state_with_in_memory_limiter(1));
+        let ip = unique_peer_ip();
+        let oversized = format!("{{\"token\":\"{}\"}}", "a".repeat(200));
+
+        let first = app
+            .clone()
+            .oneshot(body_rejection_request(
+                "/verify",
+                &ip,
+                Some("application/json"),
+                &oversized,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let err: ErrorResponse =
+            serde_json::from_slice(&to_bytes(first.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(err.message, "Request body too large");
+
+        let second = app
+            .oneshot(body_rejection_request(
+                "/verify",
+                &ip,
+                Some("application/json"),
+                &oversized,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(second.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[cfg(feature = "postgres")]
@@ -2309,13 +2464,13 @@ mod core_tests {
 
     use super::*;
 
-    async fn state_with_exhausted_ip_limiter() -> AuthHandlerState {
+    fn state_with_ip_limiter(max_attempts: u32) -> AuthHandlerState {
         let mut state = create_test_state();
         let limiter = Arc::new(
             RateLimiter::with_config(
                 RateLimitConfig {
                     enabled: true,
-                    max_attempts: 1,
+                    max_attempts,
                     window_secs: 60,
                     login_cooldown_secs: 300,
                 },
@@ -2323,12 +2478,35 @@ mod core_tests {
             )
             .expect("valid rate limit config"),
         );
-        limiter
+        state.rate_limiter = Some(limiter);
+        state
+    }
+
+    async fn state_with_exhausted_ip_limiter() -> AuthHandlerState {
+        let state = state_with_ip_limiter(1);
+        state
+            .rate_limiter
+            .as_ref()
+            .expect("limiter")
             .check_ip("127.0.0.1")
             .await
             .expect("first attempt admitted");
-        state.rate_limiter = Some(limiter);
         state
+    }
+
+    fn assert_rate_limited_with_retry_after(error: OpError) {
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(matches!(
+            &error.error,
+            AppError::RateLimitExceededWithRetry(_)
+        ));
+        let reply = error.error.into_http_reply();
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(name, _)| *name == header::RETRY_AFTER)
+        );
     }
 
     #[tokio::test]
@@ -2368,5 +2546,83 @@ mod core_tests {
         .unwrap_err();
 
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn verify_email_op_checks_limiter_before_validation() {
+        let state = state_with_exhausted_ip_limiter().await;
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let error = verify_email_op(
+            &state,
+            &ctx,
+            VerifyEmailRequest {
+                token: "not-a-valid-hex-token".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_rate_limited_with_retry_after(error);
+    }
+
+    #[tokio::test]
+    async fn verify_email_op_charges_limiter_once_and_rejects_invalid_token() {
+        let state = state_with_ip_limiter(2);
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let invalid = || VerifyEmailRequest {
+            token: "not-a-valid-hex-token".to_string(),
+        };
+
+        for attempt in 1..=2 {
+            let error = verify_email_op(&state, &ctx, invalid()).await.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "attempt {attempt}");
+            assert!(matches!(&error.error, AppError::InvalidToken));
+        }
+
+        let error = verify_email_op(&state, &ctx, invalid()).await.unwrap_err();
+        assert_rate_limited_with_retry_after(error);
+    }
+
+    #[tokio::test]
+    async fn reset_password_op_checks_limiter_before_validation() {
+        let state = state_with_exhausted_ip_limiter().await;
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let error = reset_password_op(
+            &state,
+            &ctx,
+            PasswordResetConfirmRequest {
+                token: "short-token".to_string(),
+                new_password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_rate_limited_with_retry_after(error);
+    }
+
+    #[tokio::test]
+    async fn reset_password_op_charges_limiter_once_and_rejects_invalid_token() {
+        let state = state_with_ip_limiter(2);
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let invalid = || PasswordResetConfirmRequest {
+            token: "short-token".to_string(),
+            new_password: format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+        };
+
+        for attempt in 1..=2 {
+            let error = reset_password_op(&state, &ctx, invalid())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "attempt {attempt}");
+            assert!(matches!(&error.error, AppError::InvalidToken));
+        }
+
+        let error = reset_password_op(&state, &ctx, invalid())
+            .await
+            .unwrap_err();
+        assert_rate_limited_with_retry_after(error);
     }
 }

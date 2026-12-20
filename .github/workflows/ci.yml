@@ -59,8 +59,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Build only: the lib test target compiles without `sqlx` (config tests fail without a
-      # backend feature), so this job proves the crate links with zero backends, not that it tests.
+      # Proves the crate builds without axum or backend features and that the
+      # zero-feature transport tests and the shared test harness still compile.
       - run: cargo check --locked --no-default-features
       - run: cargo build --locked --no-default-features
       - run: |
@@ -76,6 +76,25 @@ jobs:
             exit 1
           fi
       - run: cargo test --locked --test core_transport_tests --no-default-features
+      - run: cargo check --locked --test oauth_store_test --no-default-features
+
+  no-axum-backends:
+    name: No-Axum Backend (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [postgres, mysql, mongodb]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --all-targets --no-default-features --features ${{ matrix.backend }}
+      - run: cargo clippy --locked --all-targets --no-default-features --features ${{ matrix.backend }} -- -D warnings
+      - run: cargo test --locked --test core_transport_tests --no-default-features --features ${{ matrix.backend }}
 
   unit-tests:
     name: Unit Tests

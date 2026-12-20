@@ -1165,10 +1165,7 @@ mod tests {
         assert!(wants_oauth_json(&bearer_headers, None));
     }
 
-    fn header_values<'a>(
-        headers: &'a [(HeaderName, HeaderValue)],
-        name: HeaderName,
-    ) -> Vec<&'a str> {
+    fn header_values(headers: &[(HeaderName, HeaderValue)], name: HeaderName) -> Vec<&str> {
         headers
             .iter()
             .filter(|(header_name, _)| *header_name == name)
@@ -1550,6 +1547,7 @@ mod tests {
         assert_eq!(err.message, "Request body too large");
     }
 
+    #[cfg(feature = "postgres")]
     fn has_clear_state_cookie(headers: &[(HeaderName, HeaderValue)]) -> bool {
         header_values(headers, header::SET_COOKIE)
             .iter()

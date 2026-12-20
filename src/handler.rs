@@ -332,6 +332,7 @@ pub fn require_totp_key(config: Option<&Config>) -> Result<(), AppError> {
 
 #[cfg(all(test, feature = "axum"))]
 mod tests {
+    #[cfg(feature = "postgres")]
     use super::*;
     #[cfg(feature = "postgres")]
     use crate::config::Config;

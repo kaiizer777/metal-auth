@@ -1,15 +1,12 @@
-#[cfg(feature = "axum")]
-use std::net::IpAddr;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::AppError;
-#[cfg(feature = "axum")]
-use crate::{config::Config, error::ConfigError};
+use crate::config::Config;
+use crate::error::{AppError, ConfigError};
 
 #[cfg(feature = "axum")]
 pub use crate::adapter::axum::router::PeerAddr;
@@ -72,8 +69,7 @@ pub use totp::routes as totp_routes;
 /// trusted proxy appends one entry); a short list or a value that does not parse falls
 /// back to the peer. `X-Real-IP` is never consulted. Missing both yields `None`; callers
 /// that need a key collapse to `127.0.0.1`.
-#[cfg(feature = "axum")]
-pub(crate) fn resolve_client_ip(
+pub fn resolve_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     trust_proxy_hops: u8,
@@ -90,7 +86,6 @@ pub(crate) fn resolve_client_ip(
 ///
 /// Reading only the first field would let a client-supplied value outrank the entry a
 /// trusted proxy appended in a later field.
-#[cfg(feature = "axum")]
 fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
     let mut remaining = usize::from(hops).checked_sub(1)?;
     let values: Vec<&str> = headers
@@ -111,17 +106,11 @@ fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
 }
 
 /// Fallback rate-limit/audit key when no client address can be resolved.
-#[cfg(feature = "axum")]
 pub(crate) const COLLAPSED_CLIENT_IP: &str = "127.0.0.1";
 
 /// Rate-limit/audit key form of [`resolve_client_ip`], collapsed to
 /// [`COLLAPSED_CLIENT_IP`] when neither a peer nor a trusted forwarded entry exists.
-#[cfg(feature = "axum")]
-pub(crate) fn client_ip(
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    trust_proxy_hops: u8,
-) -> String {
+pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy_hops: u8) -> String {
     resolve_client_ip(headers, peer, trust_proxy_hops)
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| COLLAPSED_CLIENT_IP.to_string())
@@ -190,13 +179,134 @@ pub struct RouteSpec {
     pub path: &'static str,
 }
 
-/// Parse a JSON body with an explicit byte-size limit, preserving 413/400 semantics.
-pub fn parse_json_body<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Result<T, AppError> {
-    if body.len() > max_bytes {
-        return Err(AppError::PayloadTooLarge);
+/// Wire message shared by every rejected JSON request body except an oversized one.
+pub const INVALID_JSON_BODY_MESSAGE: &str = "Invalid request body";
+
+/// Failure class of a rejected JSON request body, shared by neutral parsing and the
+/// Axum extractor path so both emit the same status and envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonBodyError {
+    PayloadTooLarge,
+    Invalid,
+}
+
+impl JsonBodyError {
+    /// Classify an extractor rejection status: 413 stays 413, everything else is 400.
+    pub fn from_status(status: StatusCode) -> Self {
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::PayloadTooLarge
+        } else {
+            Self::Invalid
+        }
     }
-    serde_json::from_slice(body)
-        .map_err(|_| AppError::ValidationError("invalid JSON request body".into()))
+}
+
+impl From<JsonBodyError> for AppError {
+    fn from(error: JsonBodyError) -> Self {
+        match error {
+            JsonBodyError::PayloadTooLarge => AppError::PayloadTooLarge,
+            JsonBodyError::Invalid => {
+                AppError::ValidationError(INVALID_JSON_BODY_MESSAGE.to_owned())
+            }
+        }
+    }
+}
+
+impl From<JsonBodyError> for OpError {
+    fn from(error: JsonBodyError) -> Self {
+        Self::from(AppError::from(error))
+    }
+}
+
+/// Neutral failure returned by every extracted endpoint operation.
+///
+/// Failures are never returned as `Ok(HttpReply)`; `headers` carries only extra headers the
+/// failure attaches in addition to the ones `AppError` already owns (cleared state cookies,
+/// TOTP `Retry-After`).
+#[derive(Debug)]
+pub struct OpError {
+    pub error: AppError,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl OpError {
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.error.status_code()
+    }
+}
+
+impl From<AppError> for OpError {
+    fn from(error: AppError) -> Self {
+        Self {
+            error,
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// Convert an operation result into an Axum response, appending extra failure headers.
+#[cfg(feature = "axum")]
+pub(crate) fn op_response(result: Result<HttpReply, OpError>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    match result {
+        Ok(reply) => reply.into_response(),
+        Err(OpError { error, headers }) => {
+            let mut response = error.into_response();
+            for (name, value) in headers {
+                response.headers_mut().append(name, value);
+            }
+            response
+        }
+    }
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(http::header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let media_type = value.split(';').next().unwrap_or("").trim();
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    if !kind.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    subtype.eq_ignore_ascii_case("json")
+        || subtype
+            .len()
+            .checked_sub("+json".len())
+            .is_some_and(|start| {
+                start > 0
+                    && subtype
+                        .get(start..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
+            })
+}
+
+/// Parse a JSON body with an explicit byte-size limit, matching the Axum `Json` extractor:
+/// `application/json` or `application/*+json` is required first, then the size limit, then
+/// the JSON syntax. A missing or non-JSON Content-Type normalizes to 400, never 415.
+pub fn parse_json_body<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<T, AppError> {
+    if !is_json_content_type(headers) {
+        return Err(JsonBodyError::Invalid.into());
+    }
+    if body.len() > max_bytes {
+        return Err(JsonBodyError::PayloadTooLarge.into());
+    }
+    serde_json::from_slice(body).map_err(|_| JsonBodyError::Invalid.into())
 }
 
 /// Refuse a config whose TOTP encryption key is absent or unusable.
@@ -204,8 +314,7 @@ pub fn parse_json_body<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Re
 /// Minting a challenge needs no key, but verifying one decrypts the stored secret, so a
 /// keyless router issues challenges it can never redeem. `None` (no config at all) can be
 /// proved just as little, so it is refused the same way. Fail at construction instead.
-#[cfg(feature = "axum")]
-pub(crate) fn require_totp_key(config: Option<&Config>) -> Result<(), AppError> {
+pub fn require_totp_key(config: Option<&Config>) -> Result<(), AppError> {
     let config = config.ok_or(ConfigError::InvalidValue {
         field: "totp.encryption_key",
         reason: "must be set to enable totp",
@@ -521,107 +630,6 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    fn peer(addr: &str) -> PeerAddr {
-        PeerAddr(Some(addr.parse().expect("test peer address")))
-    }
-
-    fn forwarded(value: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", value.parse().expect("header value"));
-        headers
-    }
-
-    #[test]
-    fn client_ip_defaults_to_peer_and_ignores_forwarded_header() {
-        let headers = forwarded("203.0.113.9");
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 0),
-            "10.0.0.1",
-            "hops=0 must never read the client-supplied header"
-        );
-    }
-
-    #[test]
-    fn client_ip_ignores_forwarded_header_without_a_peer() {
-        let headers = forwarded("203.0.113.9");
-        assert_eq!(client_ip(&headers, None, 0), "127.0.0.1");
-    }
-
-    #[test]
-    fn client_ip_takes_nth_entry_from_the_right() {
-        let headers = forwarded("203.0.113.1, 203.0.113.2, 203.0.113.3");
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 1),
-            "203.0.113.3"
-        );
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 2),
-            "203.0.113.2"
-        );
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 3),
-            "203.0.113.1"
-        );
-    }
-
-    #[test]
-    fn client_ip_reads_every_repeated_forwarded_field_in_order() {
-        let mut headers = HeaderMap::new();
-        headers.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
-        headers.append("x-forwarded-for", "198.51.100.4".parse().unwrap());
-        // A proxy appended the second field, so only that field is trusted at one hop.
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 1),
-            "198.51.100.4"
-        );
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 2),
-            "203.0.113.9"
-        );
-    }
-
-    #[test]
-    fn client_ip_falls_back_to_peer_when_list_is_short() {
-        let headers = forwarded("203.0.113.1");
-        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000").0, 2), "10.0.0.1");
-    }
-
-    #[test]
-    fn client_ip_falls_back_to_peer_on_unparsable_entry() {
-        let headers = forwarded("203.0.113.1, nonsense");
-        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000").0, 1), "10.0.0.1");
-    }
-
-    #[test]
-    fn client_ip_skips_blank_forwarded_entries() {
-        let headers = forwarded("203.0.113.1, , 203.0.113.2");
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 1),
-            "203.0.113.2"
-        );
-        assert_eq!(
-            client_ip(&headers, peer("10.0.0.1:4000").0, 2),
-            "203.0.113.1"
-        );
-    }
-
-    #[test]
-    fn client_ip_handles_ipv6() {
-        let headers = forwarded("2001:db8::1");
-        assert_eq!(client_ip(&headers, None, 1), "2001:db8::1");
-        assert_eq!(
-            client_ip(&HeaderMap::new(), peer("[2001:db8::2]:4000").0, 0),
-            "2001:db8::2"
-        );
-    }
-
-    #[test]
-    fn client_ip_ignores_x_real_ip() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", "203.0.113.9".parse().expect("header value"));
-        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000").0, 5), "10.0.0.1");
-    }
-
     #[tokio::test]
     #[cfg(feature = "postgres")]
     async fn test_session_mutating_routes_require_auth() {
@@ -757,12 +765,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_json_body_rejects_oversized_payload_with_413() {
-        let err = parse_json_body::<serde_json::Value>(br#"{"a":1}"#, 4).unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    #[test]
     fn handler_cors_layer_path_resolves() {
         let _ = crate::handler::cors_layer;
     }
@@ -774,5 +776,258 @@ mod tests {
         let _ = crate::handler::oauth_routes;
         let _ = crate::handler::session_routes;
         let _ = crate::handler::totp_routes;
+    }
+}
+
+#[cfg(test)]
+mod core_tests {
+    use super::*;
+
+    fn peer(addr: &str) -> Option<SocketAddr> {
+        Some(addr.parse().expect("test peer address"))
+    }
+
+    fn forwarded(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", value.parse().expect("header value"));
+        headers
+    }
+
+    fn json_headers(content_type: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            content_type.parse().expect("header value"),
+        );
+        headers
+    }
+
+    #[test]
+    fn client_ip_defaults_to_peer_and_ignores_forwarded_header() {
+        let headers = forwarded("203.0.113.9");
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000"), 0),
+            "10.0.0.1",
+            "hops=0 must never read the client-supplied header"
+        );
+    }
+
+    #[test]
+    fn client_ip_ignores_forwarded_header_without_a_peer() {
+        let headers = forwarded("203.0.113.9");
+        assert_eq!(client_ip(&headers, None, 0), "127.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_takes_nth_entry_from_the_right() {
+        let headers = forwarded("203.0.113.1, 203.0.113.2, 203.0.113.3");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 1), "203.0.113.3");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 2), "203.0.113.2");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 3), "203.0.113.1");
+    }
+
+    #[test]
+    fn client_ip_reads_every_repeated_forwarded_field_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        headers.append("x-forwarded-for", "198.51.100.4".parse().unwrap());
+        // A proxy appended the second field, so only that field is trusted at one hop.
+        assert_eq!(
+            client_ip(&headers, peer("10.0.0.1:4000"), 1),
+            "198.51.100.4"
+        );
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 2), "203.0.113.9");
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_peer_when_list_is_short() {
+        let headers = forwarded("203.0.113.1");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 2), "10.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_peer_on_unparsable_entry() {
+        let headers = forwarded("203.0.113.1, nonsense");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 1), "10.0.0.1");
+    }
+
+    #[test]
+    fn client_ip_skips_blank_forwarded_entries() {
+        let headers = forwarded("203.0.113.1, , 203.0.113.2");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 1), "203.0.113.2");
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 2), "203.0.113.1");
+    }
+
+    #[test]
+    fn client_ip_handles_ipv6() {
+        let headers = forwarded("2001:db8::1");
+        assert_eq!(client_ip(&headers, None, 1), "2001:db8::1");
+        assert_eq!(
+            client_ip(&HeaderMap::new(), peer("[2001:db8::2]:4000"), 0),
+            "2001:db8::2"
+        );
+    }
+
+    #[test]
+    fn client_ip_ignores_x_real_ip() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "203.0.113.9".parse().expect("header value"));
+        assert_eq!(client_ip(&headers, peer("10.0.0.1:4000"), 5), "10.0.0.1");
+    }
+
+    #[test]
+    fn parse_json_body_accepts_valid_json() {
+        let body = br#"{"a":1}"#;
+        let value: serde_json::Value =
+            parse_json_body(&json_headers("application/json"), body, 64).unwrap();
+        assert_eq!(value["a"], 1);
+    }
+
+    #[test]
+    fn parse_json_body_accepts_exact_limit() {
+        let body = br#"{"a":1}"#;
+        let value: serde_json::Value =
+            parse_json_body(&json_headers("application/json"), body, body.len()).unwrap();
+        assert_eq!(value["a"], 1);
+    }
+
+    #[test]
+    fn parse_json_body_accepts_json_parameters_and_structured_json_types() {
+        let body = br#"{"a":1}"#;
+        for content_type in [
+            "application/json; charset=utf-8",
+            "APPLICATION/JSON",
+            "application/vnd.api+json",
+            "application/cloudevents+json; charset=utf-8",
+        ] {
+            let value: serde_json::Value = parse_json_body(&json_headers(content_type), body, 64)
+                .unwrap_or_else(|err| panic!("{content_type} must be accepted: {err:?}"));
+            assert_eq!(value["a"], 1);
+        }
+    }
+
+    #[test]
+    fn parse_json_body_rejects_oversized_payload_with_413() {
+        let err = parse_json_body::<serde_json::Value>(
+            &json_headers("application/json"),
+            br#"{"a":1}"#,
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.response_message(), "Request body too large");
+    }
+
+    #[test]
+    fn parse_json_body_rejects_malformed_json_with_400() {
+        let err =
+            parse_json_body::<serde_json::Value>(&json_headers("application/json"), b"{not", 64)
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.response_message(), INVALID_JSON_BODY_MESSAGE);
+    }
+
+    #[test]
+    fn parse_json_body_rejects_empty_body_with_400() {
+        let err = parse_json_body::<serde_json::Value>(&json_headers("application/json"), b"", 64)
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn parse_json_body_rejects_missing_content_type() {
+        let err =
+            parse_json_body::<serde_json::Value>(&HeaderMap::new(), br#"{"a":1}"#, 64).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.response_message(), INVALID_JSON_BODY_MESSAGE);
+    }
+
+    #[test]
+    fn parse_json_body_rejects_non_json_content_types() {
+        for content_type in [
+            "text/plain",
+            "text/json",
+            "application/octet-stream",
+            "application/+json",
+            "application/json-ish",
+            "json",
+        ] {
+            let err = parse_json_body::<serde_json::Value>(
+                &json_headers(content_type),
+                br#"{"a":1}"#,
+                64,
+            )
+            .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::BAD_REQUEST, "{content_type}");
+            assert_eq!(err.response_message(), INVALID_JSON_BODY_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn parse_json_body_checks_content_type_before_size() {
+        let err = parse_json_body::<serde_json::Value>(&json_headers("text/plain"), &[b'x'; 8], 4)
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.response_message(), INVALID_JSON_BODY_MESSAGE);
+    }
+
+    #[test]
+    fn payload_too_large_message_matches_error_contract() {
+        assert_eq!(
+            AppError::PayloadTooLarge.response_message(),
+            "Request body too large"
+        );
+    }
+
+    #[test]
+    fn json_body_error_from_status_classifies_413_and_everything_else() {
+        assert_eq!(
+            JsonBodyError::from_status(StatusCode::PAYLOAD_TOO_LARGE),
+            JsonBodyError::PayloadTooLarge
+        );
+        assert_eq!(
+            JsonBodyError::from_status(StatusCode::BAD_REQUEST),
+            JsonBodyError::Invalid
+        );
+        assert_eq!(
+            JsonBodyError::from_status(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            JsonBodyError::Invalid
+        );
+    }
+
+    #[test]
+    fn json_body_error_maps_to_wire_error_envelope() {
+        let oversized = AppError::from(JsonBodyError::PayloadTooLarge);
+        assert_eq!(oversized.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(oversized.response_message(), "Request body too large");
+
+        let invalid = AppError::from(JsonBodyError::Invalid);
+        assert_eq!(invalid.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid.response_message(), "Invalid request body");
+    }
+
+    #[test]
+    fn json_body_error_converts_to_headerless_op_error() {
+        let error: OpError = JsonBodyError::Invalid.into();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(error.headers.is_empty());
+    }
+
+    #[test]
+    fn op_error_from_app_error_has_no_headers_and_delegates_status() {
+        let error = OpError::from(AppError::NotFound);
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+        assert!(error.headers.is_empty());
+    }
+
+    #[test]
+    fn op_error_with_header_appends_in_order() {
+        let error = OpError::from(AppError::TotpRateLimitExceeded)
+            .with_header(http::header::SET_COOKIE, HeaderValue::from_static("a=1"))
+            .with_header(http::header::RETRY_AFTER, HeaderValue::from_static("7"));
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.headers.len(), 2);
+        assert_eq!(error.headers[0].0, http::header::SET_COOKIE);
+        assert_eq!(error.headers[1].0, http::header::RETRY_AFTER);
     }
 }

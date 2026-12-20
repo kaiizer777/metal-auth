@@ -41,12 +41,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --locked --all-targets
-      - run: cargo check --locked --all-targets --no-default-features --features mysql
-      - run: cargo check --locked --all-targets --no-default-features --features mongodb
+      - run: cargo check --locked --all-targets --no-default-features --features mysql,axum
+      - run: cargo check --locked --all-targets --no-default-features --features mongodb,axum
       - run: cargo check --locked --all-targets --all-features
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked --all-targets --no-default-features --features mysql -- -D warnings
-      - run: cargo clippy --locked --all-targets --no-default-features --features mongodb -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features mysql,axum -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features mongodb,axum -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   no-default-features:
@@ -61,7 +61,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Build only: the lib test target compiles without `sqlx` (config tests fail without a
       # backend feature), so this job proves the crate links with zero backends, not that it tests.
+      - run: cargo check --locked --no-default-features
       - run: cargo build --locked --no-default-features
+      - run: |
+          TREE=$(cargo tree -e normal --no-default-features)
+          echo "$TREE"
+          if echo "$TREE" | grep -qE '\baxum\b'; then
+            echo "ERROR: axum leaked into --no-default-features"
+            exit 1
+          fi
+      - run: cargo test --locked --test core_transport_tests --no-default-features
 
   unit-tests:
     name: Unit Tests
@@ -168,15 +177,15 @@ jobs:
       - run: cargo test --locked --test totp_e2e_test -- --test-threads=1
       - run: cargo test --locked --test totp_migration_test -- --test-threads=1
       - run: cargo test --locked --test totp_security_test -- --test-threads=1
-      - run: cargo test --locked --test mysql_store_test --no-default-features --features mysql -- --test-threads=1
-      - run: cargo test --locked --test mysql_e2e_test --no-default-features --features mysql -- --test-threads=1
-      - run: cargo test --locked --test boot_test --no-default-features --features mysql -- --test-threads=1
-      - run: cargo test --locked --test mongo_store_test --no-default-features --features mongodb -- --test-threads=1
-      - run: cargo test --locked --test mongo_e2e_test --no-default-features --features mongodb -- --test-threads=1
-      - run: cargo test --locked --test boot_test --no-default-features --features mongodb -- --test-threads=1
+      - run: cargo test --locked --test mysql_store_test --no-default-features --features mysql,axum -- --test-threads=1
+      - run: cargo test --locked --test mysql_e2e_test --no-default-features --features mysql,axum -- --test-threads=1
+      - run: cargo test --locked --test boot_test --no-default-features --features mysql,axum -- --test-threads=1
+      - run: cargo test --locked --test mongo_store_test --no-default-features --features mongodb,axum -- --test-threads=1
+      - run: cargo test --locked --test mongo_e2e_test --no-default-features --features mongodb,axum -- --test-threads=1
+      - run: cargo test --locked --test boot_test --no-default-features --features mongodb,axum -- --test-threads=1
       - run: cargo test --locked --test backend_state_login_test -- --test-threads=1
-      - run: cargo test --locked --test backend_state_login_test --no-default-features --features mysql -- --test-threads=1
-      - run: cargo test --locked --test backend_state_login_test --no-default-features --features mongodb -- --test-threads=1
+      - run: cargo test --locked --test backend_state_login_test --no-default-features --features mysql,axum -- --test-threads=1
+      - run: cargo test --locked --test backend_state_login_test --no-default-features --features mongodb,axum -- --test-threads=1
       - run: cargo test --locked --test adapter_security_test --all-features -- --test-threads=1
 
   msrv:

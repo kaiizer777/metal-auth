@@ -2,9 +2,13 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     Router,
+    body::Bytes,
     extract::{ConnectInfo, FromRequestParts},
-    http::{HeaderMap, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts},
+    response::{IntoResponse, Response},
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tower_http::trace::TraceLayer;
 
 use crate::{
@@ -80,18 +84,22 @@ pub(crate) fn resolve_client_ip(
 /// Reading only the first field would let a client-supplied value outrank the entry a
 /// trusted proxy appended in a later field.
 fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
-    let index = usize::from(hops).checked_sub(1)?;
-    let mut entries: Vec<&str> = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        let value = value.to_str().ok()?;
-        entries.extend(
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty()),
-        );
+    let mut remaining = usize::from(hops).checked_sub(1)?;
+    let values: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|v| v.to_str().ok())
+        .collect::<Option<Vec<_>>>()?;
+
+    for value in values.into_iter().rev() {
+        for entry in value.rsplit(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if remaining == 0 {
+                return entry.parse().ok();
+            }
+            remaining -= 1;
+        }
     }
-    entries.into_iter().rev().nth(index)?.parse().ok()
+    None
 }
 
 /// Fallback rate-limit/audit key when no client address can be resolved.
@@ -107,6 +115,92 @@ pub(crate) fn client_ip(
     resolve_client_ip(headers, peer, trust_proxy_hops)
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| COLLAPSED_CLIENT_IP.to_string())
+}
+
+/// Framework-neutral per-request context passed to extracted endpoint operations.
+#[derive(Clone, Debug)]
+pub struct RequestContext {
+    pub headers: HeaderMap,
+    pub peer: Option<SocketAddr>,
+}
+
+impl RequestContext {
+    pub fn new(headers: HeaderMap, peer: Option<SocketAddr>) -> Self {
+        Self { headers, peer }
+    }
+}
+
+/// Framework-neutral HTTP reply returned by extracted endpoint operations.
+#[derive(Debug, Clone)]
+pub struct HttpReply {
+    pub status: StatusCode,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: Bytes,
+}
+
+impl HttpReply {
+    pub fn empty(status: StatusCode) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    pub fn json<T: Serialize>(status: StatusCode, value: &T) -> Result<Self, AppError> {
+        let vec = serde_json::to_vec(value).map_err(|_| AppError::Internal)?;
+        Ok(Self {
+            status,
+            headers: vec![(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body: Bytes::from(vec),
+        })
+    }
+
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    pub fn redirect(status: StatusCode, location: HeaderValue) -> Self {
+        Self {
+            status,
+            headers: vec![(http::header::LOCATION, location)],
+            body: Bytes::new(),
+        }
+    }
+}
+
+impl IntoResponse for HttpReply {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, self.body).into_response();
+        let headers = response.headers_mut();
+        for (name, value) in self.headers {
+            headers.append(name, value);
+        }
+        response
+    }
+}
+
+/// Framework-neutral route descriptor for endpoint registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteSpec {
+    pub method: http::Method,
+    pub path: &'static str,
+}
+
+/// Parse a JSON body with an explicit byte-size limit, preserving 413/400 semantics.
+pub fn parse_json_body<T: DeserializeOwned>(
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<T, AppError> {
+    if body.len() > max_bytes {
+        return Err(AppError::ValidationError("request body too large".into()));
+    }
+    serde_json::from_slice(body)
+        .map_err(|_| AppError::ValidationError("invalid JSON request body".into()))
 }
 
 /// Refuse a config whose TOTP encryption key is absent or unusable.

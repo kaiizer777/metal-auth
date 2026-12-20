@@ -16,7 +16,7 @@ use crate::{
     db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
     handler::{
-        PeerAddr,
+        HttpReply, PeerAddr, RequestContext,
         auth::{json_rejection_response, service_error_response},
         client_ip, resolve_client_ip,
         totp::{
@@ -280,6 +280,16 @@ fn initiate_response(headers: &HeaderMap, auth_url: String, set_cookie_str: &str
 /// Initiates the OAuth authorization flow, generating a signed state cookie and
 /// returning a 302 redirect (or the authorize URL as JSON for API clients). Sits behind
 /// `csrf_middleware`: a request carrying a session cookie must present the CSRF pair.
+pub async fn oauth_initiate_op(
+    state: &AppState,
+    provider: &str,
+    ctx: &RequestContext,
+    query: InitiateQuery,
+) -> Result<HttpReply, AppError> {
+    let response = oauth_initiate_inner(state, provider, &ctx.headers, ctx.peer, query).await;
+    response_to_http_reply(response).await
+}
+
 pub async fn oauth_initiate(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -287,27 +297,37 @@ pub async fn oauth_initiate(
     peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
-    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
+    oauth_initiate_inner(&state, &provider, &headers, peer.0, query).await
+}
+
+async fn oauth_initiate_inner(
+    state: &AppState,
+    provider: &str,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    query: InitiateQuery,
+) -> Response {
+    let rate_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
+    if !SUPPORTED_PROVIDERS.contains(&provider) {
+        return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
     }
 
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate").await {
+    if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "initiate").await {
         return resp;
     }
 
     let redirect_url = match check_redirect_url(query.redirect_url) {
         Ok(url) => url,
-        Err(e) => return oauth_error_response(&state, &provider, e),
+        Err(e) => return oauth_error_response(state, provider, e),
     };
 
     let (auth_url, set_cookie_str) =
-        match state.oauth_service.initiate_flow(&provider, redirect_url) {
+        match state.oauth_service.initiate_flow(provider, redirect_url) {
             Ok(v) => v,
-            Err(e) => return oauth_error_response(&state, &provider, e),
+            Err(e) => return oauth_error_response(state, provider, e),
         };
 
-    initiate_response(&headers, auth_url, &set_cookie_str)
+    initiate_response(headers, auth_url, &set_cookie_str)
 }
 
 /// POST /auth/oauth/{provider}/link/initiate (and /api/auth/oauth/{provider}/link/initiate)
@@ -688,12 +708,128 @@ async fn handle_callback_internal(
 /// GET /auth/oauth/accounts (and /api/auth/oauth/accounts)
 ///
 /// Lists all external identities linked to the authenticated user.
+pub async fn list_accounts_op(
+    state: &AppState,
+    user_id: Uuid,
+) -> Result<HttpReply, AppError> {
+    let accounts = state.oauth_service.list_linked_accounts(user_id).await?;
+    HttpReply::json(StatusCode::OK, &accounts)
+}
+
 pub async fn list_accounts(
     State(state): State<AppState>,
     AuthUser { user_id, .. }: AuthUser,
 ) -> Result<Json<Vec<OAuthAccount>>, AppError> {
     let accounts = state.oauth_service.list_linked_accounts(user_id).await?;
     Ok(Json(accounts))
+}
+
+pub async fn oauth_link_initiate_op(
+    state: &AppState,
+    auth_user: AuthUser,
+    provider: String,
+    ctx: &RequestContext,
+    query: InitiateQuery,
+) -> Result<HttpReply, AppError> {
+    let resp = oauth_link_initiate(
+        State(state.clone()),
+        auth_user,
+        Path(provider),
+        ctx.headers.clone(),
+        PeerAddr(ctx.peer),
+        Query(query),
+    )
+    .await;
+    response_to_http_reply(resp).await
+}
+
+pub async fn oauth_callback_op(
+    state: &AppState,
+    provider: String,
+    ctx: &RequestContext,
+    query: CallbackQuery,
+) -> Result<HttpReply, AppError> {
+    let resp = oauth_callback(
+        State(state.clone()),
+        Path(provider),
+        ctx.headers.clone(),
+        PeerAddr(ctx.peer),
+        Query(query),
+    )
+    .await;
+    response_to_http_reply(resp).await
+}
+
+pub async fn oauth_callback_post_op(
+    state: &AppState,
+    provider: String,
+    ctx: &RequestContext,
+    form: AppleCallbackForm,
+) -> Result<HttpReply, AppError> {
+    let resp = oauth_callback_post(
+        State(state.clone()),
+        Path(provider),
+        ctx.headers.clone(),
+        PeerAddr(ctx.peer),
+        Form(form),
+    )
+    .await;
+    response_to_http_reply(resp).await
+}
+
+pub async fn link_account_op(
+    state: &AppState,
+    auth_user: AuthUser,
+    provider: String,
+    ctx: &RequestContext,
+    req: LinkRequest,
+) -> Result<HttpReply, AppError> {
+    let resp = link_account(
+        State(state.clone()),
+        auth_user,
+        Path(provider),
+        ctx.headers.clone(),
+        PeerAddr(ctx.peer),
+        Json(req),
+    )
+    .await;
+    response_to_http_reply(resp).await
+}
+
+pub async fn unlink_account_op(
+    state: &AppState,
+    auth_user: AuthUser,
+    provider: String,
+    ctx: &RequestContext,
+    req: FreshProofRequest,
+) -> Result<HttpReply, AppError> {
+    let resp = unlink_account(
+        State(state.clone()),
+        auth_user,
+        Path(provider),
+        ctx.headers.clone(),
+        PeerAddr(ctx.peer),
+        Ok(Json(req)),
+    )
+    .await;
+    response_to_http_reply(resp).await
+}
+
+async fn response_to_http_reply(response: Response) -> Result<HttpReply, AppError> {
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, OAUTH_BODY_LIMIT)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let headers = parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Ok(HttpReply {
+        status: parts.status,
+        headers,
+        body: bytes,
+    })
 }
 
 /// POST /auth/oauth/{provider}/link (and /api/auth/oauth/{provider}/link)

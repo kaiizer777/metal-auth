@@ -24,7 +24,7 @@ use crate::{
     db::{StoreTx, models::is_unusable_password_hash},
     error::AppError,
     handler::{
-        PeerAddr,
+        HttpReply, PeerAddr, RequestContext,
         auth::{
             attach_login_cookies, json_rejection_response, method_not_allowed,
             service_error_response,
@@ -278,6 +278,55 @@ async fn verify_password_proof(
 /// password proof is re-checked against the live credential under the `users` row lock (see
 /// `ensure_password_proof_current`); the residual window is the gap between that commit and
 /// `enroll_totp` acquiring its own lock.
+pub async fn totp_enroll_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+    ctx: &RequestContext,
+    request: FreshProofRequest,
+) -> Result<HttpReply, AppError> {
+    let proof = request.into_proof()?;
+    if matches!(&proof, FreshAuthProof::TotpCode(_)) {
+        return Err(AppError::ValidationError(
+            "totp_code cannot authorise enrolment; provide the account password".into(),
+        ));
+    }
+
+    let ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+    let ua = user_agent(&ctx.headers);
+
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_enroll_ip_limit(&ip, &state.config.totp)
+        .await
+    {
+        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = ENROLL_KEY_PREFIX, scope = "ip", rejection = %rejection);
+        return Err(AppError::TotpRateLimitExceeded);
+    }
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_enroll_user_limit(auth_user.user_id, &state.config.totp)
+        .await
+    {
+        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = ENROLL_KEY_PREFIX, scope = "user", rejection = %rejection);
+        return Err(AppError::TotpRateLimitExceeded);
+    }
+
+    let verified = verify_fresh_proof(state, auth_user.user_id, &proof, &ip).await?;
+    if let VerifiedProof::Password(verified_hash) = &verified {
+        ensure_password_proof_current(state, auth_user.user_id, verified_hash).await?;
+    }
+
+    let enrollment = state.totp_service.enroll_totp(auth_user.user_id).await?;
+    tracing::info!(
+        target: "security_event",
+        event = "totp_enrolled",
+        user_id = %auth_user.user_id,
+        ip = %ip,
+        user_agent = %ua,
+    );
+    HttpReply::json(StatusCode::OK, &enrollment)
+}
+
 pub async fn totp_enroll(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -289,57 +338,9 @@ pub async fn totp_enroll(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
-
-    let proof = match request.into_proof() {
-        Ok(proof) => proof,
-        Err(error) => return service_error_response(error),
-    };
-    if matches!(&proof, FreshAuthProof::TotpCode(_)) {
-        return service_error_response(AppError::ValidationError(
-            "totp_code cannot authorise enrolment; provide the account password".into(),
-        ));
-    }
-
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    let user_agent = user_agent(&headers);
-
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_enroll_ip_limit(&client_ip, &state.config.totp)
-        .await
-    {
-        return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "ip", rejection);
-    }
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_enroll_user_limit(auth_user.user_id, &state.config.totp)
-        .await
-    {
-        return totp_rate_limit_exceeded(&client_ip, ENROLL_KEY_PREFIX, "user", rejection);
-    }
-
-    let verified = match verify_fresh_proof(&state, auth_user.user_id, &proof, &client_ip).await {
-        Ok(verified) => verified,
-        Err(error) => return service_error_response(error),
-    };
-    if let VerifiedProof::Password(verified_hash) = &verified
-        && let Err(error) =
-            ensure_password_proof_current(&state, auth_user.user_id, verified_hash).await
-    {
-        return service_error_response(error);
-    }
-
-    match state.totp_service.enroll_totp(auth_user.user_id).await {
-        Ok(enrollment) => {
-            tracing::info!(
-                target: "security_event",
-                event = "totp_enrolled",
-                user_id = %auth_user.user_id,
-                ip = %client_ip,
-                user_agent = %user_agent,
-            );
-            (StatusCode::OK, Json(enrollment)).into_response()
-        }
+    let ctx = RequestContext::new(headers, peer.0);
+    match totp_enroll_op(&state, &auth_user, &ctx, request).await {
+        Ok(reply) => reply.into_response(),
         Err(error) => service_error_response(error),
     }
 }
@@ -349,6 +350,46 @@ pub async fn totp_enroll(
 /// Verifies the first code against the pending secret and enables 2FA. One code check, unlike
 /// enrollment's ten Argon2id hashes, so it charges its own `totp:confirm:*` budget: neither
 /// step can exhaust the other's attempts.
+pub async fn totp_confirm_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+    ctx: &RequestContext,
+    request: ConfirmTotpRequest,
+) -> Result<HttpReply, AppError> {
+    let ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_confirm_ip_limit(&ip, &state.config.totp)
+        .await
+    {
+        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = CONFIRM_KEY_PREFIX, scope = "ip", rejection = %rejection);
+        return Err(AppError::TotpRateLimitExceeded);
+    }
+    if let Err(rejection) = state
+        .rate_limiter
+        .check_totp_confirm_user_limit(auth_user.user_id, &state.config.totp)
+        .await
+    {
+        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = CONFIRM_KEY_PREFIX, scope = "user", rejection = %rejection);
+        return Err(AppError::TotpRateLimitExceeded);
+    }
+
+    state
+        .totp_service
+        .confirm_enrollment(auth_user.user_id, &request.code, &ip)
+        .await?;
+
+    tracing::info!(
+        target: "security_event",
+        event = "totp_confirmed",
+        user_id = %auth_user.user_id,
+        ip = %ip,
+        user_agent = %user_agent(&ctx.headers),
+    );
+    HttpReply::json(StatusCode::OK, &MessageResponse::new("totp confirmed"))
+}
+
 pub async fn totp_confirm(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -360,39 +401,9 @@ pub async fn totp_confirm(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
-
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_confirm_ip_limit(&client_ip, &state.config.totp)
-        .await
-    {
-        return totp_rate_limit_exceeded(&client_ip, CONFIRM_KEY_PREFIX, "ip", rejection);
-    }
-    if let Err(rejection) = state
-        .rate_limiter
-        .check_totp_confirm_user_limit(auth_user.user_id, &state.config.totp)
-        .await
-    {
-        return totp_rate_limit_exceeded(&client_ip, CONFIRM_KEY_PREFIX, "user", rejection);
-    }
-
-    match state
-        .totp_service
-        .confirm_enrollment(auth_user.user_id, &request.code, &client_ip)
-        .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                target: "security_event",
-                event = "totp_confirmed",
-                user_id = %auth_user.user_id,
-                ip = %client_ip,
-                user_agent = %user_agent(&headers),
-            );
-            (StatusCode::OK, Json(MessageResponse::new("totp confirmed"))).into_response()
-        }
+    let ctx = RequestContext::new(headers, peer.0);
+    match totp_confirm_op(&state, &auth_user, &ctx, request).await {
+        Ok(reply) => reply.into_response(),
         Err(error) => service_error_response(error),
     }
 }
@@ -401,6 +412,15 @@ pub async fn totp_confirm(
 ///
 /// Same lifecycle as [`totp_verify`] with a single-use backup code as the factor. The
 /// Argon2id match runs before the transaction; only its removal is transactional.
+pub async fn totp_backup_op(
+    state: &AppState,
+    ctx: &RequestContext,
+    request: TwoFactorChallengeRequest,
+) -> Result<HttpReply, AppError> {
+    let response = totp_backup_inner(state, &ctx.headers, ctx.peer, request).await;
+    response_to_http_reply(response).await
+}
+
 pub async fn totp_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -411,6 +431,15 @@ pub async fn totp_backup(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
+    totp_backup_inner(&state, &headers, peer.0, request).await
+}
+
+async fn totp_backup_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    request: TwoFactorChallengeRequest,
+) -> Response {
 
     let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
         return service_error_response(AppError::ValidationError(
@@ -418,7 +447,7 @@ pub async fn totp_backup(
         ));
     };
 
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
+    let client_ip = client_ip(&headers, peer, state.config.trust_proxy_hops);
     let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => {
@@ -457,6 +486,39 @@ pub async fn totp_backup(
 /// fails a credential comparison, so 401 `INVALID_CREDENTIALS`; a wrong TOTP code is
 /// reported by the shared code check as 400 `TOTP_CODE_INVALID`, same as every other
 /// code verification. An absent session is rejected by `require_auth` before this runs.
+pub async fn totp_disable_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+    ctx: &RequestContext,
+    request: FreshProofRequest,
+) -> Result<HttpReply, AppError> {
+    let proof = request.into_proof()?;
+    let method = proof_method(&proof);
+    let ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+
+    if let Err(_response) = charge_totp_proof_budgets(state, auth_user.user_id, &ip).await {
+        return Err(AppError::TotpRateLimitExceeded);
+    }
+
+    state
+        .totp_service
+        .disable_totp(auth_user.user_id, proof, &ip)
+        .await?;
+
+    tracing::info!(
+        target: "security_event",
+        event = "totp_disabled",
+        user_id = %auth_user.user_id,
+        ip = %ip,
+        user_agent = %user_agent(&ctx.headers),
+        method = method,
+    );
+    HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse::new("two-factor authentication disabled"),
+    )
+}
+
 pub async fn totp_disable(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -468,39 +530,9 @@ pub async fn totp_disable(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
-
-    let proof = match request.into_proof() {
-        Ok(proof) => proof,
-        Err(error) => return service_error_response(error),
-    };
-    let proof_method = proof_method(&proof);
-
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-
-    if let Err(response) = charge_totp_proof_budgets(&state, auth_user.user_id, &client_ip).await {
-        return *response;
-    }
-
-    match state
-        .totp_service
-        .disable_totp(auth_user.user_id, proof, &client_ip)
-        .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                target: "security_event",
-                event = "totp_disabled",
-                user_id = %auth_user.user_id,
-                ip = %client_ip,
-                user_agent = %user_agent(&headers),
-                method = proof_method,
-            );
-            (
-                StatusCode::OK,
-                Json(MessageResponse::new("two-factor authentication disabled")),
-            )
-                .into_response()
-        }
+    let ctx = RequestContext::new(headers, peer.0);
+    match totp_disable_op(&state, &auth_user, &ctx, request).await {
+        Ok(reply) => reply.into_response(),
         Err(error) => service_error_response(error),
     }
 }
@@ -626,6 +658,15 @@ async fn challenge_user_id(
 /// Order is load-bearing: IP budget, then non-destructive token validation, then the
 /// user budget, then the code check. The code check, token consumption, and session insert
 /// commit as one unit — see `redeem_challenge`.
+pub async fn totp_verify_op(
+    state: &AppState,
+    ctx: &RequestContext,
+    request: TwoFactorChallengeRequest,
+) -> Result<HttpReply, AppError> {
+    let response = totp_verify_inner(state, &ctx.headers, ctx.peer, request).await;
+    response_to_http_reply(response).await
+}
+
 pub async fn totp_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -636,15 +677,23 @@ pub async fn totp_verify(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
+    totp_verify_inner(&state, &headers, peer.0, request).await
+}
 
-    let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
+async fn totp_verify_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    request: TwoFactorChallengeRequest,
+) -> Response {
+    let Some((challenge_token, from_cookie)) = request.challenge_token(headers) else {
         return service_error_response(AppError::ValidationError(
             "challenge_token is required".into(),
         ));
     };
 
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
+    let client_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
+    let user_id = match challenge_user_id(state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => {
             let response = rejection.into_response(&client_ip);
@@ -653,8 +702,8 @@ pub async fn totp_verify(
     };
 
     let response = redeem_challenge(
-        &state,
-        &headers,
+        state,
+        headers,
         &client_ip,
         user_id,
         &challenge_token,
@@ -663,6 +712,23 @@ pub async fn totp_verify(
     )
     .await;
     finish_challenge_response(response, from_cookie, &state.config.session)
+}
+
+async fn response_to_http_reply(response: Response) -> Result<HttpReply, AppError> {
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    let headers = parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Ok(HttpReply {
+        status: parts.status,
+        headers,
+        body: bytes,
+    })
 }
 
 /// Which factor redeems the challenge.

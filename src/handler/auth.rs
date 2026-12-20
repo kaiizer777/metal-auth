@@ -24,7 +24,7 @@ use crate::{
     config::{Config, RateLimitConfig},
     db::models::Session,
     error::{AppError, ConfigError, ErrorCode, ErrorResponse},
-    handler::{PeerAddr, client_ip, require_totp_key},
+    handler::{HttpReply, PeerAddr, RequestContext, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
         SessionService,
@@ -320,6 +320,41 @@ fn rate_limit_response(rejection: RateLimitRejection) -> Response {
 /// POST /auth/signup
 ///
 /// Anti-enumeration: always returns 200 regardless of duplicate email.
+fn rate_limit_error(rejection: RateLimitRejection) -> AppError {
+    if let RateLimitRejection::Lockout(secs) = rejection {
+        return AppError::RateLimitExceededWithRetry(secs);
+    }
+    AppError::RateLimitExceeded
+}
+
+/// Neutral signup operation.
+pub async fn signup_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: SignupRequest,
+) -> Result<HttpReply, AppError> {
+    req.validate(&state.service.config)?;
+
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let normalized_email = normalize_email(&req.email);
+
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter.check_dual(&ip, &normalized_email).await {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "signup",
+        );
+        return Err(rate_limit_error(rejection));
+    }
+
+    state.service.signup(&req.email, &req.password).await?;
+    HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse::new("if this email is new, a verification link has been sent"),
+    )
+}
+
 pub async fn signup(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
@@ -330,38 +365,9 @@ pub async fn signup(
         Ok(b) => b,
         Err(e) => return json_rejection_response(e),
     };
-
-    if let Err(e) = req.validate(&state.service.config) {
-        return service_error_response(e);
-    }
-
-    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let normalized_email = normalize_email(&req.email);
-
-    let limiter = match state.limiter() {
-        Ok(limiter) => limiter,
-        Err(e) => return service_error_response(e),
-    };
-    match limiter.check_dual(&client_ip, &normalized_email).await {
-        Ok(()) => {}
-        Err(rejection) => {
-            tracing::warn!(
-                event = "rate_limit_exceeded",
-                ip = %client_ip,
-                key_prefix = "signup",
-            );
-            return rate_limit_response(rejection);
-        }
-    }
-
-    match state.service.signup(&req.email, &req.password).await {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(MessageResponse::new(
-                "if this email is new, a verification link has been sent",
-            )),
-        )
-            .into_response(),
+    let ctx = RequestContext::new(headers, peer.0);
+    match signup_op(&state, &ctx, req).await {
+        Ok(reply) => reply.into_response(),
         Err(e) => service_error_response(e),
     }
 }
@@ -375,48 +381,30 @@ pub async fn signup(
 /// Returns 429 when login rate limit is exceeded.
 /// Returns 500 when the account has 2FA enabled but this router carries no session
 /// service, and therefore no route that could redeem the challenge.
-pub async fn login(
-    State(state): State<AuthHandlerState>,
-    headers: HeaderMap,
-    peer: PeerAddr,
-    body: Result<Json<LoginRequest>, JsonRejection>,
-) -> Response {
-    let Json(req) = match body {
-        Ok(b) => b,
-        Err(e) => return json_rejection_response(e),
-    };
+/// Neutral login operation.
+pub async fn login_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: LoginRequest,
+) -> Result<HttpReply, AppError> {
+    req.validate()?;
 
-    if let Err(e) = req.validate() {
-        return service_error_response(e);
-    }
-
-    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-
-    let user_agent = headers
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let user_agent = ctx
+        .headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-
     let normalized_email = normalize_email(&req.email);
 
-    // IP-only pre-charge: the CPU shield. A locked-out source IP never
-    // reaches Argon2. The account key is deliberately not charged here:
-    // charging it pre-auth would let anyone lock out a named victim from
-    // rotating IPs. It is charged after a failed credential check below.
-    let limiter = match state.limiter() {
-        Ok(limiter) => limiter,
-        Err(e) => return service_error_response(e),
-    };
-    match limiter.check_ip(&client_ip).await {
-        Ok(()) => {}
-        Err(rejection) => {
-            tracing::warn!(
-                event = "rate_limit_exceeded",
-                ip = %client_ip,
-                key_prefix = "login",
-            );
-            return rate_limit_response(rejection);
-        }
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter.check_ip(&ip).await {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "login",
+        );
+        return Err(rate_limit_error(rejection));
     }
 
     let proof = match state
@@ -426,9 +414,6 @@ pub async fn login(
     {
         Ok(proof) => proof,
         Err(e) => {
-            // Best-effort failure charge: its outcome never changes the
-            // response, which stays the original error for existent and
-            // nonexistent accounts alike (no oracle).
             if matches!(e, AppError::InvalidCredentials)
                 && let Err(rejection) = limiter
                     .record_failed_account_attempt(&normalized_email)
@@ -443,26 +428,21 @@ pub async fn login(
             tracing::warn!(
                 event = "login_failure",
                 reason = "invalid_credentials",
-                ip = %client_ip,
+                ip = %ip,
                 user_agent = %user_agent.as_deref().unwrap_or("unknown"),
             );
-            return service_error_response(e);
+            return Err(e);
         }
     };
     let user_id = proof.user_id;
 
-    // Reset rate limit attempts upon successful authentication for account only
     if let Err(e) = limiter.reset_account(&normalized_email).await {
         tracing::warn!(event = "rate_limiter_reset_failed", error = %e);
     }
 
-    // Second factor gate: password verified, no session until the code is accepted.
-    // Fail closed: an unavailable service or lookup error aborts login, never bypasses it.
     let Some(session_service) = &state.session_service else {
-        // Without a session service this router also has no way to redeem a challenge,
-        // so it must not hand one out at all.
         return match state.totp_service.is_totp_enabled(user_id).await {
-            Ok(false) => (StatusCode::OK, Json(LoginResponse::new(user_id))).into_response(),
+            Ok(false) => HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id)),
             Ok(true) => {
                 tracing::error!(
                     event = "two_factor_unavailable",
@@ -470,60 +450,53 @@ pub async fn login(
                     user_id = %user_id,
                     "login refused: this router cannot redeem a totp challenge"
                 );
-                service_error_response(AppError::Internal)
+                Err(AppError::Internal)
             }
-            Err(e) => service_error_response(e),
+            Err(e) => Err(e),
         };
     };
 
-    let is_bearer = headers
+    let is_bearer = ctx
+        .headers
         .get("x-auth-type")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.eq_ignore_ascii_case("bearer"));
 
     let session_type = if is_bearer { "bearer" } else { "cookie" };
 
-    let outcome = match issue_session_after_gate(
+    let outcome = issue_session_after_gate(
         session_service,
         user_id,
         &proof.credential_hash,
         session_type,
     )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => return service_error_response(e),
-    };
+    .await?;
 
     let (session, raw_id) = match outcome {
         PasswordLoginOutcome::SecondFactorRequired => {
-            let challenge_token = match state
+            let challenge_token = state
                 .totp_service
                 .generate_two_factor_token(user_id, &proof.credential_hash)
                 .await
-            {
-                Ok(token) => token,
-                Err(e) => {
+                .map_err(|e| {
                     tracing::error!(
                         error = %e,
                         user_id = %user_id,
                         "login refused: second-factor challenge could not be minted"
                     );
-                    return service_error_response(AppError::TwoFactorUnavailable);
-                }
-            };
+                    AppError::TwoFactorUnavailable
+                })?;
             tracing::info!(
                 target: "security_event",
                 event = "two_factor_challenge_issued",
                 user_id = %user_id,
-                ip = %client_ip,
+                ip = %ip,
                 user_agent = %user_agent.as_deref().unwrap_or("unknown"),
             );
-            return (
+            return HttpReply::json(
                 StatusCode::OK,
-                Json(LoginResponse::two_factor_required(challenge_token)),
-            )
-                .into_response();
+                &LoginResponse::two_factor_required(challenge_token),
+            );
         }
         PasswordLoginOutcome::Session(session, raw_id) => (session, raw_id),
     };
@@ -532,40 +505,55 @@ pub async fn login(
         event = "session_created",
         user_id = %user_id,
         session_type = session_type,
-        ip = %client_ip,
+        ip = %ip,
         user_agent = %user_agent.as_deref().unwrap_or("unknown"),
     );
-    // `session_id_hash` is a SHA-256 of a 256-bit token, never the token: a correlator,
-    // not a credential. Every authentication event carries it; lifecycle events do not.
     tracing::info!(
         event = "login_success",
         user_id = %user_id,
         session_type = session_type,
-        ip = %client_ip,
+        ip = %ip,
         user_agent = %user_agent.as_deref().unwrap_or("unknown"),
         session_id_hash = %session.token_hash,
     );
 
     if is_bearer {
-        (
-            StatusCode::OK,
-            Json(LoginResponse::with_token(user_id, raw_id)),
-        )
-            .into_response()
-    } else {
-        let response = (StatusCode::OK, Json(LoginResponse::new(user_id))).into_response();
-        if let Some(cfg) = &state.config {
-            return match attach_login_cookies(
-                response,
-                cfg.as_ref(),
-                raw_id.as_str(),
-                session.csrf_token.as_deref(),
-            ) {
-                Ok(resp) => resp,
-                Err(e) => service_error_response(e),
-            };
+        return HttpReply::json(StatusCode::OK, &LoginResponse::with_token(user_id, raw_id));
+    }
+
+    let mut reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
+    if let Some(cfg) = &state.config {
+        let mut resp = reply.into_response();
+        resp = attach_login_cookies(
+            resp,
+            cfg.as_ref(),
+            raw_id.as_str(),
+            session.csrf_token.as_deref(),
+        )?;
+        let (parts, _body) = resp.into_parts();
+        let mut new_reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
+        for val in parts.headers.get_all(header::SET_COOKIE) {
+            new_reply.headers.push((header::SET_COOKIE, val.clone()));
         }
-        response
+        reply = new_reply;
+    }
+    Ok(reply)
+}
+
+pub async fn login(
+    State(state): State<AuthHandlerState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    body: Result<Json<LoginRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_rejection_response(e),
+    };
+    let ctx = RequestContext::new(headers, peer.0);
+    match login_op(&state, &ctx, req).await {
+        Ok(reply) => reply.into_response(),
+        Err(e) => service_error_response(e),
     }
 }
 
@@ -658,14 +646,15 @@ async fn issue_session_after_gate(
 /// no CSRF middleware, so a cross-site POST can force a logout (revocation
 /// only — it cannot clear cookies). The hardened mount wraps it in
 /// `csrf_middleware`; prefer that mount.
-pub async fn logout(
-    State(state): State<AuthHandlerState>,
-    bound_session: Option<Extension<Session>>,
-    headers: HeaderMap,
-    peer: PeerAddr,
-) -> Response {
-    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let user_agent = headers
+/// Neutral logout operation.
+pub async fn logout_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    bound_session: Option<&Session>,
+) -> Result<HttpReply, AppError> {
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let user_agent = ctx
+        .headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
@@ -673,7 +662,7 @@ pub async fn logout(
     tracing::info!(
         target: "security_event",
         event = "logout",
-        ip = %client_ip,
+        ip = %ip,
         user_agent = %user_agent,
     );
 
@@ -682,55 +671,72 @@ pub async fn logout(
         .as_ref()
         .map_or("sid", |c| c.session.cookie_name.as_str());
 
-    let cookie_raw_id = read_session_cookie(&headers, cookie_name);
-    // Revocation below is unconditional on a presented credential; clearing
-    // additionally requires the middleware-propagated session to match it.
-    let clears_cookies = bound_session.as_ref().is_some_and(|Extension(session)| {
+    let cookie_raw_id = read_session_cookie(&ctx.headers, cookie_name);
+    let clears_cookies = bound_session.is_some_and(|session| {
         cookie_raw_id
             .as_deref()
             .is_some_and(|raw| session.token_hash == SessionService::hash_raw_id(raw))
     });
-    let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&headers));
+    let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&ctx.headers));
 
     let Some(ref raw_id) = raw_id_opt else {
-        // Unauthenticated logout: return 204 without revoking credentials or clearing cookies.
-        // Emitting Set-Cookie on unauthenticated requests enables cross-site cookie deletion attacks.
-        return StatusCode::NO_CONTENT.into_response();
+        return Ok(HttpReply::empty(StatusCode::NO_CONTENT));
     };
 
-    // The service owns the single revocation primitive; the handler must not
-    // revoke a second time through the optional session service.
-    if let Err(e) = state.service.logout(raw_id).await {
-        return service_error_response(e);
-    }
+    state.service.logout(raw_id).await?;
 
-    let mut response = StatusCode::NO_CONTENT.into_response();
+    let mut reply = HttpReply::empty(StatusCode::NO_CONTENT);
     if !clears_cookies {
-        return response;
+        return Ok(reply);
     }
     if let Some(ref cfg) = state.config {
-        let clear_cookie = match clear_session_cookie(cfg.as_ref()) {
-            Ok(hv) => hv,
-            Err(e) => return service_error_response(e),
-        };
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, clear_cookie);
-
-        let clear_csrf = match clear_csrf_cookie(cfg.as_ref()) {
-            Ok(hv) => hv,
-            Err(e) => return service_error_response(e),
-        };
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, clear_csrf);
+        let clear_cookie = clear_session_cookie(cfg.as_ref())?;
+        let clear_csrf = clear_csrf_cookie(cfg.as_ref())?;
+        reply = reply
+            .with_header(header::SET_COOKIE, clear_cookie)
+            .with_header(header::SET_COOKIE, clear_csrf);
     }
-    response
+    Ok(reply)
+}
+
+pub async fn logout(
+    State(state): State<AuthHandlerState>,
+    bound_session: Option<Extension<Session>>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Response {
+    let ctx = RequestContext::new(headers, peer.0);
+    let session_ref = bound_session.as_ref().map(|Extension(s)| s);
+    match logout_op(&state, &ctx, session_ref).await {
+        Ok(reply) => reply.into_response(),
+        Err(e) => service_error_response(e),
+    }
 }
 
 /// POST /auth/verify
 ///
 /// Consumes a 64-char hex email verification token.
+/// Neutral email verification operation.
+pub async fn verify_email_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: VerifyEmailRequest,
+) -> Result<HttpReply, AppError> {
+    req.validate()?;
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter.check_ip(&ip).await {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "verify",
+        );
+        return Err(rate_limit_error(rejection));
+    }
+    state.service.verify_email(&req.token).await?;
+    HttpReply::json(StatusCode::OK, &MessageResponse::new("email verified"))
+}
+
 pub async fn verify_email(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
@@ -772,6 +778,52 @@ pub async fn verify_email(
 /// POST /auth/password/reset-request
 ///
 /// Anti-enumeration: always returns 200 regardless of account existence.
+/// Neutral password reset request operation.
+pub async fn request_password_reset_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: PasswordResetRequest,
+) -> Result<HttpReply, AppError> {
+    req.validate()?;
+
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let normalized_email = normalize_email(&req.email);
+
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter
+        .check_password_reset(&ip, &normalized_email)
+        .await
+    {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "password_reset_request",
+        );
+        return Err(rate_limit_error(rejection));
+    }
+
+    let user_agent = ctx
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+
+    tracing::info!(
+        target: "security_event",
+        event = "password_reset_requested",
+        ip = %ip,
+        user_agent = %user_agent,
+    );
+
+    state.service.request_password_reset(&req.email).await?;
+    HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse::new(
+            "if an account with that email exists, a password reset link has been sent",
+        ),
+    )
+}
+
 pub async fn request_password_reset(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
@@ -782,53 +834,9 @@ pub async fn request_password_reset(
         Ok(b) => b,
         Err(e) => return json_rejection_response(e),
     };
-
-    if let Err(e) = req.validate() {
-        return service_error_response(e);
-    }
-
-    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let normalized_email = normalize_email(&req.email);
-
-    let limiter = match state.limiter() {
-        Ok(limiter) => limiter,
-        Err(e) => return service_error_response(e),
-    };
-    match limiter
-        .check_password_reset(&client_ip, &normalized_email)
-        .await
-    {
-        Ok(()) => {}
-        Err(rejection) => {
-            tracing::warn!(
-                event = "rate_limit_exceeded",
-                ip = %client_ip,
-                key_prefix = "password_reset_request",
-            );
-            return rate_limit_response(rejection);
-        }
-    }
-
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-
-    tracing::info!(
-        target: "security_event",
-        event = "password_reset_requested",
-        ip = %client_ip,
-        user_agent = %user_agent,
-    );
-
-    match state.service.request_password_reset(&req.email).await {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(MessageResponse::new(
-                "if an account with that email exists, a password reset link has been sent",
-            )),
-        )
-            .into_response(),
+    let ctx = RequestContext::new(headers, peer.0);
+    match request_password_reset_op(&state, &ctx, req).await {
+        Ok(reply) => reply.into_response(),
         Err(e) => service_error_response(e),
     }
 }
@@ -836,48 +844,48 @@ pub async fn request_password_reset(
 /// POST /auth/password/reset
 ///
 /// Consumes a reset token and sets a new password.
+/// Neutral password reset confirmation operation.
+pub async fn reset_password_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: PasswordResetConfirmRequest,
+) -> Result<HttpReply, AppError> {
+    req.validate(&state.service.config)?;
+
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter.check_ip(&ip).await {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "password_reset",
+        );
+        return Err(rate_limit_error(rejection));
+    }
+
+    state
+        .service
+        .reset_password(&req.token, &req.new_password)
+        .await?;
+    HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse::new("password reset successful"),
+    )
+}
+
 pub async fn reset_password(
     State(state): State<AuthHandlerState>,
     headers: HeaderMap,
     peer: PeerAddr,
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
-    let client_ip = client_ip(&headers, peer.0, state.trust_proxy_hops());
-    let limiter = match state.limiter() {
-        Ok(limiter) => limiter,
-        Err(e) => return service_error_response(e),
-    };
-    match limiter.check_ip(&client_ip).await {
-        Ok(()) => {}
-        Err(rejection) => {
-            tracing::warn!(
-                event = "rate_limit_exceeded",
-                ip = %client_ip,
-                key_prefix = "password_reset",
-            );
-            return rate_limit_response(rejection);
-        }
-    }
-
     let Json(req) = match body {
         Ok(b) => b,
         Err(e) => return json_rejection_response(e),
     };
-
-    if let Err(e) = req.validate(&state.service.config) {
-        return service_error_response(e);
-    }
-
-    match state
-        .service
-        .reset_password(&req.token, &req.new_password)
-        .await
-    {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(MessageResponse::new("password reset successful")),
-        )
-            .into_response(),
+    let ctx = RequestContext::new(headers, peer.0);
+    match reset_password_op(&state, &ctx, req).await {
+        Ok(reply) => reply.into_response(),
         Err(e) => service_error_response(e),
     }
 }

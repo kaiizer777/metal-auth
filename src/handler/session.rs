@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     db::models::Session,
     error::AppError,
-    handler::{PeerAddr, resolve_client_ip},
+    handler::{HttpReply, PeerAddr, RequestContext, resolve_client_ip},
     middleware::{
         auth::{AuthUser, require_auth},
         csrf_middleware,
@@ -43,6 +43,20 @@ pub struct SessionInfoResponse {
 ///
 /// Takes the row `require_auth` already validated (and touched) from request
 /// extensions — no second SELECT per request.
+/// Neutral get-session operation.
+pub fn get_session_op(session: Session) -> Result<HttpReply, AppError> {
+    HttpReply::json(
+        StatusCode::OK,
+        &SessionInfoResponse {
+            session_id: session.token_hash,
+            created_at: session.created_at,
+            last_active_at: session.last_active_at,
+            absolute_expires_at: session.absolute_expires_at,
+            session_type: session.session_type,
+        },
+    )
+}
+
 pub async fn get_session(session: Session) -> Json<SessionInfoResponse> {
     Json(SessionInfoResponse {
         session_id: session.token_hash,
@@ -61,16 +75,15 @@ pub async fn get_session(session: Session) -> Json<SessionInfoResponse> {
 ///
 /// Returns `AppError` when the session is missing, the database fails, or the
 /// clear cookie cannot be encoded.
-pub async fn delete_session(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
-    let raw_id = read_session_cookie(&headers, &state.config.session.cookie_name)
-        .or_else(|| read_bearer_token(&headers))
+pub async fn delete_session_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+    ctx: &RequestContext,
+) -> Result<HttpReply, AppError> {
+    let raw_id = read_session_cookie(&ctx.headers, &state.config.session.cookie_name)
+        .or_else(|| read_bearer_token(&ctx.headers))
         .ok_or(AppError::SessionNotFound)?;
 
-    // Server-side invalidation happens first — server state is authoritative.
     state.session_service.invalidate_session(&raw_id).await?;
 
     tracing::info!(
@@ -78,16 +91,47 @@ pub async fn delete_session(
         user_id = %auth_user.user_id,
     );
 
-    let mut response = StatusCode::OK.into_response();
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, clear_session_cookie(&state.config)?);
-    Ok(response)
+    Ok(HttpReply::empty(StatusCode::OK)
+        .with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?))
+}
+
+pub async fn delete_session(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let ctx = RequestContext::new(headers, None);
+    Ok(delete_session_op(&state, &auth_user, &ctx)
+        .await?
+        .into_response())
 }
 
 /// GET /auth/sessions
 ///
 /// Lists all active (non-expired) sessions for the authenticated user.
+pub async fn list_sessions_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+) -> Result<HttpReply, AppError> {
+    let sessions = state
+        .session_service
+        .list_user_sessions(auth_user.user_id)
+        .await?;
+
+    let response: Vec<SessionInfoResponse> = sessions
+        .into_iter()
+        .map(|s| SessionInfoResponse {
+            session_id: s.token_hash,
+            created_at: s.created_at,
+            last_active_at: s.last_active_at,
+            absolute_expires_at: s.absolute_expires_at,
+            session_type: s.session_type,
+        })
+        .collect();
+
+    HttpReply::json(StatusCode::OK, &response)
+}
+
 pub async fn list_sessions(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -118,10 +162,10 @@ pub async fn list_sessions(
 /// # Errors
 ///
 /// Returns `AppError` when the database fails or the clear cookie cannot be encoded.
-pub async fn delete_all_sessions(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-) -> Result<Response, AppError> {
+pub async fn delete_all_sessions_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+) -> Result<HttpReply, AppError> {
     state
         .session_service
         .invalidate_all_user_sessions(auth_user.user_id)
@@ -133,11 +177,17 @@ pub async fn delete_all_sessions(
         triggered_by = "user_request",
     );
 
-    let mut response = StatusCode::OK.into_response();
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, clear_session_cookie(&state.config)?);
-    Ok(response)
+    Ok(HttpReply::empty(StatusCode::OK)
+        .with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?))
+}
+
+pub async fn delete_all_sessions(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+) -> Result<Response, AppError> {
+    Ok(delete_all_sessions_op(&state, &auth_user)
+        .await?
+        .into_response())
 }
 
 /// POST /auth/session/refresh
@@ -148,20 +198,20 @@ pub async fn delete_all_sessions(
 ///
 /// Returns `AppError` when the session is missing/expired, the database fails,
 /// or the rotated cookies cannot be encoded.
-pub async fn refresh_session(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-    headers: HeaderMap,
-    peer: PeerAddr,
-) -> Result<Response, AppError> {
-    let raw_id = read_session_cookie(&headers, &state.config.session.cookie_name)
-        .or_else(|| read_bearer_token(&headers))
+pub async fn refresh_session_op(
+    state: &AppState,
+    auth_user: &AuthUser,
+    ctx: &RequestContext,
+) -> Result<HttpReply, AppError> {
+    let raw_id = read_session_cookie(&ctx.headers, &state.config.session.cookie_name)
+        .or_else(|| read_bearer_token(&ctx.headers))
         .ok_or(AppError::SessionNotFound)?;
 
-    let ip = resolve_client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    let ip = ip.map(|ip| ip.to_string());
+    let ip = resolve_client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops)
+        .map(|ip| ip.to_string());
 
-    let user_agent = headers
+    let user_agent = ctx
+        .headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok());
 
@@ -177,28 +227,33 @@ pub async fn refresh_session(
     );
 
     if session.session_type == "bearer" {
-        Ok((
+        return HttpReply::json(
             StatusCode::OK,
-            Json(serde_json::json!({
+            &serde_json::json!({
                 "token": new_raw_id,
                 "user_id": session.user_id,
-            })),
-        )
-            .into_response())
-    } else {
-        let mut response = StatusCode::OK.into_response();
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            set_session_cookie(&state.config, new_raw_id.as_str())?,
+            }),
         );
-        if let Some(ref csrf) = session.csrf_token {
-            response.headers_mut().append(
-                header::SET_COOKIE,
-                set_csrf_cookie(&state.config, csrf.as_str())?,
-            );
-        }
-        Ok(response)
     }
+
+    let mut reply = HttpReply::empty(StatusCode::OK)
+        .with_header(header::SET_COOKIE, set_session_cookie(&state.config, new_raw_id.as_str())?);
+    if let Some(ref csrf) = session.csrf_token {
+        reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(&state.config, csrf.as_str())?);
+    }
+    Ok(reply)
+}
+
+pub async fn refresh_session(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> Result<Response, AppError> {
+    let ctx = RequestContext::new(headers, peer.0);
+    Ok(refresh_session_op(&state, &auth_user, &ctx)
+        .await?
+        .into_response())
 }
 
 /// Router builder for session endpoints protected by `require_auth` middleware.

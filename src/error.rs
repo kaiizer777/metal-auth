@@ -329,6 +329,9 @@ pub enum AppError {
     #[error("rate limit exceeded")]
     RateLimitExceeded,
 
+    #[error("rate limit exceeded (retry after {0}s)")]
+    RateLimitExceededWithRetry(u64),
+
     // Phase 6 — OAuth / Social Login
     #[error("invalid oauth state")]
     OAuthStateInvalid,
@@ -442,7 +445,9 @@ impl AppError {
             Self::SessionInvalid => ErrorCode::SessionInvalid,
             Self::CsrfTokenMissing => ErrorCode::CsrfTokenMissing,
             Self::CsrfTokenInvalid => ErrorCode::CsrfTokenInvalid,
-            Self::RateLimitExceeded => ErrorCode::RateLimitExceeded,
+            Self::RateLimitExceeded | Self::RateLimitExceededWithRetry(_) => {
+                ErrorCode::RateLimitExceeded
+            }
             // Phase 6
             Self::OAuthStateInvalid => ErrorCode::OAuthStateInvalid,
             Self::OAuthCodeInvalid => ErrorCode::OAuthCodeInvalid,
@@ -514,6 +519,7 @@ impl AppError {
             Self::OAuthProviderError | Self::OAuthTokenExchangeFailed => StatusCode::BAD_GATEWAY,
             // 429
             Self::RateLimitExceeded
+            | Self::RateLimitExceededWithRetry(_)
             | Self::TotpRateLimitExceeded
             | Self::OAuthRateLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
             // 200 — sentinel, not a failure
@@ -588,7 +594,9 @@ impl AppError {
             }
             Self::CsrfTokenMissing => "CSRF token is missing".to_owned(),
             Self::CsrfTokenInvalid => "CSRF token is invalid".to_owned(),
-            Self::RateLimitExceeded => "Too many requests, please try again later".to_owned(),
+            Self::RateLimitExceeded | Self::RateLimitExceededWithRetry(_) => {
+                "Too many requests, please try again later".to_owned()
+            }
             // Phase 6
             Self::OAuthStateInvalid => "invalid oauth state".to_owned(),
             Self::OAuthCodeInvalid => "oauth code is invalid".to_owned(),
@@ -755,7 +763,9 @@ impl AppError {
             Self::CsrfTokenMissing | Self::CsrfTokenInvalid => {
                 tracing::debug!("csrf validation failure")
             }
-            Self::RateLimitExceeded => tracing::warn!("rate limit exceeded"),
+            Self::RateLimitExceeded | Self::RateLimitExceededWithRetry(_) => {
+                tracing::warn!("rate limit exceeded")
+            }
             // Phase 6
             Self::OAuthStateInvalid => tracing::warn!("oauth state validation failed"),
             Self::OAuthCodeInvalid => tracing::warn!("oauth code invalid"),
@@ -801,6 +811,7 @@ impl AppError {
         self.log_error();
 
         let retry_after = match &self {
+            Self::RateLimitExceededWithRetry(secs) => Some(*secs),
             Self::OAuthRateLimitExceeded { retry_after } => *retry_after,
             _ => None,
         };

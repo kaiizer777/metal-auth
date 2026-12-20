@@ -280,27 +280,6 @@ pub(crate) fn service_error_response(err: AppError) -> Response {
     err.into_response()
 }
 
-/// Attach session + CSRF cookies to a cookie-login response.
-///
-/// Fails closed: a cookie that cannot encode (server-side bug — tokens are hex)
-/// becomes a 500 via `AppError::Internal`, never an empty `Set-Cookie`.
-pub(crate) fn attach_login_cookies(
-    mut response: Response,
-    cfg: &Config,
-    raw_id: &str,
-    csrf_token: Option<&str>,
-) -> Result<Response, AppError> {
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, set_session_cookie(cfg, raw_id)?);
-    if let Some(csrf) = csrf_token {
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, set_csrf_cookie(cfg, csrf)?);
-    }
-    Ok(response)
-}
-
 /// Construct an HTTP 429 response, carrying `Retry-After` only for a lockout.
 ///
 /// The auth routes pass a cooldown to every limiter call, so their window rejections are

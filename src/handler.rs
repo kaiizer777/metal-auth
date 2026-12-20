@@ -135,7 +135,10 @@ impl HttpReply {
     }
 
     pub fn json<T: Serialize>(status: StatusCode, value: &T) -> Result<Self, AppError> {
-        let vec = serde_json::to_vec(value).map_err(|_| AppError::Internal)?;
+        let vec = serde_json::to_vec(value).map_err(|err| {
+            tracing::error!(error = %err, "response JSON serialization failed");
+            AppError::Internal
+        })?;
         Ok(Self {
             status,
             headers: vec![(
@@ -1047,5 +1050,19 @@ mod core_tests {
         assert_eq!(error.headers.len(), 2);
         assert_eq!(error.headers[0].0, http::header::SET_COOKIE);
         assert_eq!(error.headers[1].0, http::header::RETRY_AFTER);
+    }
+
+    struct Unserializable;
+
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("unserializable test value"))
+        }
+    }
+
+    #[test]
+    fn http_reply_json_returns_internal_when_serialization_fails() {
+        let err = HttpReply::json(StatusCode::OK, &Unserializable).unwrap_err();
+        assert!(matches!(err, AppError::Internal));
     }
 }

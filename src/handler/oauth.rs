@@ -22,10 +22,10 @@ use crate::{
     handler::{
         HttpReply, RequestContext,
         auth::{json_rejection_response, service_error_response},
-        client_ip, resolve_client_ip,
+        client_ip, op_response, resolve_client_ip,
         totp::{
             FreshProofRequest, VerifiedProof, charge_totp_proof_budgets,
-            ensure_password_proof_current, verify_fresh_proof,
+            ensure_password_proof_current, totp_budget_exceeded_error, verify_fresh_proof,
         },
     },
     middleware::AuthUser,
@@ -897,8 +897,8 @@ pub async fn unlink_account(
     };
 
     let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    if let Err(response) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
-        return *response;
+    if let Err(exceeded) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
+        return op_response(Err(totp_budget_exceeded_error(&client_ip, exceeded)));
     }
     let verified = match verify_fresh_proof(&state, user_id, &proof, &client_ip).await {
         Ok(verified) => verified,

@@ -34,10 +34,7 @@ pub mod oauth;
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
 ))]
 pub mod session;
-#[cfg(all(
-    feature = "axum",
-    any(feature = "postgres", feature = "mysql", feature = "mongodb")
-))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod totp;
 
 #[cfg(all(

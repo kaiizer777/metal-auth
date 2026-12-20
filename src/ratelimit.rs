@@ -68,8 +68,8 @@ impl RateLimitRejection {
 
     /// Return HTTP status code corresponding to this rejection.
     #[must_use]
-    pub fn status_code(&self) -> axum::http::StatusCode {
-        axum::http::StatusCode::TOO_MANY_REQUESTS
+    pub fn status_code(&self) -> http::StatusCode {
+        http::StatusCode::TOO_MANY_REQUESTS
     }
 
     /// Return application error code corresponding to this rejection.
@@ -729,7 +729,7 @@ mod tests {
         assert!(limiter.check_rate_limit("cooldown_key").await.is_ok());
         assert!(limiter.check_rate_limit("cooldown_key").await.is_ok());
         let err = limiter.check_rate_limit("cooldown_key").await.unwrap_err();
-        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
@@ -1643,7 +1643,7 @@ mod tests {
 
         let err = limiter.check_rate_limit("k").await.unwrap_err();
         assert!(matches!(err, AppError::RateLimitExceeded));
-        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(err.error_code(), ErrorCode::RateLimitExceeded);
         assert!(!limiter.allow("k", 5, Duration::from_secs(60)).await);
 
@@ -1691,7 +1691,7 @@ mod tests {
             assert_eq!(rejection, RateLimitRejection::StoreUnavailable);
             assert_eq!(
                 rejection.status_code(),
-                axum::http::StatusCode::TOO_MANY_REQUESTS
+                http::StatusCode::TOO_MANY_REQUESTS
             );
             assert_eq!(rejection.error_code(), ErrorCode::RateLimitExceeded);
             assert_eq!(rejection.retry_after(), None);

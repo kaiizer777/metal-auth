@@ -1,6 +1,6 @@
 //! RFC 6750 Bearer token extraction and verification helpers.
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 
 /// Extract a bearer token from the `Authorization: Bearer <token>` header.
 ///
@@ -28,7 +28,7 @@ pub fn has_bearer_token(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::header::HeaderValue;
+    use http::header::HeaderValue;
 
     #[test]
     fn test_bearer_extraction_valid() {

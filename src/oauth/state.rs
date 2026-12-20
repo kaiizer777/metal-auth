@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
@@ -291,7 +291,7 @@ fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
 #[must_use]
 pub fn extract_state_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     headers
-        .get_all(axum::http::header::COOKIE)
+        .get_all(http::header::COOKIE)
         .iter()
         .filter_map(|cookie_header| cookie_header.to_str().ok())
         .find_map(|cookie_str| cookie_value(cookie_str, cookie_name))
@@ -617,7 +617,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(
-            axum::http::header::COOKIE,
+            http::header::COOKIE,
             HeaderValue::from_static("other=foo; oauth_state=val123; session=bar"),
         );
         let extracted = extract_state_cookie(&headers, "oauth_state");
@@ -674,11 +674,11 @@ mod tests {
     fn extract_state_cookie_scans_every_cookie_header() {
         let mut headers = HeaderMap::new();
         headers.append(
-            axum::http::header::COOKIE,
+            http::header::COOKIE,
             HeaderValue::from_static("session=abc"),
         );
         headers.append(
-            axum::http::header::COOKIE,
+            http::header::COOKIE,
             HeaderValue::from_static("other=1; oauth_state=from_second"),
         );
 

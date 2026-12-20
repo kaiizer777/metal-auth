@@ -4,7 +4,7 @@ use crate::{
     config::{Config, SessionConfig},
     error::AppError,
 };
-use axum::http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue};
 
 /// Trait abstracting access to session cookie configuration.
 ///
@@ -344,7 +344,7 @@ pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::header::HeaderValue;
+    use http::header::HeaderValue;
 
     fn test_config() -> Config {
         Config {

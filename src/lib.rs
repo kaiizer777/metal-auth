@@ -11,8 +11,8 @@
 //!   proxy trust live in one [`Config`]; nothing else is read at runtime.
 //! - **Security & Cryptography** ([`crypto`]): Argon2id password hashing with timing-parity verification,
 //!   cryptographically secure token generation, and password blocklist validation.
-//! - **State & Services** ([`AppState`], [`Auth`], [`AuthService`], [`AuthServiceImpl`]): Centralized application
-//!   state and transactional authentication business logic with anti-enumeration safeguards.
+//! - **State & Services** ([`AppState`], [`Auth`], [`AuthCore`], [`AuthService`], [`AuthServiceImpl`]): Centralized
+//!   application state and transactional authentication business logic with anti-enumeration safeguards.
 //! - **Email Dispatch** ([`EmailDispatcher`], [`EmailSender`], [`NoopEmailSender`]): Configurable email hooks
 //!   for verification and password reset workflows; delivery is always detached from the request path.
 //! - **Persistence Models** ([`User`], [`Session`], [`VerificationToken`], [`PasswordResetToken`]): Strongly-typed
@@ -22,7 +22,8 @@
 //!   error codes, field-level configuration failures, and unified JSON response envelopes.
 //! - **HTTP Routing** (`axum` feature): Preconfigured Axum authentication route definitions
 //!   (`auth_routes`, `oauth_routes`, `session_routes`, `totp_routes`, `handler::create_router`,
-//!   `handler::cors_layer`). With any database backend feature, the framework-neutral operations
+//!   `handler::cors_layer`). With any database backend feature, [`AuthCore`] is the framework-neutral
+//!   facade holding the validated state, and the framework-neutral operations
 //!   `handler::{auth,oauth,session,totp}::*_op` also compile without `axum`, using
 //!   [`handler::RequestContext`], [`handler::HttpReply`], [`handler::OpError`],
 //!   [`handler::parse_json_body`], [`handler::client_ip`], [`handler::resolve_client_ip`], and
@@ -93,6 +94,8 @@ pub mod totp;
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
 ))]
 pub use auth::Auth;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+pub use auth::AuthCore;
 pub use auth::UserResponse;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use auth::{AuthService, AuthServiceImpl, AuthenticatedLogin};

@@ -1,7 +1,7 @@
 //! CSRF protection via Double Submit Cookie pattern bound to the
 //! authenticated session's stored token.
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 use http::Method;
 use subtle::ConstantTimeEq;
 

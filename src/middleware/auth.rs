@@ -40,6 +40,7 @@ pub async fn resolve_auth_session(
 #[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
     use crate::adapter::axum::middleware::require_auth;
     use axum::http::StatusCode;
     #[cfg(feature = "postgres")]

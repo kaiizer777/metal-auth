@@ -205,6 +205,7 @@ mod tests {
     use crate::state::AppState;
     #[cfg(feature = "postgres")]
     use axum::Router;
+    #[cfg(feature = "postgres")]
     use axum::extract::ConnectInfo;
     #[cfg(feature = "postgres")]
     use axum::{

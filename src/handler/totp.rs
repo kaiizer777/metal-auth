@@ -25,12 +25,10 @@ use crate::{
     error::AppError,
     handler::{
         HttpReply, RequestContext,
-        auth::{
-            attach_login_cookies, json_rejection_response, method_not_allowed,
-            service_error_response,
-        },
+        auth::{json_rejection_response, method_not_allowed, service_error_response},
         client_ip,
     },
+    session::cookie::{set_csrf_cookie, set_session_cookie},
     middleware::{
         auth::AuthUser,
     },
@@ -454,8 +452,9 @@ async fn totp_backup_inner(
     let user_id = match challenge_user_id(state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => {
-            let response = rejection.into_response(&client_ip);
-            return finish_challenge_response(response, from_cookie, &state.config.session);
+            let reply = rejection.into_reply(&client_ip);
+            return finish_challenge_reply(reply, from_cookie, &state.config.session)
+                .into_response();
         }
     };
 
@@ -468,7 +467,7 @@ async fn totp_backup_inner(
         Err(error) => return service_error_response(error),
     };
 
-    let response = redeem_challenge(
+    let reply = redeem_challenge(
         state,
         headers,
         &client_ip,
@@ -478,7 +477,7 @@ async fn totp_backup_inner(
         VerifiedFactor::BackupCode,
     )
     .await;
-    finish_challenge_response(response, from_cookie, &state.config.session)
+    finish_challenge_reply(reply, from_cookie, &state.config.session).into_response()
 }
 
 /// `DELETE /auth/totp`
@@ -547,12 +546,19 @@ pub async fn totp_disable(
 /// built. A window rejection carries the remaining time of the attempt that tripped it;
 /// capacity exhaustion carries none, so that response omits the header instead of
 /// inventing a duration (RFC 6585 §4 permits either).
-fn totp_rate_limit_exceeded(
+fn error_to_http_reply(error: AppError) -> Result<HttpReply, AppError> {
+    let err_reply = error.into_http_reply();
+    let mut reply = HttpReply::json(err_reply.status, &err_reply.body)?;
+    reply.headers.extend(err_reply.headers);
+    Ok(reply)
+}
+
+fn totp_rate_limit_exceeded_reply(
     client_ip: &str,
     key_prefix: &'static str,
     dimension: &'static str,
     rejection: RateLimitRejection,
-) -> Response {
+) -> Result<HttpReply, AppError> {
     let retry_after_secs = rejection.retry_after();
 
     tracing::warn!(
@@ -563,13 +569,20 @@ fn totp_rate_limit_exceeded(
         retry_after_secs = ?retry_after_secs,
     );
 
-    let mut response = service_error_response(AppError::TotpRateLimitExceeded);
+    let mut reply = error_to_http_reply(AppError::TotpRateLimitExceeded)?;
     if let Some(secs) = retry_after_secs {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+        reply = reply.with_header(header::RETRY_AFTER, header::HeaderValue::from(secs));
     }
-    response
+    Ok(reply)
+}
+
+fn totp_rate_limit_exceeded(
+    client_ip: &str,
+    key_prefix: &'static str,
+    dimension: &'static str,
+    rejection: RateLimitRejection,
+) -> Response {
+    totp_rate_limit_exceeded_reply(client_ip, key_prefix, dimension, rejection).into_response()
 }
 
 /// Why [`challenge_user_id`] refused a challenge.
@@ -587,34 +600,39 @@ enum ChallengeRejection {
 }
 
 impl ChallengeRejection {
-    fn into_response(self, client_ip: &str) -> Response {
+    fn into_reply(self, client_ip: &str) -> Result<HttpReply, AppError> {
         match self {
             Self::RateLimited {
                 dimension,
                 rejection,
-            } => totp_rate_limit_exceeded(client_ip, TOTP_KEY_PREFIX, dimension, rejection),
-            Self::Service(error) => service_error_response(error),
+            } => totp_rate_limit_exceeded_reply(client_ip, TOTP_KEY_PREFIX, dimension, rejection),
+            Self::Service(error) => error_to_http_reply(error),
         }
     }
 }
 
 /// Drop the browser challenge cookie once it cannot be redeemed again: success or a
 /// terminal (401) rejection. A wrong code keeps it so the user can retry.
-fn finish_challenge_response(
-    mut response: Response,
+fn finish_challenge_reply(
+    reply: Result<HttpReply, AppError>,
     from_cookie: bool,
     session: &SessionConfig,
-) -> Response {
-    let terminal = response.status().is_success() || response.status() == StatusCode::UNAUTHORIZED;
-    if from_cookie && terminal {
-        match build_clear_totp_challenge_cookie(session) {
-            Ok(cookie) => {
-                response.headers_mut().append(header::SET_COOKIE, cookie);
-            }
-            Err(error) => return service_error_response(error),
-        }
+) -> Result<HttpReply, AppError> {
+    let status = match &reply {
+        Ok(reply) => reply.status,
+        Err(error) => error.status_code(),
+    };
+    let terminal = status.is_success() || status == StatusCode::UNAUTHORIZED;
+    if !from_cookie || !terminal {
+        return reply;
     }
-    response
+
+    let cookie = build_clear_totp_challenge_cookie(session)?;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => error_to_http_reply(error)?,
+    };
+    Ok(reply.with_header(header::SET_COOKIE, cookie))
 }
 
 /// Charge the IP budget, resolve the challenge token without consuming it, then charge the
@@ -666,8 +684,7 @@ pub async fn totp_verify_op(
     ctx: &RequestContext,
     request: TwoFactorChallengeRequest,
 ) -> Result<HttpReply, AppError> {
-    let response = totp_verify_inner(state, &ctx.headers, ctx.peer, request).await;
-    response_to_http_reply(response).await
+    totp_verify_inner(state, &ctx.headers, ctx.peer, request).await
 }
 
 pub async fn totp_verify(
@@ -680,7 +697,9 @@ pub async fn totp_verify(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection),
     };
-    totp_verify_inner(&state, &headers, peer.0, request).await
+    totp_verify_inner(&state, &headers, peer.0, request)
+        .await
+        .into_response()
 }
 
 async fn totp_verify_inner(
@@ -688,9 +707,9 @@ async fn totp_verify_inner(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
     request: TwoFactorChallengeRequest,
-) -> Response {
+) -> Result<HttpReply, AppError> {
     let Some((challenge_token, from_cookie)) = request.challenge_token(headers) else {
-        return service_error_response(AppError::ValidationError(
+        return Err(AppError::ValidationError(
             "challenge_token is required".into(),
         ));
     };
@@ -699,12 +718,12 @@ async fn totp_verify_inner(
     let user_id = match challenge_user_id(state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => {
-            let response = rejection.into_response(&client_ip);
-            return finish_challenge_response(response, from_cookie, &state.config.session);
+            let reply = rejection.into_reply(&client_ip);
+            return finish_challenge_reply(reply, from_cookie, &state.config.session);
         }
     };
 
-    let response = redeem_challenge(
+    let reply = redeem_challenge(
         state,
         headers,
         &client_ip,
@@ -714,7 +733,7 @@ async fn totp_verify_inner(
         VerifiedFactor::Totp,
     )
     .await;
-    finish_challenge_response(response, from_cookie, &state.config.session)
+    finish_challenge_reply(reply, from_cookie, &state.config.session)
 }
 
 async fn response_to_http_reply(response: Response) -> Result<HttpReply, AppError> {
@@ -767,7 +786,7 @@ async fn redeem_challenge(
     challenge_token: &str,
     factor: PresentedFactor<'_>,
     verified: VerifiedFactor,
-) -> Response {
+) -> Result<HttpReply, AppError> {
     let user_agent = user_agent(headers);
     let is_bearer = headers
         .get("x-auth-type")
@@ -873,7 +892,7 @@ async fn redeem_challenge(
 
     let (session, raw_id) = match redeemed {
         Ok(created) => created,
-        Err(error) => return service_error_response(error),
+        Err(error) => return Err(error),
     };
 
     tracing::info!(
@@ -896,22 +915,17 @@ async fn redeem_challenge(
     );
 
     if is_bearer {
-        (
-            StatusCode::OK,
-            Json(LoginResponse::with_token(user_id, raw_id)),
-        )
-            .into_response()
+        HttpReply::json(StatusCode::OK, &LoginResponse::with_token(user_id, raw_id))
     } else {
-        let response = (StatusCode::OK, Json(LoginResponse::new(user_id))).into_response();
-        match attach_login_cookies(
-            response,
-            &state.config,
-            raw_id.as_str(),
-            session.csrf_token.as_deref(),
-        ) {
-            Ok(response) => response,
-            Err(error) => service_error_response(error),
+        let mut reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
+        reply = reply.with_header(
+            header::SET_COOKIE,
+            set_session_cookie(&state.config, raw_id.as_str())?,
+        );
+        if let Some(csrf) = session.csrf_token.as_deref() {
+            reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(&state.config, csrf)?);
         }
+        Ok(reply)
     }
 }
 

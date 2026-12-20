@@ -447,17 +447,24 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn bearer_token_bypasses_csrf_on_post() {
         let state = test_app_state();
-        let app = test_router(state);
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
+        // Self-consistent pair that is not the bound token: the request
+        // reaches the handler only because the bearer bypass skips the
+        // bound-token comparison.
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
             .header("authorization", "Bearer some_jwt_or_token")
+            .header("cookie", format!("csrf_token={PLANTED_CSRF_TOKEN}"))
+            .header("x-csrf-token", PLANTED_CSRF_TOKEN)
             .body(Body::empty())
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"post_ok");
     }
 
     #[tokio::test]

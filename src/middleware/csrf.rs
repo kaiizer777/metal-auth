@@ -2,7 +2,7 @@
 //! authenticated session's stored token.
 
 #[cfg(test)]
-use axum::http::Method;
+use http::Method;
 use subtle::ConstantTimeEq;
 
 use crate::{

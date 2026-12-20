@@ -1,14 +1,15 @@
-use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "axum")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{
-    config::Config,
-    error::{AppError, ConfigError},
-};
+#[cfg(feature = "axum")]
+use crate::{config::Config, error::ConfigError};
+use crate::error::AppError;
 
 #[cfg(feature = "axum")]
 pub use crate::adapter::axum::router::PeerAddr;
@@ -48,6 +49,7 @@ pub mod totp;
 /// trusted proxy appends one entry); a short list or a value that does not parse falls
 /// back to the peer. `X-Real-IP` is never consulted. Missing both yields `None`; callers
 /// that need a key collapse to `127.0.0.1`.
+#[cfg(feature = "axum")]
 pub(crate) fn resolve_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -65,6 +67,7 @@ pub(crate) fn resolve_client_ip(
 ///
 /// Reading only the first field would let a client-supplied value outrank the entry a
 /// trusted proxy appended in a later field.
+#[cfg(feature = "axum")]
 fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
     let mut remaining = usize::from(hops).checked_sub(1)?;
     let values: Vec<&str> = headers
@@ -85,10 +88,12 @@ fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
 }
 
 /// Fallback rate-limit/audit key when no client address can be resolved.
+#[cfg(feature = "axum")]
 pub(crate) const COLLAPSED_CLIENT_IP: &str = "127.0.0.1";
 
 /// Rate-limit/audit key form of [`resolve_client_ip`], collapsed to
 /// [`COLLAPSED_CLIENT_IP`] when neither a peer nor a trusted forwarded entry exists.
+#[cfg(feature = "axum")]
 pub(crate) fn client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -179,6 +184,7 @@ pub fn parse_json_body<T: DeserializeOwned>(
 /// Minting a challenge needs no key, but verifying one decrypts the stored secret, so a
 /// keyless router issues challenges it can never redeem. `None` (no config at all) can be
 /// proved just as little, so it is refused the same way. Fail at construction instead.
+#[cfg(feature = "axum")]
 pub(crate) fn require_totp_key(config: Option<&Config>) -> Result<(), AppError> {
     let config = config.ok_or(ConfigError::InvalidValue {
         field: "totp.encryption_key",

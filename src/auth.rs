@@ -153,7 +153,7 @@ impl Auth {
     }
 }
 
-#[cfg(all(test, feature = "postgres"))]
+#[cfg(all(test, feature = "postgres", feature = "axum"))]
 mod tests {
     use super::*;
 

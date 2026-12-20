@@ -524,19 +524,13 @@ pub async fn login_op(
 
     let mut reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
     if let Some(cfg) = &state.config {
-        let mut resp = reply.into_response();
-        resp = attach_login_cookies(
-            resp,
-            cfg.as_ref(),
-            raw_id.as_str(),
-            session.csrf_token.as_deref(),
-        )?;
-        let (parts, _body) = resp.into_parts();
-        let mut new_reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
-        for val in parts.headers.get_all(header::SET_COOKIE) {
-            new_reply.headers.push((header::SET_COOKIE, val.clone()));
+        reply = reply.with_header(
+            header::SET_COOKIE,
+            set_session_cookie(cfg.as_ref(), raw_id.as_str())?,
+        );
+        if let Some(csrf) = session.csrf_token.as_deref() {
+            reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(cfg.as_ref(), csrf)?);
         }
-        reply = new_reply;
     }
     Ok(reply)
 }

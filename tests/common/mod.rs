@@ -5,10 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "axum")]
-use axum::{
-    body::Body,
-    http::{HeaderMap, Method, Request, StatusCode, header},
-};
+use axum::body::Body;
+use http::{HeaderMap, Method, Request, StatusCode, header};
 #[cfg(feature = "postgres")]
 use metal_auth::User;
 use metal_auth::{

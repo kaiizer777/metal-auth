@@ -9,6 +9,9 @@ use crate::{
     state::AppState,
 };
 
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::middleware::require_auth;
+
 /// Authenticated user credentials and session context injected into request extensions.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
@@ -40,8 +43,6 @@ pub async fn resolve_auth_session(
 #[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
-    #[cfg(feature = "postgres")]
-    use crate::adapter::axum::middleware::require_auth;
     use axum::http::StatusCode;
     #[cfg(feature = "postgres")]
     use axum::{Router, middleware::from_fn_with_state, routing::get};

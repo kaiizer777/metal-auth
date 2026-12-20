@@ -2,6 +2,9 @@
 
 use http::{HeaderValue, header};
 
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::middleware::security_headers_middleware;
+
 /// Framework-neutral OWASP ASVS Level 1 security headers and auth route cache controls.
 pub fn apply_security_headers(method: &http::Method, path: &str, headers: &mut http::HeaderMap) {
     let is_options = method == http::Method::OPTIONS;
@@ -41,7 +44,6 @@ pub fn apply_security_headers(method: &http::Method, path: &str, headers: &mut h
 #[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
-    use crate::adapter::axum::middleware::security_headers_middleware;
     use axum::body::Body;
     use axum::{
         Router,

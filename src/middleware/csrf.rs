@@ -15,6 +15,9 @@ use crate::{
     state::AppState,
 };
 
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::middleware::{csrf_middleware, maybe_attach_csrf_cookie};
+
 /// Outcome of framework-neutral CSRF evaluation.
 pub struct CsrfOutcome {
     /// Bound session verified on mutating requests, to be attached as a request extension.
@@ -257,7 +260,6 @@ pub async fn compute_csrf_cookie_repair(
 #[cfg(all(test, feature = "axum", feature = "postgres"))]
 mod tests {
     use super::*;
-    use crate::adapter::axum::middleware::csrf_middleware;
     use axum::{
         Router,
         body::to_bytes,
@@ -1123,5 +1125,11 @@ mod tests {
             .bind(user_id)
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn csrf_middleware_paths_resolve() {
+        let _ = crate::middleware::csrf::csrf_middleware;
+        let _ = crate::middleware::csrf::maybe_attach_csrf_cookie;
     }
 }

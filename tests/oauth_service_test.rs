@@ -2642,7 +2642,6 @@ mod oauth_op_tests {
             },
             totp::FreshProofRequest,
         },
-        rate_limit_key,
     };
     use uuid::Uuid;
 
@@ -2825,16 +2824,15 @@ mod oauth_op_tests {
             ..RateLimitConfig::default()
         };
         let state = offline_state(google_mock(), rate_limit);
-        let ip = "203.0.113.41";
         let ctx = RequestContext::new(
             HeaderMap::new(),
-            Some(format!("{ip}:4000").parse().expect("peer addr")),
+            Some("203.0.113.41:4000".parse().expect("peer addr")),
         );
-        state
-            .rate_limiter
-            .check_rate_limit(&rate_limit_key("oauth:initiate:google", ip))
+
+        let first = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url: None })
             .await
-            .expect("prime oauth initiate budget");
+            .expect("first initiate consumes budget");
+        assert_eq!(first.status, StatusCode::FOUND);
 
         let err = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url: None })
             .await

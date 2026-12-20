@@ -26,7 +26,36 @@ pub struct CsrfOutcome {
     pub repair_cookie: Option<http::HeaderValue>,
 }
 
-/// Framework-neutral Double Submit Cookie CSRF evaluation and safe-method cookie repair.
+/// Framework-neutral session-bound Double Submit Cookie CSRF evaluation and
+/// safe-method cookie repair.
+///
+/// A mutating request passes only when the `csrf_token` cookie and the
+/// `X-CSRF-Token` header both equal the authenticated session's stored
+/// CSRF token. The bound token comes from the `Session` request
+/// extension inserted by `require_auth`, or — on routes without it —
+/// from a lookup by the raw session cookie. Safe-method evaluation
+/// fills [`CsrfOutcome::repair_cookie`] to overwrite a missing or wrong CSRF
+/// cookie with the bound token; with no resolvable session it leaves it unset.
+///
+/// # Split-Host Architecture & Subdomain Scope
+/// By default, cookies are host-only. In split-host or multi-subdomain architectures (e.g.
+/// frontend SPA hosted on `app.example.com` making requests to an API at `api.example.com`),
+/// host-only cookies cannot be read across origins by client JavaScript. Operators must
+/// configure `SESSION_COOKIE_DOMAIN` (e.g. `.example.com`) in [`crate::config::SessionConfig`]
+/// so that frontend JavaScript can read the `csrf_token` cookie and submit it in the `X-CSRF-Token` header.
+/// Additionally, `SESSION_COOKIE_PATH` must encompass both the frontend document application and the auth
+/// API routes (typically `/`) so browsers expose the cookie to frontend JavaScript.
+///
+/// # Invariant: CSRF Cookie Removal on Invalidation
+/// CSRF token cookie expiration (`Set-Cookie: csrf_token=; Max-Age=0`) must strictly be associated
+/// with valid authenticated session invalidation (e.g., successful logout where the session was
+/// authenticated). Unauthenticated requests must never clear cookies, preventing cross-site state destruction.
+///
+/// # Scope Exemption: Apple OAuth `form_post` Callback
+/// Cross-site POSTs to `/oauth/apple/callback`, `/auth/oauth/apple/callback`, and
+/// `/api/auth/oauth/apple/callback` bypass CSRF header checks because Apple Sign In delivers
+/// `form_post` callbacks cross-origin and authenticates them via signed OAuth state. All other
+/// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
 pub async fn evaluate_csrf(
     state: &AppState,
     method: &http::Method,
@@ -135,33 +164,6 @@ pub async fn evaluate_csrf(
     })
 }
 
-/// Axum middleware enforcing session-bound Double Submit Cookie CSRF protection.
-///
-/// A mutating request passes only when the `csrf_token` cookie and the
-/// `X-CSRF-Token` header both equal the authenticated session's stored
-/// CSRF token. The bound token comes from the `Session` request
-/// extension inserted by `require_auth`, or — on routes without it —
-/// from a lookup by the raw session cookie. Safe-method responses
-/// overwrite a missing or wrong CSRF cookie with the bound token; with
-/// no resolvable session they issue nothing.
-///
-/// # Split-Host Architecture & Subdomain Scope
-/// By default, cookies are host-only. In split-host or multi-subdomain architectures (e.g.
-/// frontend SPA hosted on `app.example.com` making requests to an API at `api.example.com`),
-/// host-only cookies cannot be read across origins by client JavaScript. Operators must
-/// configure `SESSION_COOKIE_DOMAIN` (e.g. `.example.com`) in [`crate::config::SessionConfig`]
-/// so that frontend JavaScript can read the `csrf_token` cookie and submit it in the `X-CSRF-Token` header.
-/// Additionally, `SESSION_COOKIE_PATH` must encompass both the frontend document application and the auth
-/// API routes (typically `/`) so browsers expose the cookie to frontend JavaScript.
-///
-/// # Invariant: CSRF Cookie Removal on Invalidation
-/// CSRF token cookie expiration (`Set-Cookie: csrf_token=; Max-Age=0`) must strictly be associated
-/// with valid authenticated session invalidation (e.g., successful logout where the session was
-/// authenticated). Unauthenticated requests must never clear cookies, preventing cross-site state destruction.
-///
-/// # Scope Exemption: Apple OAuth `form_post` Callback
-/// Cross-site POSTs to `/oauth/apple/callback`, `/auth/oauth/apple/callback`, and
-/// `/api/auth/oauth/apple/callback` bypass CSRF header checks because Apple Sign In delivers
 /// Classification of the session authority behind a request's CSRF token.
 enum BoundCsrfToken {
     /// A live session resolved; the full row binds the pair and, on the

@@ -1227,7 +1227,10 @@ async fn fake_mongodb_login_path() {
 
 // ─── Live journeys (CI services only; env-gated like existing suites) ───────
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 async fn live_bearer_journey(app: &common::TestApp) {
     use axum::http::{HeaderMap, Method, StatusCode, header};
 
@@ -1285,7 +1288,10 @@ async fn live_bearer_journey(app: &common::TestApp) {
     assert_eq!(session_resp.json["session_type"], "bearer");
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 fn env_present(keys: &[&str]) -> bool {
     if keys.iter().any(|k| std::env::var(k).is_ok()) {
         return true;
@@ -1296,7 +1302,7 @@ fn env_present(keys: &[&str]) -> bool {
     keys.iter().any(|k| std::env::var(k).is_ok())
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn live_postgres_bearer_journey() {
     if !env_present(&["DATABASE_URL"]) {
@@ -1309,7 +1315,7 @@ async fn live_postgres_bearer_journey() {
     live_bearer_journey(&app).await;
 }
 
-#[cfg(feature = "mysql")]
+#[cfg(all(feature = "mysql", feature = "axum"))]
 #[tokio::test]
 async fn live_mysql_bearer_journey() {
     if !env_present(&["MYSQL_DATABASE_URL", "MYSQL_URL"]) {
@@ -1320,7 +1326,7 @@ async fn live_mysql_bearer_journey() {
     live_bearer_journey(&app).await;
 }
 
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 #[tokio::test]
 async fn live_mongodb_bearer_journey() {
     if !env_present(&["MONGODB_URI", "MONGODB_URL", "MONGO_URL"]) {
@@ -1334,7 +1340,7 @@ async fn live_mongodb_bearer_journey() {
 
 // ─── Mongo fence race proofs (replica set; env-gated like live journeys) ────
 
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 async fn mongo_race_app() -> Option<common::TestApp> {
     if !env_present(&["MONGODB_URI", "MONGODB_URL", "MONGO_URL"]) {
         eprintln!("SKIP mongo race test: MONGODB_URI unset");
@@ -1355,7 +1361,7 @@ async fn mongo_race_app() -> Option<common::TestApp> {
     Some(app)
 }
 
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 #[tokio::test]
 async fn mongo_login_vs_reset_race_linearizes() {
     let Some(app) = mongo_race_app().await else {
@@ -1415,7 +1421,7 @@ async fn mongo_login_vs_reset_race_linearizes() {
     app.teardown_mongo().await;
 }
 
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 #[tokio::test]
 async fn mongo_double_reset_request_leaves_single_live_token() {
     let Some(app) = mongo_race_app().await else {
@@ -1475,7 +1481,7 @@ async fn mongo_double_reset_request_leaves_single_live_token() {
     app.teardown_mongo().await;
 }
 
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 #[tokio::test]
 async fn mongo_gate_vs_activation_race_linearizes() {
     let Some(app) = mongo_race_app().await else {

@@ -1,8 +1,20 @@
 mod common;
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 use metal_auth::{AppError, DatabaseStore};
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 use uuid::Uuid;
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
     let email_one = common::dynamic_email();
     let email_two = common::dynamic_email();
@@ -151,7 +163,7 @@ async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
     let _ = store.users().delete_user(user_two.id).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_postgres() {
     let Some(app) = common::setup_test_app().await else {
@@ -160,14 +172,14 @@ async fn test_postgres() {
     assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
 }
 
-#[cfg(feature = "mysql")]
+#[cfg(all(feature = "mysql", feature = "axum"))]
 #[tokio::test]
 async fn test_mysql() {
     let app = common::setup_mysql_test_app().await;
     assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
 }
 
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 #[tokio::test]
 async fn test_mongo() {
     let app = common::setup_mongo_test_app().await;

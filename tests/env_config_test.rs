@@ -1,10 +1,27 @@
-use metal_auth::{AppConfig, AppError, Auth, Config, ConfigError};
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+use metal_auth::{AppConfig, AppError, Auth};
+use metal_auth::{Config, ConfigError};
 
 /// Process env is global; these cases mutate it, so they must not overlap.
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 struct EnvGuard(Vec<(String, Option<String>)>);
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 impl EnvGuard {
     fn set(vars: &[(&str, &str)]) -> Self {
         let saved = vars
@@ -19,6 +36,10 @@ impl EnvGuard {
     }
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (key, value) in &self.0 {
@@ -33,6 +54,10 @@ impl Drop for EnvGuard {
     }
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 fn unreachable_config(auth: AppConfig) -> Config {
     Config {
         database_url: "postgres://invalid:invalid@127.0.0.1:1/nonexistent".into(),
@@ -56,6 +81,10 @@ fn lookup_with(overrides: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, st
     }
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 #[tokio::test]
 async fn auth_new_ignores_ambient_auth_env() {
     let guard = ENV_LOCK.lock().await;
@@ -73,6 +102,10 @@ async fn auth_new_ignores_ambient_auth_env() {
     );
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 #[tokio::test]
 async fn auth_from_env_rejects_ambient_auth_env() {
     let guard = ENV_LOCK.lock().await;
@@ -157,7 +190,7 @@ fn zero_max_connections_fails_validation() {
     ));
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn forwarded_header_is_ignored_until_a_proxy_hop_is_trusted() {
     use axum::{

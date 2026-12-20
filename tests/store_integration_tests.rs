@@ -1,9 +1,21 @@
+#![cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+// Postgres tests require axum; without it the shared contract helpers have no compiled caller.
+#![cfg_attr(
+    all(
+        feature = "postgres",
+        not(feature = "axum"),
+        not(feature = "mysql"),
+        not(feature = "mongodb")
+    ),
+    allow(dead_code)
+)]
+
 mod common;
 
 use std::time::Duration;
 
 use chrono::Utc;
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 use common::setup_test_app;
 use metal_auth::{
     DatabaseBackend, DatabaseStore, DualRateHitOutcome, OAuthConfig, OAuthStateManager,
@@ -1589,7 +1601,7 @@ async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
 // PostgreSQL Store Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -1635,7 +1647,7 @@ async fn test_store_email_uniqueness_is_case_insensitive_and_accent_sensitive() 
     let _ = store.users().delete_user(user.id).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_backend_and_ping() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -1645,42 +1657,42 @@ async fn test_store_backend_and_ping() {
     assert!(store.ping().await.is_ok());
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_users_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_users_lifecycle(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_sessions_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_sessions_lifecycle(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_tokens_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_tokens_lifecycle(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_two_factor_token_round_trip() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_two_factor_token_round_trip(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_outbox_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_outbox_lifecycle(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_transaction_commit_and_rollback() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -1736,28 +1748,28 @@ async fn new_with_store_accepts_mysql_store() {
     assert_eq!(state.store().backend(), DatabaseBackend::Mysql);
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_oauth_round_trip() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_oauth_round_trip(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_totp_upsert_enabled_row_rejected() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_totp_upsert_enabled_row_rejected(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_get_user_by_email_case_insensitive() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_get_user_by_email_case_insensitive(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_pg_clock_advance_during_lock_wait_cannot_shrink_lockout() {
     let app = setup_test_app().await.expect("test app initialization");
@@ -1826,14 +1838,14 @@ async fn test_pg_clock_advance_during_lock_wait_cannot_shrink_lockout() {
     shared.set_test_now(None);
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test]
 async fn test_store_shared_state_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
     assert_shared_state_lifecycle(app.state.store().as_ref()).await;
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_store_shared_state_cross_instance() {
     let app = setup_test_app().await.expect("test app initialization");

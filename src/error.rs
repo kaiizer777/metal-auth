@@ -298,6 +298,9 @@ pub enum AppError {
     #[error("validation error: {0}")]
     ValidationError(String),
 
+    #[error("payload too large")]
+    PayloadTooLarge,
+
     #[error("invalid token")]
     InvalidToken,
 
@@ -436,7 +439,7 @@ impl AppError {
             Self::PasswordTooLong => ErrorCode::PasswordTooLong,
             Self::PasswordTooCommon => ErrorCode::PasswordTooCommon,
             Self::InvalidEmail => ErrorCode::InvalidEmail,
-            Self::ValidationError(_) => ErrorCode::ValidationError,
+            Self::ValidationError(_) | Self::PayloadTooLarge => ErrorCode::ValidationError,
             Self::InvalidToken => ErrorCode::InvalidToken,
             Self::TokenExpired => ErrorCode::TokenExpired,
             // Phase 4
@@ -490,6 +493,7 @@ impl AppError {
             Self::DatabaseUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Config(_)
             | Self::Database(_)
             | Self::Migration(_)
@@ -587,6 +591,7 @@ impl AppError {
                 }
             }
             Self::InvalidToken => "Invalid or already used token".to_owned(),
+            Self::PayloadTooLarge => "Request body too large".to_owned(),
             Self::TokenExpired => "Token has expired".to_owned(),
             // Phase 4
             Self::SessionNotFound | Self::SessionExpired | Self::SessionInvalid => {
@@ -752,6 +757,7 @@ impl AppError {
             Self::ValidationError(msg) => {
                 tracing::debug!(msg = %truncate_for_log(msg), "validation error")
             }
+            Self::PayloadTooLarge => tracing::debug!("request body too large"),
             Self::InvalidToken => tracing::debug!("invalid or consumed token"),
             Self::TokenExpired => tracing::debug!("expired token presented"),
             // EmailAlreadyExists is internal-only — never reaches this handler in normal flow

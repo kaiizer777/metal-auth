@@ -441,14 +441,14 @@ async fn totp_backup_inner(
     request: TwoFactorChallengeRequest,
 ) -> Response {
 
-    let Some((challenge_token, from_cookie)) = request.challenge_token(&headers) else {
+    let Some((challenge_token, from_cookie)) = request.challenge_token(headers) else {
         return service_error_response(AppError::ValidationError(
             "challenge_token is required".into(),
         ));
     };
 
-    let client_ip = client_ip(&headers, peer, state.config.trust_proxy_hops);
-    let user_id = match challenge_user_id(&state, &client_ip, &challenge_token).await {
+    let client_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
+    let user_id = match challenge_user_id(state, &client_ip, &challenge_token).await {
         Ok(user_id) => user_id,
         Err(rejection) => {
             let response = rejection.into_response(&client_ip);
@@ -466,8 +466,8 @@ async fn totp_backup_inner(
     };
 
     let response = redeem_challenge(
-        &state,
-        &headers,
+        state,
+        headers,
         &client_ip,
         user_id,
         &challenge_token,

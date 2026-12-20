@@ -197,7 +197,7 @@ pub fn parse_json_body<T: DeserializeOwned>(
     max_bytes: usize,
 ) -> Result<T, AppError> {
     if body.len() > max_bytes {
-        return Err(AppError::ValidationError("request body too large".into()));
+        return Err(AppError::PayloadTooLarge);
     }
     serde_json::from_slice(body)
         .map_err(|_| AppError::ValidationError("invalid JSON request body".into()))
@@ -782,5 +782,11 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "the first peer's bucket must be exhausted"
         );
+    }
+
+    #[test]
+    fn parse_json_body_rejects_oversized_payload_with_413() {
+        let err = parse_json_body::<serde_json::Value>(br#"{"a":1}"#, 4).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

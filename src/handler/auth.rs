@@ -823,8 +823,6 @@ pub async fn reset_password_op(
     ctx: &RequestContext,
     req: PasswordResetConfirmRequest,
 ) -> Result<HttpReply, AppError> {
-    req.validate(&state.service.config)?;
-
     let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
     let limiter = state.limiter()?;
     if let Err(rejection) = limiter.check_ip(&ip).await {
@@ -835,6 +833,8 @@ pub async fn reset_password_op(
         );
         return Err(rate_limit_error(rejection));
     }
+
+    req.validate(&state.service.config)?;
 
     state
         .service

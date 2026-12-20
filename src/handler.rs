@@ -24,10 +24,7 @@ pub use cors::cors_layer;
 ))]
 pub mod auth;
 pub mod cors;
-#[cfg(all(
-    feature = "axum",
-    any(feature = "postgres", feature = "mysql", feature = "mongodb")
-))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod oauth;
 #[cfg(all(
     feature = "axum",

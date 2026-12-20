@@ -1,38 +1,44 @@
 #[cfg(all(test, feature = "postgres"))]
 use std::sync::Arc;
 
-use axum::{
-    Form, Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(feature = "axum")]
+use axum::{
+    Form, Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    response::Response,
+};
+
 use crate::{
-    adapter::axum::{
-        middleware::{csrf_middleware, require_auth},
-        router::PeerAddr,
-    },
     auth::models::LoginResponse,
     config::TOTP_CHALLENGE_COOKIE,
-    db::models::{OAuthAccount, Session},
+    db::models::Session,
     error::{AppError, truncate_for_log},
     handler::{
-        HttpReply, RequestContext,
-        auth::{json_rejection_response, service_error_response},
-        client_ip, op_response, resolve_client_ip,
+        HttpReply, JsonBodyError, OpError, RequestContext, client_ip, resolve_client_ip,
         totp::{
             FreshProofRequest, VerifiedProof, charge_totp_proof_budgets,
             ensure_password_proof_current, totp_budget_exceeded_error, verify_fresh_proof,
         },
     },
     middleware::AuthUser,
-    oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
+    oauth::{OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
     session::cookie::{read_session_cookie, set_csrf_cookie, set_session_cookie},
     state::AppState,
+};
+
+#[cfg(feature = "axum")]
+use crate::{
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
+    },
+    handler::{auth::json_rejection_body_error, op_response},
+    oauth::OAUTH_BODY_LIMIT,
 };
 
 /// Upper bound on `redirect_url`; the value is signed into the state cookie and
@@ -110,10 +116,10 @@ pub fn safe_oauth_redirect(target: &str) -> &str {
 }
 
 /// Attaches a `Set-Cookie` header clearing the provider-scoped OAuth state cookie.
-fn oauth_error_response(state: &AppState, provider: &str, err: AppError) -> Response {
-    let mut resp = err.into_response();
-    clear_state_cookie(&mut resp, state, provider);
-    resp
+fn oauth_error(state: &AppState, provider: &str, err: AppError) -> OpError {
+    let mut error = OpError::from(err);
+    clear_state_cookie(&mut error.headers, state, provider);
+    error
 }
 
 /// Appends a `Set-Cookie` header, logging when the value cannot be encoded.
@@ -124,11 +130,9 @@ fn oauth_error_response(state: &AppState, provider: &str, err: AppError) -> Resp
 /// (cookie name only, never the value) instead of failing silently. Callers
 /// keep their status/`Location` semantics; the missing `Set-Cookie` is now
 /// traceable. Valid input takes the identical append path as before.
-fn append_set_cookie(resp: &mut Response, cookie: &str) {
-    match header::HeaderValue::from_str(cookie) {
-        Ok(hv) => {
-            resp.headers_mut().append(header::SET_COOKIE, hv);
-        }
+fn append_set_cookie(headers: &mut Vec<(HeaderName, HeaderValue)>, cookie: &str) {
+    match HeaderValue::from_str(cookie) {
+        Ok(hv) => headers.push((header::SET_COOKIE, hv)),
         Err(_) => {
             let name = cookie.split(['=', ';']).next().unwrap_or("");
             tracing::error!(
@@ -141,9 +145,13 @@ fn append_set_cookie(resp: &mut Response, cookie: &str) {
     }
 }
 
-fn clear_state_cookie(resp: &mut Response, state: &AppState, provider: &str) {
+fn clear_state_cookie(
+    headers: &mut Vec<(HeaderName, HeaderValue)>,
+    state: &AppState,
+    provider: &str,
+) {
     append_set_cookie(
-        resp,
+        headers,
         &state
             .oauth_service
             .clear_state_cookie_for_provider(provider),
@@ -209,21 +217,22 @@ async fn enforce_oauth_rate_limit(
     ip: &str,
     provider: &str,
     op: &str,
-) -> Option<Response> {
+) -> Option<OpError> {
     if let Err(err) = check_oauth_rate_limit(state, ip, provider, op).await {
         let key = oauth_rate_limit_key(ip, provider, op);
-        let mut resp = oauth_error_response(state, provider, err);
+        let mut error = oauth_error(state, provider, err);
         match state.rate_limiter.remaining_cooldown(&key).await {
             Ok(Some(secs)) => {
-                resp.headers_mut()
-                    .insert(header::RETRY_AFTER, header::HeaderValue::from(secs));
+                error
+                    .headers
+                    .push((header::RETRY_AFTER, HeaderValue::from(secs)));
             }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(event = "rate_limiter_remaining_cooldown_failed", error = %e);
             }
         }
-        return Some(resp);
+        return Some(error);
     }
     None
 }
@@ -260,23 +269,27 @@ fn wants_oauth_json(headers: &HeaderMap, query_type: Option<&str>) -> bool {
         })
 }
 
-/// Shared tail for both initiation handlers: JSON clients get the authorize
+/// Shared tail for both initiation operations: JSON clients get the authorize
 /// URL in the body, navigations get the 302. Callable only after the service
 /// has minted state, so the cookie is identical on both arms.
-fn initiate_response(headers: &HeaderMap, auth_url: String, set_cookie_str: &str) -> Response {
-    let mut resp = if wants_oauth_json(headers, None) {
-        (
+fn initiate_response(
+    headers: &HeaderMap,
+    auth_url: String,
+    set_cookie_str: &str,
+) -> Result<HttpReply, AppError> {
+    let mut reply = if wants_oauth_json(headers, None) {
+        HttpReply::json(
             StatusCode::OK,
-            Json(OAuthInitiateResponse {
+            &OAuthInitiateResponse {
                 authorize_url: auth_url,
-            }),
-        )
-            .into_response()
+            },
+        )?
     } else {
-        (StatusCode::FOUND, [(header::LOCATION, auth_url)]).into_response()
+        let location = HeaderValue::from_str(&auth_url).map_err(|_| AppError::Internal)?;
+        HttpReply::redirect(StatusCode::FOUND, location)
     };
-    append_set_cookie(&mut resp, set_cookie_str);
-    resp
+    append_set_cookie(&mut reply.headers, set_cookie_str);
+    Ok(reply)
 }
 
 /// POST /auth/oauth/{provider} (and /api/auth/oauth/{provider})
@@ -289,11 +302,28 @@ pub async fn oauth_initiate_op(
     provider: &str,
     ctx: &RequestContext,
     query: InitiateQuery,
-) -> Result<HttpReply, AppError> {
-    let response = oauth_initiate_inner(state, provider, &ctx.headers, ctx.peer, query).await;
-    response_to_http_reply(response).await
+) -> Result<HttpReply, OpError> {
+    let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+    if !SUPPORTED_PROVIDERS.contains(&provider) {
+        return Err(oauth_error(state, provider, AppError::OAuthProviderNotFound));
+    }
+
+    if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, provider, "initiate").await {
+        return Err(error);
+    }
+
+    let redirect_url = check_redirect_url(query.redirect_url)
+        .map_err(|error| oauth_error(state, provider, error))?;
+
+    let (auth_url, set_cookie_str) = state
+        .oauth_service
+        .initiate_flow(provider, redirect_url)
+        .map_err(|error| oauth_error(state, provider, error))?;
+
+    Ok(initiate_response(&ctx.headers, auth_url, &set_cookie_str)?)
 }
 
+#[cfg(feature = "axum")]
 pub async fn oauth_initiate(
     State(state): State<AppState>,
     Path(provider): Path<String>,
@@ -301,37 +331,8 @@ pub async fn oauth_initiate(
     peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
-    oauth_initiate_inner(&state, &provider, &headers, peer.0, query).await
-}
-
-async fn oauth_initiate_inner(
-    state: &AppState,
-    provider: &str,
-    headers: &HeaderMap,
-    peer: Option<std::net::SocketAddr>,
-    query: InitiateQuery,
-) -> Response {
-    let rate_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
-    if !SUPPORTED_PROVIDERS.contains(&provider) {
-        return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
-    }
-
-    if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "initiate").await {
-        return resp;
-    }
-
-    let redirect_url = match check_redirect_url(query.redirect_url) {
-        Ok(url) => url,
-        Err(e) => return oauth_error_response(state, provider, e),
-    };
-
-    let (auth_url, set_cookie_str) = match state.oauth_service.initiate_flow(provider, redirect_url)
-    {
-        Ok(v) => v,
-        Err(e) => return oauth_error_response(state, provider, e),
-    };
-
-    initiate_response(headers, auth_url, &set_cookie_str)
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(oauth_initiate_op(&state, &provider, &ctx, query).await)
 }
 
 /// POST /auth/oauth/{provider}/link/initiate (and /api/auth/oauth/{provider}/link/initiate)
@@ -339,43 +340,49 @@ async fn oauth_initiate_inner(
 /// Initiates an authenticated account linking flow, embedding user_id in the signed state.
 /// Requires an authenticated session and the session-bound CSRF pair
 /// (`csrf_middleware`), like login initiation.
+pub async fn oauth_link_initiate_op(
+    state: &AppState,
+    auth_user: AuthUser,
+    provider: String,
+    ctx: &RequestContext,
+    query: InitiateQuery,
+) -> Result<HttpReply, OpError> {
+    let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+        return Err(oauth_error(state, &provider, AppError::OAuthProviderNotFound));
+    }
+
+    if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "initiate").await {
+        return Err(error);
+    }
+
+    let redirect_url = check_redirect_url(query.redirect_url)
+        .map_err(|error| oauth_error(state, &provider, error))?;
+
+    let (auth_url, set_cookie_str) = state
+        .oauth_service
+        .initiate_link_flow(
+            &provider,
+            auth_user.user_id,
+            redirect_url,
+            Some(auth_user.session_hash),
+        )
+        .map_err(|error| oauth_error(state, &provider, error))?;
+
+    Ok(initiate_response(&ctx.headers, auth_url, &set_cookie_str)?)
+}
+
+#[cfg(feature = "axum")]
 pub async fn oauth_link_initiate(
     State(state): State<AppState>,
-    AuthUser {
-        user_id,
-        session_hash,
-        ..
-    }: AuthUser,
+    auth_user: AuthUser,
     Path(provider): Path<String>,
     headers: HeaderMap,
     peer: PeerAddr,
     Query(query): Query<InitiateQuery>,
 ) -> Response {
-    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
-    }
-
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "initiate").await {
-        return resp;
-    }
-
-    let redirect_url = match check_redirect_url(query.redirect_url) {
-        Ok(url) => url,
-        Err(e) => return oauth_error_response(&state, &provider, e),
-    };
-
-    let (auth_url, set_cookie_str) = match state.oauth_service.initiate_link_flow(
-        &provider,
-        user_id,
-        redirect_url,
-        Some(session_hash),
-    ) {
-        Ok(v) => v,
-        Err(e) => return oauth_error_response(&state, &provider, e),
-    };
-
-    initiate_response(&headers, auth_url, &set_cookie_str)
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(oauth_link_initiate_op(&state, auth_user, provider, &ctx, query).await)
 }
 
 /// GET /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
@@ -386,13 +393,12 @@ pub async fn oauth_link_initiate(
 /// be looked up. Same-user, absent, and expired sessions proceed unchanged.
 /// A login that requires TOTP returns a challenge first; this guard does not
 /// run on redemption.
-pub async fn oauth_callback(
-    State(state): State<AppState>,
-    Path(provider): Path<String>,
-    headers: HeaderMap,
-    peer: PeerAddr,
-    Query(query): Query<CallbackQuery>,
-) -> Response {
+pub async fn oauth_callback_op(
+    state: &AppState,
+    provider: String,
+    ctx: &RequestContext,
+    query: CallbackQuery,
+) -> Result<HttpReply, OpError> {
     let params = CallbackParams {
         provider: &provider,
         code: query.code.as_deref(),
@@ -400,7 +406,19 @@ pub async fn oauth_callback(
         error: query.error.as_deref(),
         session_type: query.session_type.as_deref(),
     };
-    handle_callback_internal(&state, &headers, peer.0, params).await
+    handle_callback_internal(state, &ctx.headers, ctx.peer, params).await
+}
+
+#[cfg(feature = "axum")]
+pub async fn oauth_callback(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(oauth_callback_op(&state, provider, &ctx, query).await)
 }
 
 /// POST /auth/oauth/{provider}/callback (and /api/auth/oauth/{provider}/callback)
@@ -409,13 +427,12 @@ pub async fn oauth_callback(
 /// `public_oauth_callback_routes`, which is deliberately CSRF-exempt (unlike
 /// `public_oauth_routes`, the initiation router that `csrf_middleware` wraps):
 /// the signed `state` parameter supplies the cross-site request binding instead.
-pub async fn oauth_callback_post(
-    State(state): State<AppState>,
-    Path(provider): Path<String>,
-    headers: HeaderMap,
-    peer: PeerAddr,
-    Form(form): Form<AppleCallbackForm>,
-) -> Response {
+pub async fn oauth_callback_post_op(
+    state: &AppState,
+    provider: String,
+    ctx: &RequestContext,
+    form: AppleCallbackForm,
+) -> Result<HttpReply, OpError> {
     let params = CallbackParams {
         provider: &provider,
         code: form.code.as_deref(),
@@ -423,7 +440,19 @@ pub async fn oauth_callback_post(
         error: form.error.as_deref(),
         session_type: None,
     };
-    handle_callback_internal(&state, &headers, peer.0, params).await
+    handle_callback_internal(state, &ctx.headers, ctx.peer, params).await
+}
+
+#[cfg(feature = "axum")]
+pub async fn oauth_callback_post(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    Form(form): Form<AppleCallbackForm>,
+) -> Response {
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(oauth_callback_post_op(&state, provider, &ctx, form).await)
 }
 
 struct CallbackParams<'a> {
@@ -511,10 +540,10 @@ async fn handle_callback_internal(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
     params: CallbackParams<'_>,
-) -> Response {
+) -> Result<HttpReply, OpError> {
     let provider = params.provider;
     if !SUPPORTED_PROVIDERS.contains(&provider) {
-        return oauth_error_response(state, provider, AppError::OAuthProviderNotFound);
+        return Err(oauth_error(state, provider, AppError::OAuthProviderNotFound));
     }
 
     let rate_ip = client_ip(headers, peer, state.config.trust_proxy_hops);
@@ -522,8 +551,8 @@ async fn handle_callback_internal(
         resolve_client_ip(headers, peer, state.config.trust_proxy_hops).map(|ip| ip.to_string());
     let logged_ip = logged_ip.as_deref();
 
-    if let Some(resp) = enforce_oauth_rate_limit(state, &rate_ip, provider, "callback").await {
-        return resp;
+    if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, provider, "callback").await {
+        return Err(error);
     }
 
     let user_agent = headers
@@ -532,17 +561,17 @@ async fn handle_callback_internal(
 
     if let Some(err) = params.error {
         log_callback_failure(provider, "provider_error", logged_ip, user_agent, Some(err));
-        return oauth_error_response(state, provider, AppError::OAuthProviderError);
+        return Err(oauth_error(state, provider, AppError::OAuthProviderError));
     }
 
     let Some(code) = params.code.filter(|c| !c.trim().is_empty()) else {
         log_callback_failure(provider, "code_invalid", logged_ip, user_agent, None);
-        return oauth_error_response(state, provider, AppError::OAuthCodeInvalid);
+        return Err(oauth_error(state, provider, AppError::OAuthCodeInvalid));
     };
 
     let Some(state_param) = params.state.filter(|s| !s.trim().is_empty()) else {
         log_callback_failure(provider, "state_invalid", logged_ip, user_agent, None);
-        return oauth_error_response(state, provider, AppError::OAuthStateInvalid);
+        return Err(oauth_error(state, provider, AppError::OAuthStateInvalid));
     };
 
     let wants_bearer = wants_oauth_bearer(headers, params.session_type);
@@ -551,7 +580,7 @@ async fn handle_callback_internal(
 
     let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
 
-    let result = match state
+    let result = state
         .oauth_service
         .handle_callback_extended(
             provider,
@@ -563,27 +592,23 @@ async fn handle_callback_internal(
             user_agent,
         )
         .await
-    {
-        Ok(r) => r,
-        Err(e) => return oauth_error_response(state, provider, e),
-    };
+        .map_err(|error| oauth_error(state, provider, error))?;
 
     match result {
         OAuthCallbackOutcome::Login(result) => {
             if wants_bearer {
-                let mut resp = (
+                let mut reply = HttpReply::json(
                     StatusCode::OK,
-                    Json(OAuthSuccessResponse {
+                    &OAuthSuccessResponse {
                         user_id: result.user.id,
                         token: Some(result.raw_token),
                         csrf_token: None,
                         expires_at: result.session.absolute_expires_at,
                         redirect_url: None,
-                    }),
-                )
-                    .into_response();
-                append_set_cookie(&mut resp, &result.clear_cookie_header);
-                return resp;
+                    },
+                )?;
+                append_set_cookie(&mut reply.headers, &result.clear_cookie_header);
+                return Ok(reply);
             }
 
             // Never overwrite a different user's live session with the OAuth user's:
@@ -604,7 +629,7 @@ async fn handle_callback_internal(
                         error = %error,
                     );
                     discard_minted_session(state, &result.raw_token).await;
-                    return oauth_error_response(state, provider, AppError::Internal);
+                    return Err(oauth_error(state, provider, AppError::Internal));
                 }
             };
             if callback_session_conflict(presented_session.as_ref(), result.user.id) {
@@ -616,45 +641,42 @@ async fn handle_callback_internal(
                     event = "oauth_callback_session_conflict",
                     provider = provider,
                 );
-                return oauth_error_response(state, provider, AppError::OAuthStateInvalid);
+                return Err(oauth_error(state, provider, AppError::OAuthStateInvalid));
             }
 
             let sanitized_redirect = safe_oauth_redirect(&result.redirect_url);
 
-            let mut resp = if wants_json {
-                (
+            let mut reply = if wants_json {
+                HttpReply::json(
                     StatusCode::OK,
-                    Json(OAuthSuccessResponse {
+                    &OAuthSuccessResponse {
                         user_id: result.user.id,
                         token: None,
                         csrf_token: result.session.csrf_token.clone(),
                         expires_at: result.session.absolute_expires_at,
                         redirect_url: Some(sanitized_redirect.to_string()),
-                    }),
-                )
-                    .into_response()
+                    },
+                )?
             } else {
-                (StatusCode::FOUND, [(header::LOCATION, sanitized_redirect)]).into_response()
+                let location = HeaderValue::from_str(sanitized_redirect)
+                    .map_err(|_| AppError::Internal)?;
+                HttpReply::redirect(StatusCode::FOUND, location)
             };
 
             match set_session_cookie(&state.config, &result.raw_token) {
-                Ok(hv) => {
-                    resp.headers_mut().append(header::SET_COOKIE, hv);
-                }
-                Err(e) => return oauth_error_response(state, provider, e),
+                Ok(hv) => reply.headers.push((header::SET_COOKIE, hv)),
+                Err(error) => return Err(oauth_error(state, provider, error)),
             }
 
             if let Some(ref csrf) = result.session.csrf_token {
                 match set_csrf_cookie(&state.config, csrf) {
-                    Ok(hv) => {
-                        resp.headers_mut().append(header::SET_COOKIE, hv);
-                    }
-                    Err(e) => return oauth_error_response(state, provider, e),
+                    Ok(hv) => reply.headers.push((header::SET_COOKIE, hv)),
+                    Err(error) => return Err(oauth_error(state, provider, error)),
                 }
             }
 
-            append_set_cookie(&mut resp, &result.clear_cookie_header);
-            resp
+            append_set_cookie(&mut reply.headers, &result.clear_cookie_header);
+            Ok(reply)
         }
         OAuthCallbackOutcome::TwoFactorRequired {
             challenge_token,
@@ -664,12 +686,11 @@ async fn handle_callback_internal(
             // A browser cannot read a JSON body on a navigation, so it gets the
             // challenge in an HttpOnly cookie and a redirect back to the destination.
             // API clients keep the body handoff. The token never enters a URL.
-            let mut resp = if wants_json {
-                (
+            let mut reply = if wants_json {
+                HttpReply::json(
                     StatusCode::OK,
-                    Json(LoginResponse::two_factor_required(challenge_token)),
-                )
-                    .into_response()
+                    &LoginResponse::two_factor_required(challenge_token),
+                )?
             } else {
                 let cookie = match build_totp_challenge_cookie(
                     &state.config.session,
@@ -677,18 +698,16 @@ async fn handle_callback_internal(
                     state.config.totp.challenge_token_ttl_secs,
                 ) {
                     Ok(cookie) => cookie,
-                    Err(error) => return oauth_error_response(state, provider, error),
+                    Err(error) => return Err(oauth_error(state, provider, error)),
                 };
-                let mut resp = (
-                    StatusCode::FOUND,
-                    [(header::LOCATION, safe_oauth_redirect(&redirect_url))],
-                )
-                    .into_response();
-                resp.headers_mut().append(header::SET_COOKIE, cookie);
-                resp
+                let redirect = safe_oauth_redirect(&redirect_url);
+                let location = HeaderValue::from_str(redirect).map_err(|_| AppError::Internal)?;
+                let mut reply = HttpReply::redirect(StatusCode::FOUND, location);
+                reply.headers.push((header::SET_COOKIE, cookie));
+                reply
             };
-            append_set_cookie(&mut resp, &clear_cookie_header);
-            resp
+            append_set_cookie(&mut reply.headers, &clear_cookie_header);
+            Ok(reply)
         }
         OAuthCallbackOutcome::Linked {
             user: _,
@@ -696,15 +715,17 @@ async fn handle_callback_internal(
             redirect_url,
             clear_cookie_header,
         } => {
-            let mut resp = if wants_json {
-                (StatusCode::OK, Json(account)).into_response()
+            let mut reply = if wants_json {
+                HttpReply::json(StatusCode::OK, &account)?
             } else {
                 let sanitized_redirect = safe_oauth_redirect(&redirect_url);
-                (StatusCode::FOUND, [(header::LOCATION, sanitized_redirect)]).into_response()
+                let location = HeaderValue::from_str(sanitized_redirect)
+                    .map_err(|_| AppError::Internal)?;
+                HttpReply::redirect(StatusCode::FOUND, location)
             };
 
-            append_set_cookie(&mut resp, &clear_cookie_header);
-            resp
+            append_set_cookie(&mut reply.headers, &clear_cookie_header);
+            Ok(reply)
         }
     }
 }
@@ -712,157 +733,67 @@ async fn handle_callback_internal(
 /// GET /auth/oauth/accounts (and /api/auth/oauth/accounts)
 ///
 /// Lists all external identities linked to the authenticated user.
-pub async fn list_accounts_op(state: &AppState, user_id: Uuid) -> Result<HttpReply, AppError> {
+pub async fn list_accounts_op(state: &AppState, user_id: Uuid) -> Result<HttpReply, OpError> {
     let accounts = state.oauth_service.list_linked_accounts(user_id).await?;
-    HttpReply::json(StatusCode::OK, &accounts)
+    Ok(HttpReply::json(StatusCode::OK, &accounts)?)
 }
 
+#[cfg(feature = "axum")]
 pub async fn list_accounts(
     State(state): State<AppState>,
     AuthUser { user_id, .. }: AuthUser,
-) -> Result<Json<Vec<OAuthAccount>>, AppError> {
-    let accounts = state.oauth_service.list_linked_accounts(user_id).await?;
-    Ok(Json(accounts))
+) -> Response {
+    op_response(list_accounts_op(&state, user_id).await)
 }
 
-pub async fn oauth_link_initiate_op(
-    state: &AppState,
-    auth_user: AuthUser,
-    provider: String,
-    ctx: &RequestContext,
-    query: InitiateQuery,
-) -> Result<HttpReply, AppError> {
-    let resp = oauth_link_initiate(
-        State(state.clone()),
-        auth_user,
-        Path(provider),
-        ctx.headers.clone(),
-        PeerAddr(ctx.peer),
-        Query(query),
-    )
-    .await;
-    response_to_http_reply(resp).await
-}
-
-pub async fn oauth_callback_op(
-    state: &AppState,
-    provider: String,
-    ctx: &RequestContext,
-    query: CallbackQuery,
-) -> Result<HttpReply, AppError> {
-    let resp = oauth_callback(
-        State(state.clone()),
-        Path(provider),
-        ctx.headers.clone(),
-        PeerAddr(ctx.peer),
-        Query(query),
-    )
-    .await;
-    response_to_http_reply(resp).await
-}
-
-pub async fn oauth_callback_post_op(
-    state: &AppState,
-    provider: String,
-    ctx: &RequestContext,
-    form: AppleCallbackForm,
-) -> Result<HttpReply, AppError> {
-    let resp = oauth_callback_post(
-        State(state.clone()),
-        Path(provider),
-        ctx.headers.clone(),
-        PeerAddr(ctx.peer),
-        Form(form),
-    )
-    .await;
-    response_to_http_reply(resp).await
-}
-
+/// POST /auth/oauth/{provider}/link (and /api/auth/oauth/{provider}/link)
+///
+/// Links a new external identity to the authenticated user.
 pub async fn link_account_op(
     state: &AppState,
     auth_user: AuthUser,
     provider: String,
     ctx: &RequestContext,
     req: LinkRequest,
-) -> Result<HttpReply, AppError> {
-    let resp = link_account(
-        State(state.clone()),
-        auth_user,
-        Path(provider),
-        ctx.headers.clone(),
-        PeerAddr(ctx.peer),
-        Json(req),
-    )
-    .await;
-    response_to_http_reply(resp).await
-}
-
-pub async fn unlink_account_op(
-    state: &AppState,
-    auth_user: AuthUser,
-    provider: String,
-    ctx: &RequestContext,
-    req: FreshProofRequest,
-) -> Result<HttpReply, AppError> {
-    let resp = unlink_account(
-        State(state.clone()),
-        auth_user,
-        Path(provider),
-        ctx.headers.clone(),
-        PeerAddr(ctx.peer),
-        Ok(Json(req)),
-    )
-    .await;
-    response_to_http_reply(resp).await
-}
-
-async fn response_to_http_reply(response: Response) -> Result<HttpReply, AppError> {
-    let (parts, body) = response.into_parts();
-    let bytes = axum::body::to_bytes(body, OAUTH_BODY_LIMIT)
-        .await
-        .map_err(|_| AppError::Internal)?;
-    let headers = parts
+) -> Result<HttpReply, OpError> {
+    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+        return Err(oauth_error(state, &provider, AppError::OAuthProviderNotFound));
+    }
+    let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+    if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "link").await {
+        return Err(error);
+    }
+    let cookie_header = ctx
         .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    Ok(HttpReply {
-        status: parts.status,
-        headers,
-        body: bytes,
-    })
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok());
+    let account = state
+        .oauth_service
+        .link_account_identity(
+            auth_user.user_id,
+            &provider,
+            &req.code,
+            &req.state,
+            cookie_header,
+        )
+        .await
+        .map_err(|error| oauth_error(state, &provider, error))?;
+    let mut reply = HttpReply::json(StatusCode::OK, &account)?;
+    clear_state_cookie(&mut reply.headers, state, &provider);
+    Ok(reply)
 }
 
-/// POST /auth/oauth/{provider}/link (and /api/auth/oauth/{provider}/link)
-///
-/// Links a new external identity to the authenticated user.
+#[cfg(feature = "axum")]
 pub async fn link_account(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    auth_user: AuthUser,
     Path(provider): Path<String>,
     headers: HeaderMap,
     peer: PeerAddr,
     Json(req): Json<LinkRequest>,
 ) -> Response {
-    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
-    }
-    let rate_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    if let Some(resp) = enforce_oauth_rate_limit(&state, &rate_ip, &provider, "link").await {
-        return resp;
-    }
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    let account = match state
-        .oauth_service
-        .link_account_identity(user_id, &provider, &req.code, &req.state, cookie_header)
-        .await
-    {
-        Ok(acc) => acc,
-        Err(e) => return oauth_error_response(&state, &provider, e),
-    };
-    let mut resp = Json(account).into_response();
-    clear_state_cookie(&mut resp, &state, &provider);
-    resp
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(link_account_op(&state, auth_user, provider, &ctx, req).await)
 }
 
 /// POST /auth/oauth/{provider}/unlink (and /api/auth/oauth/{provider}/unlink)
@@ -875,51 +806,65 @@ pub async fn link_account(
 /// that committed while Argon2 ran cannot authorise the unlink. The residual window is the
 /// gap between that check and the service's own row lock: closing it needs the verified PHC
 /// threaded into `OAuthService::unlink_account`, which is outside this handler boundary.
+pub async fn unlink_account_op(
+    state: &AppState,
+    auth_user: AuthUser,
+    provider: String,
+    ctx: &RequestContext,
+    body: Result<FreshProofRequest, JsonBodyError>,
+) -> Result<HttpReply, OpError> {
+    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+        return Err(oauth_error(state, &provider, AppError::OAuthProviderNotFound));
+    }
+
+    let request = body.map_err(OpError::from)?;
+    let proof = request.into_proof()?;
+
+    let client_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
+    if let Err(exceeded) = charge_totp_proof_budgets(state, auth_user.user_id, &client_ip).await {
+        return Err(totp_budget_exceeded_error(&client_ip, exceeded));
+    }
+    let verified = verify_fresh_proof(state, auth_user.user_id, &proof, &client_ip).await?;
+    if let VerifiedProof::Password(verified_hash) = &verified
+        && let Err(error) =
+            ensure_password_proof_current(state, auth_user.user_id, verified_hash).await
+    {
+        return Err(OpError::from(error));
+    }
+
+    if let Err(error) = state
+        .oauth_service
+        .unlink_account(auth_user.user_id, &provider)
+        .await
+    {
+        return Err(oauth_error(state, &provider, error));
+    }
+    Ok(HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse {
+            message: "account unlinked",
+        },
+    )?)
+}
+
+#[cfg(feature = "axum")]
 pub async fn unlink_account(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    auth_user: AuthUser,
     Path(provider): Path<String>,
     headers: HeaderMap,
     peer: PeerAddr,
     body: Result<Json<FreshProofRequest>, JsonRejection>,
 ) -> Response {
-    if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
-        return oauth_error_response(&state, &provider, AppError::OAuthProviderNotFound);
-    }
-
-    let Json(request) = match body {
-        Ok(body) => body,
-        Err(rejection) => return json_rejection_response(rejection),
-    };
-    let proof = match request.into_proof() {
-        Ok(proof) => proof,
-        Err(error) => return service_error_response(error),
-    };
-
-    let client_ip = client_ip(&headers, peer.0, state.config.trust_proxy_hops);
-    if let Err(exceeded) = charge_totp_proof_budgets(&state, user_id, &client_ip).await {
-        return op_response(Err(totp_budget_exceeded_error(&client_ip, exceeded)));
-    }
-    let verified = match verify_fresh_proof(&state, user_id, &proof, &client_ip).await {
-        Ok(verified) => verified,
-        Err(error) => return service_error_response(error),
-    };
-    if let VerifiedProof::Password(verified_hash) = &verified
-        && let Err(error) = ensure_password_proof_current(&state, user_id, verified_hash).await
-    {
-        return service_error_response(error);
-    }
-
-    if let Err(e) = state.oauth_service.unlink_account(user_id, &provider).await {
-        return oauth_error_response(&state, &provider, e);
-    }
-    Json(MessageResponse {
-        message: "account unlinked",
-    })
-    .into_response()
+    let body = body
+        .map(|Json(request)| request)
+        .map_err(|rejection| json_rejection_body_error(&rejection));
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(unlink_account_op(&state, auth_user, provider, &ctx, body).await)
 }
 
 /// Constructs the OAuth sub-router.
+#[cfg(feature = "axum")]
 pub fn routes(state: AppState) -> Router {
     let authenticated_csrf_routes = Router::new()
         .route(
@@ -1077,29 +1022,22 @@ mod tests {
 
     #[test]
     fn test_append_set_cookie_attaches_valid_value() {
-        let mut resp = StatusCode::FOUND.into_response();
+        let mut headers = Vec::new();
         let cookie = "oauth_state=abc; Path=/; Max-Age=600; HttpOnly; SameSite=Lax";
-        append_set_cookie(&mut resp, cookie);
-        let attached = resp
-            .headers()
-            .get_all(header::SET_COOKIE)
+        append_set_cookie(&mut headers, cookie);
+        let attached = headers
             .iter()
-            .filter_map(|v| v.to_str().ok())
+            .filter(|(name, _)| *name == header::SET_COOKIE)
+            .filter_map(|(_, value)| value.to_str().ok())
             .collect::<Vec<_>>();
         assert_eq!(attached, [cookie]);
     }
 
     #[test]
     fn test_append_set_cookie_drops_unencodable_value() {
-        let mut resp = StatusCode::FOUND.into_response();
-        append_set_cookie(&mut resp, "oauth_state=abc; Path=/\n");
-        assert!(
-            resp.headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .next()
-                .is_none()
-        );
+        let mut headers = Vec::new();
+        append_set_cookie(&mut headers, "oauth_state=abc; Path=/\n");
+        assert!(headers.is_empty());
     }
 
     #[test]
@@ -1129,12 +1067,12 @@ mod tests {
         let logged = || String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
 
         tracing::subscriber::with_default(subscriber, || {
-            let mut resp = StatusCode::FOUND.into_response();
-            append_set_cookie(&mut resp, "oauth_state=abc; Path=/; Max-Age=600");
+            let mut headers = Vec::new();
+            append_set_cookie(&mut headers, "oauth_state=abc; Path=/; Max-Age=600");
             assert!(logged().is_empty());
 
-            let mut resp = StatusCode::FOUND.into_response();
-            append_set_cookie(&mut resp, "oauth_state=secretvalue9zqx; Path=/\n");
+            let mut headers = Vec::new();
+            append_set_cookie(&mut headers, "oauth_state=secretvalue9zqx; Path=/\n");
             let out = logged();
             assert!(out.contains("cookie_build_failed"), "missing event: {out}");
             assert!(out.contains("oauth_state"), "missing kind: {out}");
@@ -1207,63 +1145,53 @@ mod tests {
         assert!(wants_oauth_json(&bearer_headers, None));
     }
 
-    #[tokio::test]
-    async fn test_initiate_response_json_and_redirect_arms() {
+    fn header_values<'a>(
+        headers: &'a [(HeaderName, HeaderValue)],
+        name: HeaderName,
+    ) -> Vec<&'a str> {
+        headers
+            .iter()
+            .filter(|(header_name, _)| *header_name == name)
+            .filter_map(|(_, value)| value.to_str().ok())
+            .collect()
+    }
+
+    #[test]
+    fn test_initiate_response_json_and_redirect_arms() {
         let cookie = "oauth_state=abc; Path=/; Max-Age=600; HttpOnly; SameSite=Lax";
         let url = "https://accounts.google.com/o/oauth2/v2/auth?state=abc";
 
         let mut headers = HeaderMap::new();
         headers.insert(
             header::ACCEPT,
-            header::HeaderValue::from_static("application/json"),
+            HeaderValue::from_static("application/json"),
         );
-        let resp = initiate_response(&headers, url.to_string(), cookie);
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get(header::LOCATION).is_none());
-        let attached = resp
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect::<Vec<_>>();
-        assert_eq!(attached, [cookie]);
-        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reply = initiate_response(&headers, url.to_string(), cookie).unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(header_values(&reply.headers, header::LOCATION).is_empty());
+        assert_eq!(header_values(&reply.headers, header::SET_COOKIE), [cookie]);
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(parsed["authorize_url"], url);
 
         // text/html in the first Accept field must not mask application/json
         // in a second field.
         let mut split_headers = HeaderMap::new();
+        split_headers.append(header::ACCEPT, HeaderValue::from_static("text/html"));
         split_headers.append(
             header::ACCEPT,
-            header::HeaderValue::from_static("text/html"),
+            HeaderValue::from_static("application/json"),
         );
-        split_headers.append(
-            header::ACCEPT,
-            header::HeaderValue::from_static("application/json"),
-        );
-        let resp = initiate_response(&split_headers, url.to_string(), cookie);
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get(header::LOCATION).is_none());
-        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reply = initiate_response(&split_headers, url.to_string(), cookie).unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(header_values(&reply.headers, header::LOCATION).is_empty());
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(parsed["authorize_url"], url);
 
-        let resp = initiate_response(&HeaderMap::new(), url.to_string(), cookie);
-        assert_eq!(resp.status(), StatusCode::FOUND);
-        assert_eq!(
-            resp.headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok()),
-            Some(url)
-        );
-        let attached = resp
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect::<Vec<_>>();
-        assert_eq!(attached, [cookie]);
+        let reply = initiate_response(&HeaderMap::new(), url.to_string(), cookie).unwrap();
+        assert_eq!(reply.status, StatusCode::FOUND);
+        assert_eq!(header_values(&reply.headers, header::LOCATION), [url]);
+        assert_eq!(header_values(&reply.headers, header::SET_COOKIE), [cookie]);
+        assert!(reply.body.is_empty());
     }
 
     #[test]
@@ -1358,7 +1286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     async fn test_link_account_enforces_oauth_rate_limit() {
         use crate::config::Config;
         use sqlx::PgPool;
@@ -1416,7 +1344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     async fn test_oauth_initiate_rate_limit_includes_retry_after() {
         use crate::config::Config;
         use sqlx::PgPool;
@@ -1460,7 +1388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     async fn test_oauth_callback_rate_limit_includes_retry_after() {
         use crate::config::Config;
         use sqlx::PgPool;
@@ -1508,7 +1436,7 @@ mod tests {
         assert!(retry_after >= 1);
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     fn unlink_test_router() -> Router {
         use axum::{
             body::Body,
@@ -1543,7 +1471,7 @@ mod tests {
             .with_state(state)
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     #[tokio::test]
     async fn unlink_unsupported_provider_returns_404_before_body() {
         use axum::{body::Body, body::to_bytes, http::Request};
@@ -1564,7 +1492,7 @@ mod tests {
         assert_eq!(err.code, crate::error::ErrorCode::OAuthProviderNotFound);
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     #[tokio::test]
     async fn unlink_supported_provider_malformed_body_returns_400() {
         use axum::{body::Body, body::to_bytes, http::Request};
@@ -1586,7 +1514,7 @@ mod tests {
         assert_eq!(err.message, "Invalid request body");
     }
 
-    #[cfg(feature = "postgres")]
+    #[cfg(all(feature = "postgres", feature = "axum"))]
     #[tokio::test]
     async fn unlink_supported_provider_oversized_body_returns_413() {
         use axum::{body::Body, body::to_bytes, http::Request};
@@ -1606,5 +1534,141 @@ mod tests {
         let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
         assert_eq!(err.message, "Request body too large");
+    }
+
+    fn has_clear_state_cookie(headers: &[(HeaderName, HeaderValue)]) -> bool {
+        header_values(headers, header::SET_COOKIE)
+            .iter()
+            .any(|value| value.contains("Max-Age=0"))
+    }
+
+    #[cfg(feature = "postgres")]
+    fn state_with_rate_limiter() -> AppState {
+        use crate::config::Config;
+        use sqlx::PgPool;
+
+        let mut cfg = Config::default();
+        cfg.rate_limit.enabled = true;
+        cfg.rate_limit.max_attempts = 1;
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
+        state
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn oauth_initiate_op_unsupported_provider_clears_state_cookie() {
+        let state = state_with_rate_limiter();
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let error = oauth_initiate_op(
+            &state,
+            "not-a-provider",
+            &ctx,
+            InitiateQuery { redirect_url: None },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+        assert!(has_clear_state_cookie(&error.headers));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn oauth_initiate_op_rejects_overlong_redirect_with_clear_cookie() {
+        let state = state_with_rate_limiter();
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let redirect_url = Some(format!("/{}", "a".repeat(MAX_REDIRECT_URL_LEN)));
+
+        let error = oauth_initiate_op(
+            &state,
+            "google",
+            &ctx,
+            InitiateQuery { redirect_url },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(has_clear_state_cookie(&error.headers));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn oauth_initiate_op_rate_limit_carries_retry_after_and_clear_cookie() {
+        let state = state_with_rate_limiter();
+        let ip = "203.0.113.21";
+        state
+            .rate_limiter
+            .check_rate_limit(&rate_limit_key("oauth:initiate:google", ip))
+            .await
+            .unwrap();
+        let peer = Some(format!("{ip}:4000").parse().unwrap());
+        let ctx = RequestContext::new(HeaderMap::new(), peer);
+
+        let error = oauth_initiate_op(
+            &state,
+            "google",
+            &ctx,
+            InitiateQuery { redirect_url: None },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = header_values(&error.headers, header::RETRY_AFTER)
+            .first()
+            .and_then(|value| value.parse::<u64>().ok());
+        assert!(retry_after.is_some_and(|secs| secs >= 1));
+        assert!(has_clear_state_cookie(&error.headers));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn unlink_account_op_checks_provider_before_body_error() {
+        let state = state_with_rate_limiter();
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let user = AuthUser {
+            user_id: Uuid::new_v4(),
+            session_hash: String::new(),
+            session_type: "cookie".to_string(),
+        };
+
+        let unsupported = unlink_account_op(
+            &state,
+            user,
+            "not-a-provider".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unsupported.status(), StatusCode::NOT_FOUND);
+        assert!(has_clear_state_cookie(&unsupported.headers));
+
+        let invalid_body = unlink_account_op(
+            &state,
+            AuthUser {
+                user_id: Uuid::new_v4(),
+                session_hash: String::new(),
+                session_type: "cookie".to_string(),
+            },
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid_body.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_body.error.response_message(), "Invalid request body");
+        assert!(invalid_body.headers.is_empty());
     }
 }

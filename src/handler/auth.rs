@@ -24,8 +24,8 @@ use crate::{
     auth::service::{AuthServiceImpl, normalize_email},
     config::{Config, RateLimitConfig},
     db::models::Session,
-    error::{AppError, ConfigError, ErrorCode, ErrorResponse},
-    handler::{HttpReply, RequestContext, client_ip, require_totp_key},
+    error::{AppError, ConfigError, ErrorResponse},
+    handler::{HttpReply, JsonBodyError, RequestContext, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
         SessionService,
@@ -38,6 +38,9 @@ use crate::{
     state::AppState,
     totp::service::TotpService,
 };
+
+#[cfg(test)]
+use crate::error::ErrorCode;
 
 // ─── Shared app state for handlers ───────────────────────────────────────────
 
@@ -248,9 +251,9 @@ pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError
 /// `VALIDATION_ERROR`, message `"Request body too large"`); every other
 /// rejection is a 400. Only the rejection class and numeric status are
 /// logged — the rejection message can echo submitted values.
-pub(crate) fn json_rejection_response(rejection: JsonRejection) -> Response {
+pub(crate) fn json_rejection_body_error(rejection: &JsonRejection) -> JsonBodyError {
     let status = rejection.status();
-    let class = match &rejection {
+    let class = match rejection {
         JsonRejection::JsonDataError(_) => "JsonDataError",
         JsonRejection::JsonSyntaxError(_) => "JsonSyntaxError",
         JsonRejection::MissingJsonContentType(_) => "MissingJsonContentType",
@@ -262,17 +265,13 @@ pub(crate) fn json_rejection_response(rejection: JsonRejection) -> Response {
         status = status.as_u16(),
         "JSON parse/validation error"
     );
+    JsonBodyError::from_status(status)
+}
 
-    let (status, message) = if status == StatusCode::PAYLOAD_TOO_LARGE {
-        (status, "Request body too large")
-    } else {
-        (StatusCode::BAD_REQUEST, "Invalid request body")
-    };
-    let payload = ErrorResponse {
-        code: ErrorCode::ValidationError,
-        message: message.to_string(),
-    };
-    (status, Json(payload)).into_response()
+pub(crate) fn json_rejection_response(rejection: JsonRejection) -> Response {
+    let error = json_rejection_body_error(&rejection);
+    let payload = AppError::from(error).into_http_reply();
+    (payload.status, Json(payload.body)).into_response()
 }
 
 /// Map `AppError` to HTTP response following spec wire codes.

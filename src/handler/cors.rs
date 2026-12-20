@@ -3,7 +3,6 @@ use http::{
     header::{HeaderName, HeaderValue},
 };
 use std::str::FromStr;
-use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::{config::Config, error::ConfigError};
 
@@ -67,26 +66,6 @@ impl CorsPolicy {
 
 /// Construct a `CorsLayer` from the application configuration.
 ///
-/// If `cfg.allowed_origins` is empty, cross-origin requests are denied by default
-/// using `AllowOrigin::list([])`. Credentials (`allow_credentials(true)`) are enabled
-/// for cookie session support.
-///
-/// Returns an error if any origin, method, or header in `cfg` cannot be parsed.
-pub fn cors_layer(cfg: &Config) -> Result<CorsLayer, ConfigError> {
-    let policy = CorsPolicy::from_config(cfg)?;
-    let allow_origin = if policy.allowed_origins.is_empty() {
-        AllowOrigin::list([])
-    } else {
-        AllowOrigin::list(policy.allowed_origins)
-    };
-
-    Ok(CorsLayer::new()
-        .allow_origin(allow_origin)
-        .allow_methods(AllowMethods::list(policy.allowed_methods))
-        .allow_headers(AllowHeaders::list(policy.allowed_headers))
-        .allow_credentials(policy.allow_credentials))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

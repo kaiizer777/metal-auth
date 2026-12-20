@@ -16,7 +16,7 @@ use crate::{
     db::models::{OAuthAccount, Session},
     error::{AppError, truncate_for_log},
     handler::{
-        HttpReply, PeerAddr, RequestContext,
+        HttpReply, RequestContext,
         auth::{json_rejection_response, service_error_response},
         client_ip, resolve_client_ip,
         totp::{
@@ -24,7 +24,11 @@ use crate::{
             ensure_password_proof_current, verify_fresh_proof,
         },
     },
-    middleware::{AuthUser, csrf_middleware, require_auth},
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
+    },
+    middleware::AuthUser,
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
     session::cookie::{read_session_cookie, set_csrf_cookie, set_session_cookie},

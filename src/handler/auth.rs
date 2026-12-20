@@ -24,7 +24,8 @@ use crate::{
     config::{Config, RateLimitConfig},
     db::models::Session,
     error::{AppError, ConfigError, ErrorCode, ErrorResponse},
-    handler::{HttpReply, PeerAddr, RequestContext, client_ip, require_totp_key},
+    adapter::axum::router::PeerAddr,
+    handler::{HttpReply, RequestContext, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
         SessionService,
@@ -153,7 +154,7 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
     };
 
     let csrf_layer =
-        axum::middleware::from_fn_with_state(state.clone(), crate::middleware::csrf_middleware);
+        axum::middleware::from_fn_with_state(state.clone(), crate::adapter::axum::middleware::csrf_middleware);
     let csrf_routes = Router::new()
         .route(
             "/logout",

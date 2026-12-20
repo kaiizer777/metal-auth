@@ -24,7 +24,7 @@ use crate::{
     db::{StoreTx, models::is_unusable_password_hash},
     error::AppError,
     handler::{
-        HttpReply, PeerAddr, RequestContext,
+        HttpReply, RequestContext,
         auth::{
             attach_login_cookies, json_rejection_response, method_not_allowed,
             service_error_response,
@@ -32,8 +32,11 @@ use crate::{
         client_ip,
     },
     middleware::{
-        auth::{AuthUser, require_auth},
-        csrf_middleware,
+        auth::AuthUser,
+    },
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
     },
     ratelimit::RateLimitRejection,
     session::cookie::{build_clear_totp_challenge_cookie, read_session_cookie},

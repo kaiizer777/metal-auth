@@ -8,13 +8,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
+    },
     db::models::Session,
     error::AppError,
-    handler::{HttpReply, PeerAddr, RequestContext, resolve_client_ip},
-    middleware::{
-        auth::{AuthUser, require_auth},
-        csrf_middleware,
-    },
+    handler::{HttpReply, RequestContext, resolve_client_ip},
+    middleware::auth::AuthUser,
     session::{
         bearer::read_bearer_token,
         cookie::{clear_session_cookie, read_session_cookie, set_csrf_cookie, set_session_cookie},

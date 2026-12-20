@@ -1,5 +1,6 @@
 use axum::{
     Json,
+    body::Body,
     response::{IntoResponse, Response},
 };
 
@@ -18,7 +19,8 @@ impl IntoResponse for AppError {
 
 impl IntoResponse for HttpReply {
     fn into_response(self) -> Response {
-        let mut response = (self.status, self.body).into_response();
+        let mut response = Response::new(Body::from(self.body));
+        *response.status_mut() = self.status;
         let headers = response.headers_mut();
         for (name, value) in self.headers {
             headers.append(name, value);

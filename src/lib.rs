@@ -82,13 +82,6 @@ pub mod session;
 pub mod state;
 pub mod totp;
 
-#[cfg(feature = "axum")]
-pub use adapter::axum::middleware::security_headers_middleware;
-#[cfg(all(
-    feature = "axum",
-    any(feature = "postgres", feature = "mysql", feature = "mongodb")
-))]
-pub use adapter::axum::middleware::{csrf_middleware, require_auth};
 #[cfg(all(
     feature = "axum",
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
@@ -123,12 +116,16 @@ pub use error::{AppError, AppResult, ConfigError, DbError, ErrorCode, ErrorRespo
     feature = "axum",
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
 ))]
-pub use handler::{
-    auth::routes as auth_routes, oauth::routes as oauth_routes, session::routes as session_routes,
-    totp::routes as totp_routes,
-};
+pub use handler::{auth_routes, oauth_routes, session_routes, totp_routes};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use middleware::AuthUser;
+#[cfg(feature = "axum")]
+pub use middleware::security_headers_middleware;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use middleware::{csrf_middleware, require_auth};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use oauth::{
     AppleProvider, DiscordProvider, FacebookProvider, GitHubProvider, GoogleProvider,

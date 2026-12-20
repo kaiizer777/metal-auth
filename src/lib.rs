@@ -1,7 +1,8 @@
 //! # metal-auth
 //!
-//! A modular authentication and identity library for Rust built on Axum, backed by
-//! PostgreSQL, MySQL, or MongoDB behind one store trait.
+//! A modular, framework-neutral authentication and identity library for Rust with an
+//! optional Axum adapter (`default = ["postgres", "axum"]`), backed by PostgreSQL,
+//! MySQL, or MongoDB behind one store trait.
 //!
 //! ## Architectural Layers
 //!
@@ -19,7 +20,7 @@
 //!   DTOs ([`UserResponse`]).
 //! - **Error Handling** ([`AppError`], [`ConfigError`], [`ErrorCode`], [`ErrorResponse`]): Standardized typed
 //!   error codes, field-level configuration failures, and unified JSON response envelopes.
-//! - **HTTP Routing** ([`auth_routes`]): Preconfigured Axum authentication route definitions (callers must attach [`cors_layer`](handler::cors_layer) if not using [`handler::create_router`]).
+//! - **HTTP Routing** (`axum` feature): Preconfigured Axum authentication route definitions (`auth_routes`, `handler::create_router`, `handler::cors_layer`), or framework-neutral [`handler::RequestContext`] / [`handler::HttpReply`] when `default-features = false`.
 //!
 //! ## Configuration Source
 //!
@@ -36,8 +37,8 @@
 //!
 //! ## Serving
 //!
-//! Client addresses for rate limits and audit records come from the socket peer. Serve the router
-//! with connect info so the peer is present:
+//! With the default `axum` feature enabled, client addresses for rate limits and audit records come
+//! from the socket peer. Serve the router with connect info so the peer is present:
 //!
 //! ```text
 //! axum::serve(

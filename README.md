@@ -39,7 +39,11 @@
 ## Installation
 
 ```bash
+# Default: PostgreSQL + Axum adapter (`default = ["postgres", "axum"]`)
 cargo add metal-auth
+
+# Framework-neutral core (no Axum), e.g. with PostgreSQL
+cargo add metal-auth --no-default-features --features postgres
 ```
 
 ---

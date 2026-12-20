@@ -1446,6 +1446,119 @@ async fn disable_rejects_wrong_password() {
 }
 
 #[tokio::test]
+async fn disable_rate_limits_the_user_dimension() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app_with(|cfg| {
+        cfg.totp.rate_limit_user_max_attempts = 3;
+    })
+    .await
+    else {
+        return;
+    };
+
+    let (_email, _password, _secret, _backup_codes, session) =
+        enabled_user(&app, &dynamic_ip()).await;
+
+    for attempt in 0..3 {
+        let resp = app
+            .dispatch(session_request(
+                &app,
+                Method::DELETE,
+                "/auth/totp",
+                json!({ "password": dynamic_password() }),
+                &session,
+                &dynamic_ip(),
+            ))
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {resp:?}"
+        );
+        assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
+    }
+
+    let rejected = app
+        .dispatch(session_request(
+            &app,
+            Method::DELETE,
+            "/auth/totp",
+            json!({ "password": dynamic_password() }),
+            &session,
+            &dynamic_ip(),
+        ))
+        .await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rejected.error_code(),
+        Some(ErrorCode::TotpRateLimitExceeded)
+    );
+    let retry_after: u64 = rejected
+        .header("retry-after")
+        .expect("a 429 must advertise Retry-After")
+        .parse()
+        .expect("Retry-After is whole seconds");
+    assert!((1..=app.state.config.totp.rate_limit_window_secs).contains(&retry_after));
+}
+
+#[tokio::test]
+async fn disable_rate_limits_the_ip_dimension() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app_with(|cfg| {
+        cfg.totp.rate_limit_ip_max_attempts = 3;
+    })
+    .await
+    else {
+        return;
+    };
+
+    let (_email, _password, _secret, _backup_codes, session) =
+        enabled_user(&app, &dynamic_ip()).await;
+    let ip = dynamic_ip();
+
+    for attempt in 0..3 {
+        let resp = app
+            .dispatch(session_request(
+                &app,
+                Method::DELETE,
+                "/auth/totp",
+                json!({ "password": dynamic_password() }),
+                &session,
+                &ip,
+            ))
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {resp:?}"
+        );
+        assert_eq!(resp.error_code(), Some(ErrorCode::InvalidCredentials));
+    }
+
+    let rejected = app
+        .dispatch(session_request(
+            &app,
+            Method::DELETE,
+            "/auth/totp",
+            json!({ "password": dynamic_password() }),
+            &session,
+            &ip,
+        ))
+        .await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        rejected.error_code(),
+        Some(ErrorCode::TotpRateLimitExceeded)
+    );
+    let retry_after: u64 = rejected
+        .header("retry-after")
+        .expect("a 429 must advertise Retry-After")
+        .parse()
+        .expect("Retry-After is whole seconds");
+    assert!((1..=app.state.config.totp.rate_limit_window_secs).contains(&retry_after));
+}
+
+#[tokio::test]
 async fn disable_rejects_wrong_totp_code() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

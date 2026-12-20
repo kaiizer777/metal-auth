@@ -18,10 +18,7 @@ pub use crate::adapter::axum::router::create_router;
 #[cfg(feature = "axum")]
 pub use cors::cors_layer;
 
-#[cfg(all(
-    feature = "axum",
-    any(feature = "postgres", feature = "mysql", feature = "mongodb")
-))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod auth;
 pub mod cors;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]

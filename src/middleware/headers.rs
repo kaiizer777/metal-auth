@@ -38,9 +38,11 @@ pub fn apply_security_headers(method: &http::Method, path: &str, headers: &mut h
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
+    use crate::adapter::axum::middleware::security_headers_middleware;
+    use axum::body::Body;
     use axum::{
         Router,
         http::{Method, Request, StatusCode},

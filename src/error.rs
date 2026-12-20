@@ -880,9 +880,10 @@ impl From<mongodb::error::Error> for AppError {
 /// Convenience alias used throughout the service and handler layers.
 pub type AppResult<T> = Result<T, AppError>;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[test]
     fn test_error_code_serialization_and_deserialization() {

@@ -254,9 +254,14 @@ pub async fn compute_csrf_cookie_repair(
     }
 }
 
-#[cfg(all(test, feature = "postgres"))]
+#[cfg(all(test, feature = "axum", feature = "postgres"))]
 mod tests {
     use super::*;
+    use crate::adapter::axum::middleware::csrf_middleware;
+    use axum::{
+        body::Body,
+        http::{Request, Response},
+    };
     use axum::{
         Router,
         body::to_bytes,

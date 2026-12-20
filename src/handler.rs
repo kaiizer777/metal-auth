@@ -10,6 +10,8 @@ use crate::{
     error::{AppError, ConfigError},
 };
 
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::router::PeerAddr;
 #[cfg(all(
     feature = "axum",
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
@@ -189,9 +191,14 @@ pub(crate) fn require_totp_key(config: Option<&Config>) -> Result<(), AppError> 
         .map_err(AppError::Config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "postgres")]
+    use crate::state::AppState;
+    #[cfg(feature = "postgres")]
+    use axum::Router;
+    use axum::extract::ConnectInfo;
     #[cfg(feature = "postgres")]
     use crate::config::Config;
     #[cfg(feature = "postgres")]

@@ -37,9 +37,11 @@ pub async fn resolve_auth_session(
     Ok((auth_user, session))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
+    use crate::adapter::axum::middleware::require_auth;
+    use axum::{body::Body, extract::FromRequestParts, http::Request};
     use axum::http::StatusCode;
     #[cfg(feature = "postgres")]
     use axum::{Router, middleware::from_fn_with_state, routing::get};

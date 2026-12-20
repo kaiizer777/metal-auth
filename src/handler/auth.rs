@@ -303,6 +303,24 @@ fn rate_limit_error(rejection: RateLimitRejection) -> AppError {
     AppError::RateLimitExceeded
 }
 
+/// Consume one IP limiter attempt and map a rejection with the route's warning event.
+async fn check_ip_rate_limit(
+    state: &AuthHandlerState,
+    ip: &str,
+    key_prefix: &'static str,
+) -> Result<(), AppError> {
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter.check_ip(ip).await {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = key_prefix,
+        );
+        return Err(rate_limit_error(rejection));
+    }
+    Ok(())
+}
+
 /// POST /auth/signup
 ///
 /// Anti-enumeration: always returns 200 regardless of duplicate email.
@@ -686,24 +704,16 @@ pub async fn logout(
     op_response(logout_op(&state, &ctx, session_ref).await)
 }
 
-/// Neutral email verification operation: validates the token, applies the IP budget, then
+/// Neutral email verification operation: applies the IP budget, validates the token, then
 /// consumes it.
 pub async fn verify_email_op(
     state: &AuthHandlerState,
     ctx: &RequestContext,
     req: VerifyEmailRequest,
 ) -> Result<HttpReply, OpError> {
-    req.validate()?;
     let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
-    let limiter = state.limiter()?;
-    if let Err(rejection) = limiter.check_ip(&ip).await {
-        tracing::warn!(
-            event = "rate_limit_exceeded",
-            ip = %ip,
-            key_prefix = "verify",
-        );
-        return Err(rate_limit_error(rejection).into());
-    }
+    check_ip_rate_limit(state, &ip, "verify").await?;
+    req.validate()?;
     state.service.verify_email(&req.token).await?;
     Ok(HttpReply::json(
         StatusCode::OK,
@@ -721,11 +731,17 @@ pub async fn verify_email(
     peer: PeerAddr,
     body: Result<Json<VerifyEmailRequest>, JsonRejection>,
 ) -> Response {
+    let ctx = RequestContext::new(headers, peer.0);
     let Json(req) = match body {
         Ok(b) => b,
-        Err(e) => return json_rejection_response(e),
+        Err(e) => {
+            let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+            if let Err(error) = check_ip_rate_limit(&state, &ip, "verify").await {
+                return op_response(Err(error.into()));
+            }
+            return json_rejection_response(e);
+        }
     };
-    let ctx = RequestContext::new(headers, peer.0);
     op_response(verify_email_op(&state, &ctx, req).await)
 }
 
@@ -800,15 +816,7 @@ pub async fn reset_password_op(
     req: PasswordResetConfirmRequest,
 ) -> Result<HttpReply, OpError> {
     let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
-    let limiter = state.limiter()?;
-    if let Err(rejection) = limiter.check_ip(&ip).await {
-        tracing::warn!(
-            event = "rate_limit_exceeded",
-            ip = %ip,
-            key_prefix = "password_reset",
-        );
-        return Err(rate_limit_error(rejection).into());
-    }
+    check_ip_rate_limit(state, &ip, "password_reset").await?;
 
     req.validate(&state.service.config)?;
 
@@ -829,11 +837,17 @@ pub async fn reset_password(
     peer: PeerAddr,
     body: Result<Json<PasswordResetConfirmRequest>, JsonRejection>,
 ) -> Response {
+    let ctx = RequestContext::new(headers, peer.0);
     let Json(req) = match body {
         Ok(b) => b,
-        Err(e) => return json_rejection_response(e),
+        Err(e) => {
+            let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+            if let Err(error) = check_ip_rate_limit(&state, &ip, "password_reset").await {
+                return op_response(Err(error.into()));
+            }
+            return json_rejection_response(e);
+        }
     };
-    let ctx = RequestContext::new(headers, peer.0);
     op_response(reset_password_op(&state, &ctx, req).await)
 }
 

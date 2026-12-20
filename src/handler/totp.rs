@@ -514,7 +514,9 @@ async fn totp_backup_inner(
 /// A rejected proof keeps the status of the check that rejected it: a wrong password
 /// fails a credential comparison, so 401 `INVALID_CREDENTIALS`; a wrong TOTP code is
 /// reported by the shared code check as 400 `TOTP_CODE_INVALID`, same as every other
-/// code verification. An absent session is rejected by `require_auth` before this runs.
+/// code verification. An exhausted `totp:ip`/`totp:user` budget is a 429
+/// `TOTP_RATE_LIMIT_EXCEEDED` carrying `Retry-After` when the rejection reports a duration.
+/// An absent session is rejected by `require_auth` before this runs.
 pub async fn totp_disable_op(
     state: &AppState,
     auth_user: &AuthUser,
@@ -526,9 +528,7 @@ pub async fn totp_disable_op(
     let ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
 
     if let Err(exceeded) = charge_totp_proof_budgets(state, auth_user.user_id, &ip).await {
-        // Preserve the audit event even though this path does not attach Retry-After.
-        let _ = totp_budget_exceeded_error(&ip, exceeded);
-        return Err(AppError::TotpRateLimitExceeded.into());
+        return Err(totp_budget_exceeded_error(&ip, exceeded));
     }
 
     state

@@ -70,6 +70,11 @@ jobs:
             echo "ERROR: axum leaked into --no-default-features"
             exit 1
           fi
+          DIRECT_TREE=$(cargo tree -e normal --no-default-features --depth 1)
+          if echo "$DIRECT_TREE" | grep -qE '\b(axum|tower-http)\b'; then
+            echo "ERROR: axum or tower-http is a direct dependency in --no-default-features"
+            exit 1
+          fi
       - run: cargo test --locked --test core_transport_tests --no-default-features
 
   unit-tests:

@@ -97,7 +97,7 @@ fn forwarded_entry(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
 pub(crate) const COLLAPSED_CLIENT_IP: &str = "127.0.0.1";
 
 /// Rate-limit/audit key form of [`resolve_client_ip`], collapsed to
-/// [`COLLAPSED_CLIENT_IP`] when neither a peer nor a trusted forwarded entry exists.
+/// `COLLAPSED_CLIENT_IP` when neither a peer nor a trusted forwarded entry exists.
 pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy_hops: u8) -> String {
     resolve_client_ip(headers, peer, trust_proxy_hops)
         .map(|ip| ip.to_string())
@@ -213,11 +213,12 @@ impl From<JsonBodyError> for OpError {
 /// Neutral failure returned by every extracted endpoint operation.
 ///
 /// Operations return `Ok(HttpReply)` only for success responses; every 4xx/5xx failure is
-/// `Err(OpError)`. `error` owns the status, wire code, safe message, logging, and standard
-/// headers (`Retry-After`, `WWW-Authenticate`); `headers` carries only extra headers the
-/// failure attaches in addition (cleared state or challenge cookies, TOTP `Retry-After`).
-/// The Axum path renders both through `op_response`, appending `headers` after the ones
-/// `AppError` already produced.
+/// `Err(OpError)`. `error` owns the status, wire code, safe message, logging, and the
+/// headers `AppError` renders (`WWW-Authenticate`, and `Retry-After` only for the
+/// `AppError` variants that carry it). `headers` carries extra headers such as cleared or
+/// challenge cookies, and `Retry-After` attached by the OAuth and TOTP rate-limit paths.
+/// The Axum path renders `error` through `op_response`, appending `headers` after the
+/// headers `AppError` already produced.
 #[derive(Debug)]
 pub struct OpError {
     pub error: AppError,
@@ -974,6 +975,18 @@ mod core_tests {
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
         assert_eq!(err.response_message(), INVALID_JSON_BODY_MESSAGE);
+    }
+
+    #[test]
+    fn parse_json_body_checks_size_before_parsing() {
+        let err = parse_json_body::<serde_json::Value>(
+            &json_headers("application/json"),
+            b"{not json and too long",
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.response_message(), "Request body too large");
     }
 
     #[test]

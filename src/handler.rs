@@ -7,9 +7,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::error::AppError;
 #[cfg(feature = "axum")]
 use crate::{config::Config, error::ConfigError};
-use crate::error::AppError;
 
 #[cfg(feature = "axum")]
 pub use crate::adapter::axum::router::PeerAddr;
@@ -168,10 +168,7 @@ pub struct RouteSpec {
 }
 
 /// Parse a JSON body with an explicit byte-size limit, preserving 413/400 semantics.
-pub fn parse_json_body<T: DeserializeOwned>(
-    body: &[u8],
-    max_bytes: usize,
-) -> Result<T, AppError> {
+pub fn parse_json_body<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Result<T, AppError> {
     if body.len() > max_bytes {
         return Err(AppError::PayloadTooLarge);
     }
@@ -201,14 +198,14 @@ pub(crate) fn require_totp_key(config: Option<&Config>) -> Result<(), AppError> 
 mod tests {
     use super::*;
     #[cfg(feature = "postgres")]
+    use crate::config::Config;
+    #[cfg(feature = "postgres")]
+    use crate::error::ConfigError;
+    #[cfg(feature = "postgres")]
     use crate::state::AppState;
     #[cfg(feature = "postgres")]
     use axum::Router;
     use axum::extract::ConnectInfo;
-    #[cfg(feature = "postgres")]
-    use crate::config::Config;
-    #[cfg(feature = "postgres")]
-    use crate::error::ConfigError;
     #[cfg(feature = "postgres")]
     use axum::{
         body::Body,

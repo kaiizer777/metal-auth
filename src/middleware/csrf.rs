@@ -259,14 +259,14 @@ mod tests {
     use super::*;
     use crate::adapter::axum::middleware::csrf_middleware;
     use axum::{
-        body::Body,
-        http::{Request, Response},
-    };
-    use axum::{
         Router,
         body::to_bytes,
         middleware::from_fn_with_state,
         routing::{get, post},
+    };
+    use axum::{
+        body::Body,
+        http::{Request, Response},
     };
     #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;

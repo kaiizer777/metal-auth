@@ -19,6 +19,10 @@ use axum::{
 use uuid::Uuid;
 
 use crate::{
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
+    },
     auth::models::{LoginResponse, MessageResponse},
     config::{AppConfig, SessionConfig, TOTP_CHALLENGE_COOKIE},
     db::{StoreTx, models::is_unusable_password_hash},
@@ -28,16 +32,10 @@ use crate::{
         auth::{json_rejection_response, method_not_allowed, service_error_response},
         client_ip,
     },
-    session::cookie::{set_csrf_cookie, set_session_cookie},
-    middleware::{
-        auth::AuthUser,
-    },
-    adapter::axum::{
-        middleware::{csrf_middleware, require_auth},
-        router::PeerAddr,
-    },
+    middleware::auth::AuthUser,
     ratelimit::RateLimitRejection,
     session::cookie::{build_clear_totp_challenge_cookie, read_session_cookie},
+    session::cookie::{set_csrf_cookie, set_session_cookie},
     state::AppState,
     totp::service::FreshAuthProof,
 };
@@ -441,7 +439,6 @@ async fn totp_backup_inner(
     peer: Option<std::net::SocketAddr>,
     request: TwoFactorChallengeRequest,
 ) -> Response {
-
     let Some((challenge_token, from_cookie)) = request.challenge_token(headers) else {
         return service_error_response(AppError::ValidationError(
             "challenge_token is required".into(),

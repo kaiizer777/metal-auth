@@ -16,6 +16,7 @@ use axum::{
 use uuid::Uuid;
 
 use crate::{
+    adapter::axum::router::PeerAddr,
     auth::models::{
         LoginRequest, LoginResponse, MessageResponse, PasswordResetConfirmRequest,
         PasswordResetRequest, SignupRequest, VerifyEmailRequest,
@@ -24,7 +25,6 @@ use crate::{
     config::{Config, RateLimitConfig},
     db::models::Session,
     error::{AppError, ConfigError, ErrorCode, ErrorResponse},
-    adapter::axum::router::PeerAddr,
     handler::{HttpReply, RequestContext, client_ip, require_totp_key},
     ratelimit::{RateLimitRejection, RateLimiter},
     session::{
@@ -153,8 +153,10 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
         totp_service: Arc::clone(&state.totp_service),
     };
 
-    let csrf_layer =
-        axum::middleware::from_fn_with_state(state.clone(), crate::adapter::axum::middleware::csrf_middleware);
+    let csrf_layer = axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::adapter::axum::middleware::csrf_middleware,
+    );
     let csrf_routes = Router::new()
         .route(
             "/logout",
@@ -785,10 +787,7 @@ pub async fn request_password_reset_op(
     let normalized_email = normalize_email(&req.email);
 
     let limiter = state.limiter()?;
-    if let Err(rejection) = limiter
-        .check_password_reset(&ip, &normalized_email)
-        .await
-    {
+    if let Err(rejection) = limiter.check_password_reset(&ip, &normalized_email).await {
         tracing::warn!(
             event = "rate_limit_exceeded",
             ip = %ip,

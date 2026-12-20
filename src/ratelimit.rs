@@ -1689,10 +1689,7 @@ mod tests {
         ];
         for rejection in rejections {
             assert_eq!(rejection, RateLimitRejection::StoreUnavailable);
-            assert_eq!(
-                rejection.status_code(),
-                http::StatusCode::TOO_MANY_REQUESTS
-            );
+            assert_eq!(rejection.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(rejection.error_code(), ErrorCode::RateLimitExceeded);
             assert_eq!(rejection.retry_after(), None);
         }

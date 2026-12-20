@@ -82,14 +82,21 @@ pub mod session;
 pub mod state;
 pub mod totp;
 
-pub use auth::UserResponse;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use auth::{AuthService, AuthServiceImpl, AuthenticatedLogin};
+#[cfg(feature = "axum")]
+pub use adapter::axum::middleware::security_headers_middleware;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use adapter::axum::middleware::{csrf_middleware, require_auth};
 #[cfg(all(
     feature = "axum",
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
 ))]
 pub use auth::Auth;
+pub use auth::UserResponse;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+pub use auth::{AuthService, AuthServiceImpl, AuthenticatedLogin};
 pub use config::{
     AppConfig, Config, DatabaseBackend, MongoConfig, OAuthConfig, ProviderConfig, RateLimitConfig,
     SessionConfig, TotpConfig, redact_url,
@@ -120,15 +127,8 @@ pub use handler::{
     auth::routes as auth_routes, oauth::routes as oauth_routes, session::routes as session_routes,
     totp::routes as totp_routes,
 };
-#[cfg(feature = "axum")]
-pub use adapter::axum::middleware::security_headers_middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use middleware::AuthUser;
-#[cfg(all(
-    feature = "axum",
-    any(feature = "postgres", feature = "mysql", feature = "mongodb")
-))]
-pub use adapter::axum::middleware::{csrf_middleware, require_auth};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use oauth::{
     AppleProvider, DiscordProvider, FacebookProvider, GitHubProvider, GoogleProvider,

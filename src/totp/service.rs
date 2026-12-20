@@ -982,6 +982,11 @@ impl std::fmt::Debug for EnrollTotpResponse {
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "axum")]
+    use crate::handler::{
+        PeerAddr,
+        auth::{AuthHandlerState, login},
+    };
     use crate::{
         auth::{models::LoginRequest, service::AuthServiceImpl},
         config::TotpConfig,
@@ -990,11 +995,6 @@ mod tests {
         email::EmailDispatcher,
         session::SessionService,
         totp::crypto::{TOTP_STEP_SECS, current_totp_counter, generate_totp},
-    };
-    #[cfg(feature = "axum")]
-    use crate::handler::{
-        PeerAddr,
-        auth::{AuthHandlerState, login},
     };
     #[cfg(feature = "axum")]
     use axum::{

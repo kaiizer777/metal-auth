@@ -26,10 +26,11 @@ impl CorsPolicy {
             if trimmed == "*" {
                 continue;
             }
-            let val = HeaderValue::from_str(trimmed).map_err(|source| ConfigError::InvalidOrigin {
-                value: trimmed.to_string(),
-                source,
-            })?;
+            let val =
+                HeaderValue::from_str(trimmed).map_err(|source| ConfigError::InvalidOrigin {
+                    value: trimmed.to_string(),
+                    source,
+                })?;
             allowed_origins.push(val);
         }
 

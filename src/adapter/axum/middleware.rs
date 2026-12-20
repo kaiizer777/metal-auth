@@ -119,9 +119,12 @@ pub async fn maybe_attach_csrf_cookie(
     state: &AppState,
 ) -> Result<Response<Body>, AppError> {
     let extension_session = req.extensions().get::<Session>().cloned();
-    let repair_cookie =
-        crate::middleware::csrf::compute_csrf_cookie_repair(req.headers(), extension_session, state)
-            .await?;
+    let repair_cookie = crate::middleware::csrf::compute_csrf_cookie_repair(
+        req.headers(),
+        extension_session,
+        state,
+    )
+    .await?;
     let mut response = next.run(req).await;
 
     if let Some(cookie_hv) = repair_cookie {

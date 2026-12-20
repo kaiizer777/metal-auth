@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
+    },
     auth::models::LoginResponse,
     config::TOTP_CHALLENGE_COOKIE,
     db::models::{OAuthAccount, Session},
@@ -23,10 +27,6 @@ use crate::{
             FreshProofRequest, VerifiedProof, charge_totp_proof_budgets,
             ensure_password_proof_current, verify_fresh_proof,
         },
-    },
-    adapter::axum::{
-        middleware::{csrf_middleware, require_auth},
-        router::PeerAddr,
     },
     middleware::AuthUser,
     oauth::{OAUTH_BODY_LIMIT, OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
@@ -325,11 +325,11 @@ async fn oauth_initiate_inner(
         Err(e) => return oauth_error_response(state, provider, e),
     };
 
-    let (auth_url, set_cookie_str) =
-        match state.oauth_service.initiate_flow(provider, redirect_url) {
-            Ok(v) => v,
-            Err(e) => return oauth_error_response(state, provider, e),
-        };
+    let (auth_url, set_cookie_str) = match state.oauth_service.initiate_flow(provider, redirect_url)
+    {
+        Ok(v) => v,
+        Err(e) => return oauth_error_response(state, provider, e),
+    };
 
     initiate_response(headers, auth_url, &set_cookie_str)
 }
@@ -712,10 +712,7 @@ async fn handle_callback_internal(
 /// GET /auth/oauth/accounts (and /api/auth/oauth/accounts)
 ///
 /// Lists all external identities linked to the authenticated user.
-pub async fn list_accounts_op(
-    state: &AppState,
-    user_id: Uuid,
-) -> Result<HttpReply, AppError> {
+pub async fn list_accounts_op(state: &AppState, user_id: Uuid) -> Result<HttpReply, AppError> {
     let accounts = state.oauth_service.list_linked_accounts(user_id).await?;
     HttpReply::json(StatusCode::OK, &accounts)
 }

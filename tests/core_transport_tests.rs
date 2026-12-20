@@ -18,13 +18,18 @@ struct SamplePayload<'a> {
 #[test]
 fn request_context_preserves_headers_and_peer() {
     let mut headers = HeaderMap::new();
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("metal-test/1.0"));
+    headers.insert(
+        header::USER_AGENT,
+        HeaderValue::from_static("metal-test/1.0"),
+    );
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
 
     let ctx = RequestContext::new(headers.clone(), Some(peer));
     assert_eq!(ctx.peer, Some(peer));
     assert_eq!(
-        ctx.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
+        ctx.headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
         Some("metal-test/1.0")
     );
 
@@ -48,30 +53,37 @@ fn http_reply_builders_set_status_headers_and_body() {
     )
     .expect("json serialization");
     assert_eq!(json_reply.status, StatusCode::OK);
-    assert!(json_reply.headers.iter().any(|(k, v)| {
-        k == header::CONTENT_TYPE && v == "application/json"
-    }));
+    assert!(
+        json_reply
+            .headers
+            .iter()
+            .any(|(k, v)| { k == header::CONTENT_TYPE && v == "application/json" })
+    );
     let parsed: serde_json::Value =
         serde_json::from_slice(&json_reply.body).expect("valid json body");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["message"], "created");
 
-    let with_hdr = json_reply.with_header(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
+    let with_hdr =
+        json_reply.with_header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    assert!(
+        with_hdr
+            .headers
+            .iter()
+            .any(|(k, v)| { k == header::CACHE_CONTROL && v == "no-store" })
     );
-    assert!(with_hdr.headers.iter().any(|(k, v)| {
-        k == header::CACHE_CONTROL && v == "no-store"
-    }));
 
     let redirect = HttpReply::redirect(
         StatusCode::FOUND,
         HeaderValue::from_static("https://example.com/next"),
     );
     assert_eq!(redirect.status, StatusCode::FOUND);
-    assert!(redirect.headers.iter().any(|(k, v)| {
-        k == header::LOCATION && v == "https://example.com/next"
-    }));
+    assert!(
+        redirect
+            .headers
+            .iter()
+            .any(|(k, v)| { k == header::LOCATION && v == "https://example.com/next" })
+    );
     assert!(redirect.body.is_empty());
 }
 
@@ -80,9 +92,12 @@ fn app_error_into_http_reply_renders_status_headers_and_envelope() {
     let rate_limited = AppError::RateLimitExceededWithRetry(42).into_http_reply();
     assert_eq!(rate_limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(rate_limited.body.code, ErrorCode::RateLimitExceeded);
-    assert!(rate_limited.headers.iter().any(|(k, v)| {
-        k == header::RETRY_AFTER && v == "42"
-    }));
+    assert!(
+        rate_limited
+            .headers
+            .iter()
+            .any(|(k, v)| { k == header::RETRY_AFTER && v == "42" })
+    );
 
     let unauthorized = AppError::Unauthenticated.into_http_reply();
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
@@ -101,7 +116,9 @@ fn apply_security_headers_sets_baseline_and_no_store_on_auth_paths() {
     apply_security_headers(&Method::POST, "/auth/login", &mut headers);
 
     assert_eq!(
-        headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(
@@ -109,7 +126,9 @@ fn apply_security_headers_sets_baseline_and_no_store_on_auth_paths() {
         Some("DENY")
     );
     assert_eq!(
-        headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
 }

@@ -237,10 +237,15 @@ pub async fn refresh_session_op(
         );
     }
 
-    let mut reply = HttpReply::empty(StatusCode::OK)
-        .with_header(header::SET_COOKIE, set_session_cookie(&state.config, new_raw_id.as_str())?);
+    let mut reply = HttpReply::empty(StatusCode::OK).with_header(
+        header::SET_COOKIE,
+        set_session_cookie(&state.config, new_raw_id.as_str())?,
+    );
     if let Some(ref csrf) = session.csrf_token {
-        reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(&state.config, csrf.as_str())?);
+        reply = reply.with_header(
+            header::SET_COOKIE,
+            set_csrf_cookie(&state.config, csrf.as_str())?,
+        );
     }
     Ok(reply)
 }

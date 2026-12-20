@@ -41,10 +41,10 @@ pub async fn resolve_auth_session(
 mod tests {
     use super::*;
     use crate::adapter::axum::middleware::require_auth;
-    use axum::{body::Body, extract::FromRequestParts, http::Request};
     use axum::http::StatusCode;
     #[cfg(feature = "postgres")]
     use axum::{Router, middleware::from_fn_with_state, routing::get};
+    use axum::{body::Body, extract::FromRequestParts, http::Request};
     #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
     #[cfg(feature = "postgres")]

@@ -66,11 +66,12 @@ impl CorsPolicy {
 }
 
 /// Construct a `CorsLayer` from the application configuration.
-///
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::router::cors_layer;
+
 #[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
-    use crate::adapter::axum::router::cors_layer;
     use axum::{
         Router,
         body::Body,

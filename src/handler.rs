@@ -18,6 +18,8 @@ pub use crate::adapter::axum::router::PeerAddr;
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
 ))]
 pub use crate::adapter::axum::router::create_router;
+#[cfg(feature = "axum")]
+pub use cors::cors_layer;
 
 #[cfg(all(
     feature = "axum",
@@ -40,6 +42,27 @@ pub mod session;
     any(feature = "postgres", feature = "mysql", feature = "mongodb")
 ))]
 pub mod totp;
+
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use auth::routes as auth_routes;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use oauth::routes as oauth_routes;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use session::routes as session_routes;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use totp::routes as totp_routes;
 
 /// Client address for audit logs and rate-limit keys.
 ///
@@ -737,5 +760,19 @@ mod tests {
     fn parse_json_body_rejects_oversized_payload_with_413() {
         let err = parse_json_body::<serde_json::Value>(br#"{"a":1}"#, 4).unwrap_err();
         assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn handler_cors_layer_path_resolves() {
+        let _ = crate::handler::cors_layer;
+    }
+
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+    #[test]
+    fn handler_route_alias_paths_resolve() {
+        let _ = crate::handler::auth_routes;
+        let _ = crate::handler::oauth_routes;
+        let _ = crate::handler::session_routes;
+        let _ = crate::handler::totp_routes;
     }
 }

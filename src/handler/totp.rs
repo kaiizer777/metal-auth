@@ -298,16 +298,14 @@ pub async fn totp_enroll_op(
         .check_totp_enroll_ip_limit(&ip, &state.config.totp)
         .await
     {
-        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = ENROLL_KEY_PREFIX, scope = "ip", rejection = %rejection);
-        return Err(AppError::TotpRateLimitExceeded);
+        return totp_rate_limit_exceeded_reply(&ip, ENROLL_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_enroll_user_limit(auth_user.user_id, &state.config.totp)
         .await
     {
-        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = ENROLL_KEY_PREFIX, scope = "user", rejection = %rejection);
-        return Err(AppError::TotpRateLimitExceeded);
+        return totp_rate_limit_exceeded_reply(&ip, ENROLL_KEY_PREFIX, "user", rejection);
     }
 
     let verified = verify_fresh_proof(state, auth_user.user_id, &proof, &ip).await?;
@@ -362,16 +360,14 @@ pub async fn totp_confirm_op(
         .check_totp_confirm_ip_limit(&ip, &state.config.totp)
         .await
     {
-        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = CONFIRM_KEY_PREFIX, scope = "ip", rejection = %rejection);
-        return Err(AppError::TotpRateLimitExceeded);
+        return totp_rate_limit_exceeded_reply(&ip, CONFIRM_KEY_PREFIX, "ip", rejection);
     }
     if let Err(rejection) = state
         .rate_limiter
         .check_totp_confirm_user_limit(auth_user.user_id, &state.config.totp)
         .await
     {
-        tracing::warn!(event = "rate_limit_exceeded", ip = %ip, key_prefix = CONFIRM_KEY_PREFIX, scope = "user", rejection = %rejection);
-        return Err(AppError::TotpRateLimitExceeded);
+        return totp_rate_limit_exceeded_reply(&ip, CONFIRM_KEY_PREFIX, "user", rejection);
     }
 
     state

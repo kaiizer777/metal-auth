@@ -23,10 +23,7 @@ pub mod auth;
 pub mod cors;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod oauth;
-#[cfg(all(
-    feature = "axum",
-    any(feature = "postgres", feature = "mysql", feature = "mongodb")
-))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod session;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod totp;

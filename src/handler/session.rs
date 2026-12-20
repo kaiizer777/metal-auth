@@ -1,26 +1,34 @@
-use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-};
 use chrono::{DateTime, Utc};
+use http::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "axum")]
+use axum::{
+    Router,
+    extract::State,
+    http::HeaderMap,
+    response::Response,
+};
+
 use crate::{
-    adapter::axum::{
-        middleware::{csrf_middleware, require_auth},
-        router::PeerAddr,
-    },
     db::models::Session,
     error::AppError,
-    handler::{HttpReply, RequestContext, resolve_client_ip},
+    handler::{HttpReply, OpError, RequestContext, resolve_client_ip},
     middleware::auth::AuthUser,
     session::{
         bearer::read_bearer_token,
         cookie::{clear_session_cookie, read_session_cookie, set_csrf_cookie, set_session_cookie},
     },
     state::AppState,
+};
+
+#[cfg(feature = "axum")]
+use crate::{
+    adapter::axum::{
+        middleware::{csrf_middleware, require_auth},
+        router::PeerAddr,
+    },
+    handler::op_response,
 };
 
 /// Wire response for session metadata.
@@ -38,15 +46,9 @@ pub struct SessionInfoResponse {
     pub session_type: String,
 }
 
-/// GET /auth/session (and /auth/session/me)
-///
-/// Returns metadata for the current authenticated session.
-///
-/// Takes the row `require_auth` already validated (and touched) from request
-/// extensions — no second SELECT per request.
-/// Neutral get-session operation.
-pub fn get_session_op(session: Session) -> Result<HttpReply, AppError> {
-    HttpReply::json(
+/// Neutral get-session operation: maps the authenticated session row to wire metadata.
+pub fn get_session_op(session: Session) -> Result<HttpReply, OpError> {
+    Ok(HttpReply::json(
         StatusCode::OK,
         &SessionInfoResponse {
             session_id: session.token_hash,
@@ -55,17 +57,18 @@ pub fn get_session_op(session: Session) -> Result<HttpReply, AppError> {
             absolute_expires_at: session.absolute_expires_at,
             session_type: session.session_type,
         },
-    )
+    )?)
 }
 
-pub async fn get_session(session: Session) -> Json<SessionInfoResponse> {
-    Json(SessionInfoResponse {
-        session_id: session.token_hash,
-        created_at: session.created_at,
-        last_active_at: session.last_active_at,
-        absolute_expires_at: session.absolute_expires_at,
-        session_type: session.session_type,
-    })
+/// GET /auth/session (and /auth/session/me)
+///
+/// Returns metadata for the current authenticated session.
+///
+/// Takes the row `require_auth` already validated (and touched) from request
+/// extensions — no second SELECT per request.
+#[cfg(feature = "axum")]
+pub async fn get_session(session: Session) -> Response {
+    op_response(get_session_op(session))
 }
 
 /// DELETE /auth/session (and POST /auth/session/revoke)
@@ -80,7 +83,7 @@ pub async fn delete_session_op(
     state: &AppState,
     auth_user: &AuthUser,
     ctx: &RequestContext,
-) -> Result<HttpReply, AppError> {
+) -> Result<HttpReply, OpError> {
     let raw_id = read_session_cookie(&ctx.headers, &state.config.session.cookie_name)
         .or_else(|| read_bearer_token(&ctx.headers))
         .ok_or(AppError::SessionNotFound)?;
@@ -96,15 +99,14 @@ pub async fn delete_session_op(
         .with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?))
 }
 
+#[cfg(feature = "axum")]
 pub async fn delete_session(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
-) -> Result<Response, AppError> {
+) -> Response {
     let ctx = RequestContext::new(headers, None);
-    Ok(delete_session_op(&state, &auth_user, &ctx)
-        .await?
-        .into_response())
+    op_response(delete_session_op(&state, &auth_user, &ctx).await)
 }
 
 /// GET /auth/sessions
@@ -113,7 +115,7 @@ pub async fn delete_session(
 pub async fn list_sessions_op(
     state: &AppState,
     auth_user: &AuthUser,
-) -> Result<HttpReply, AppError> {
+) -> Result<HttpReply, OpError> {
     let sessions = state
         .session_service
         .list_user_sessions(auth_user.user_id)
@@ -130,30 +132,15 @@ pub async fn list_sessions_op(
         })
         .collect();
 
-    HttpReply::json(StatusCode::OK, &response)
+    Ok(HttpReply::json(StatusCode::OK, &response)?)
 }
 
+#[cfg(feature = "axum")]
 pub async fn list_sessions(
     State(state): State<AppState>,
     auth_user: AuthUser,
-) -> Result<Json<Vec<SessionInfoResponse>>, AppError> {
-    let sessions = state
-        .session_service
-        .list_user_sessions(auth_user.user_id)
-        .await?;
-
-    let response: Vec<SessionInfoResponse> = sessions
-        .into_iter()
-        .map(|s| SessionInfoResponse {
-            session_id: s.token_hash,
-            created_at: s.created_at,
-            last_active_at: s.last_active_at,
-            absolute_expires_at: s.absolute_expires_at,
-            session_type: s.session_type,
-        })
-        .collect();
-
-    Ok(Json(response))
+) -> Response {
+    op_response(list_sessions_op(&state, &auth_user).await)
 }
 
 /// DELETE /auth/sessions (and POST /auth/session/revoke-all)
@@ -166,7 +153,7 @@ pub async fn list_sessions(
 pub async fn delete_all_sessions_op(
     state: &AppState,
     auth_user: &AuthUser,
-) -> Result<HttpReply, AppError> {
+) -> Result<HttpReply, OpError> {
     state
         .session_service
         .invalidate_all_user_sessions(auth_user.user_id)
@@ -182,13 +169,12 @@ pub async fn delete_all_sessions_op(
         .with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?))
 }
 
+#[cfg(feature = "axum")]
 pub async fn delete_all_sessions(
     State(state): State<AppState>,
     auth_user: AuthUser,
-) -> Result<Response, AppError> {
-    Ok(delete_all_sessions_op(&state, &auth_user)
-        .await?
-        .into_response())
+) -> Response {
+    op_response(delete_all_sessions_op(&state, &auth_user).await)
 }
 
 /// POST /auth/session/refresh
@@ -203,7 +189,7 @@ pub async fn refresh_session_op(
     state: &AppState,
     auth_user: &AuthUser,
     ctx: &RequestContext,
-) -> Result<HttpReply, AppError> {
+) -> Result<HttpReply, OpError> {
     let raw_id = read_session_cookie(&ctx.headers, &state.config.session.cookie_name)
         .or_else(|| read_bearer_token(&ctx.headers))
         .ok_or(AppError::SessionNotFound)?;
@@ -228,13 +214,13 @@ pub async fn refresh_session_op(
     );
 
     if session.session_type == "bearer" {
-        return HttpReply::json(
+        return Ok(HttpReply::json(
             StatusCode::OK,
             &serde_json::json!({
                 "token": new_raw_id,
                 "user_id": session.user_id,
             }),
-        );
+        )?);
     }
 
     let mut reply = HttpReply::empty(StatusCode::OK).with_header(
@@ -250,19 +236,19 @@ pub async fn refresh_session_op(
     Ok(reply)
 }
 
+#[cfg(feature = "axum")]
 pub async fn refresh_session(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
     peer: PeerAddr,
-) -> Result<Response, AppError> {
+) -> Response {
     let ctx = RequestContext::new(headers, peer.0);
-    Ok(refresh_session_op(&state, &auth_user, &ctx)
-        .await?
-        .into_response())
+    op_response(refresh_session_op(&state, &auth_user, &ctx).await)
 }
 
 /// Router builder for session endpoints protected by `require_auth` middleware.
+#[cfg(feature = "axum")]
 pub fn routes(state: AppState) -> Router {
     Router::new()
         .route(
@@ -310,8 +296,9 @@ mod tests {
             session_type: "cookie".to_string(),
             csrf_token: Some(csrf.clone()),
         };
-        // Handler takes the validated row from extensions; no DB read involved.
-        let body = get_session(session.clone()).await.0;
+        let reply = get_session_op(session.clone()).expect("session reply");
+        assert_eq!(reply.status, StatusCode::OK);
+        let body: SessionInfoResponse = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body.session_id, session.token_hash);
         assert_eq!(body.created_at, session.created_at);
         assert_eq!(body.last_active_at, session.last_active_at);

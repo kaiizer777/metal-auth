@@ -987,13 +987,16 @@ mod tests {
         PeerAddr,
         auth::{AuthHandlerState, login},
     };
+    #[cfg(feature = "axum")]
     use crate::{
         auth::{models::LoginRequest, service::AuthServiceImpl},
+        email::EmailDispatcher,
+        session::SessionService,
+    };
+    use crate::{
         config::TotpConfig,
         crypto::hash_password,
         db::DbPoolOptions,
-        email::EmailDispatcher,
-        session::SessionService,
         totp::crypto::{TOTP_STEP_SECS, current_totp_counter, generate_totp},
     };
     #[cfg(feature = "axum")]

@@ -72,7 +72,7 @@ pub async fn get_session(session: Session) -> Response {
 ///
 /// # Errors
 ///
-/// Returns `AppError` when the session is missing, the database fails, or the
+/// Returns `OpError` when the session is missing, the database fails, or the
 /// clear cookie cannot be encoded.
 pub async fn delete_session_op(
     state: &AppState,
@@ -141,7 +141,7 @@ pub async fn list_sessions(State(state): State<AppState>, auth_user: AuthUser) -
 ///
 /// # Errors
 ///
-/// Returns `AppError` when the database fails or the clear cookie cannot be encoded.
+/// Returns `OpError` when the database fails or the clear cookie cannot be encoded.
 pub async fn delete_all_sessions_op(
     state: &AppState,
     auth_user: &AuthUser,
@@ -172,7 +172,7 @@ pub async fn delete_all_sessions(State(state): State<AppState>, auth_user: AuthU
 ///
 /// # Errors
 ///
-/// Returns `AppError` when the session is missing/expired, the database fails,
+/// Returns `OpError` when the session is missing/expired, the database fails,
 /// or the rotated cookies cannot be encoded.
 pub async fn refresh_session_op(
     state: &AppState,

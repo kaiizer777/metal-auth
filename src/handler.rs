@@ -284,6 +284,9 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     if !kind.eq_ignore_ascii_case("application") {
         return false;
     }
+    if subtype.contains('/') {
+        return false;
+    }
     subtype.eq_ignore_ascii_case("json")
         || subtype
             .len()

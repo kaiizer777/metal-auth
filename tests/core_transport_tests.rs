@@ -264,6 +264,7 @@ fn parse_json_body_rejects_missing_and_non_json_content_type_with_400() {
         Some("application/octet-stream"),
         Some("application/+json"),
         Some("application/json-ish"),
+        Some("application/foo/bar+json"),
     ];
 
     for content_type in content_types {

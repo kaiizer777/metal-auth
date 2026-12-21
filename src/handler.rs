@@ -963,6 +963,7 @@ mod core_tests {
             "application/+json",
             "application/json-ish",
             "json",
+            "application/foo/bar+json",
         ] {
             let err = parse_json_body::<serde_json::Value>(
                 &json_headers(content_type),

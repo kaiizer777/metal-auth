@@ -1552,6 +1552,106 @@ mod tests {
         assert_eq!(err.message, "Request body too large");
     }
 
+    #[cfg(all(feature = "postgres", feature = "axum"))]
+    fn link_test_router() -> Router {
+        use axum::{
+            body::Body,
+            extract::State,
+            http::Request,
+            middleware::{Next, from_fn_with_state},
+            routing::post,
+        };
+        use sqlx::PgPool;
+
+        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/postgres").unwrap();
+        let state =
+            AppState::with_configs_and_dispatcher(pool, crate::config::Config::default(), None)
+                .unwrap();
+        let user = AuthUser {
+            user_id: Uuid::new_v4(),
+            session_hash: String::new(),
+            session_type: "cookie".to_string(),
+        };
+        Router::new()
+            .route(
+                "/oauth/{provider}/link",
+                post(link_account).layer(axum::extract::DefaultBodyLimit::max(OAUTH_BODY_LIMIT)),
+            )
+            .layer(from_fn_with_state(
+                user,
+                |State(user): State<AuthUser>, mut req: Request<Body>, next: Next| async move {
+                    req.extensions_mut().insert(user);
+                    next.run(req).await
+                },
+            ))
+            .with_state(state)
+    }
+
+    #[cfg(all(feature = "postgres", feature = "axum"))]
+    #[tokio::test]
+    async fn link_unsupported_provider_returns_404_before_body() {
+        use axum::{body::Body, body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/not-a-provider/link")
+            .header("content-type", "application/json")
+            .body(Body::from("{not-json"))
+            .unwrap();
+
+        let resp = link_test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::OAuthProviderNotFound);
+    }
+
+    #[cfg(all(feature = "postgres", feature = "axum"))]
+    #[tokio::test]
+    async fn link_supported_provider_malformed_body_returns_400() {
+        use axum::{body::Body, body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/google/link")
+            .header("content-type", "application/json")
+            .body(Body::from("{not-json"))
+            .unwrap();
+
+        let resp = link_test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        assert_eq!(err.message, "Invalid request body");
+    }
+
+    #[cfg(all(feature = "postgres", feature = "axum"))]
+    #[tokio::test]
+    async fn link_supported_provider_oversized_body_returns_413() {
+        use axum::{body::Body, body::to_bytes, http::Request};
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/google/link")
+            .header("content-type", "application/json")
+            .body(Body::from("a".repeat(OAUTH_BODY_LIMIT + 1)))
+            .unwrap();
+
+        let resp = link_test_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let err: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, crate::error::ErrorCode::ValidationError);
+        assert_eq!(err.message, "Request body too large");
+    }
+
     #[cfg(feature = "postgres")]
     fn has_clear_state_cookie(headers: &[(HeaderName, HeaderValue)]) -> bool {
         header_values(headers, header::SET_COOKIE)
@@ -1680,5 +1780,72 @@ mod tests {
             "Invalid request body"
         );
         assert!(invalid_body.headers.is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn link_account_op_checks_provider_before_body_error() {
+        let state = state_with_rate_limiter();
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let user = || AuthUser {
+            user_id: Uuid::new_v4(),
+            session_hash: String::new(),
+            session_type: "cookie".to_string(),
+        };
+
+        for body_error in [JsonBodyError::Invalid, JsonBodyError::PayloadTooLarge] {
+            let unsupported = link_account_op(
+                &state,
+                user(),
+                "not-a-provider".to_string(),
+                &ctx,
+                Err(body_error),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(unsupported.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                unsupported.error.error_code(),
+                crate::error::ErrorCode::OAuthProviderNotFound
+            );
+            assert!(has_clear_state_cookie(&unsupported.headers));
+        }
+
+        let invalid_body = link_account_op(
+            &state,
+            user(),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid_body.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid_body.error.error_code(),
+            crate::error::ErrorCode::ValidationError
+        );
+        assert_eq!(
+            invalid_body.error.response_message(),
+            "Invalid request body"
+        );
+        assert!(invalid_body.headers.is_empty());
+
+        let oversized = link_account_op(
+            &state,
+            user(),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::PayloadTooLarge),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            oversized.error.error_code(),
+            crate::error::ErrorCode::ValidationError
+        );
+        assert_eq!(oversized.error.response_message(), "Request body too large");
+        assert!(oversized.headers.is_empty());
     }
 }

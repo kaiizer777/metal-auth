@@ -766,7 +766,7 @@ pub async fn link_account_op(
     auth_user: AuthUser,
     provider: String,
     ctx: &RequestContext,
-    req: LinkRequest,
+    body: Result<LinkRequest, JsonBodyError>,
 ) -> Result<HttpReply, OpError> {
     if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
         return Err(oauth_error(
@@ -775,6 +775,8 @@ pub async fn link_account_op(
             AppError::OAuthProviderNotFound,
         ));
     }
+
+    let req = body.map_err(OpError::from)?;
     let rate_ip = client_ip(&ctx.headers, ctx.peer, state.config.trust_proxy_hops);
     if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "link").await {
         return Err(error);
@@ -806,10 +808,13 @@ pub async fn link_account(
     Path(provider): Path<String>,
     headers: HeaderMap,
     peer: PeerAddr,
-    Json(req): Json<LinkRequest>,
+    body: Result<Json<LinkRequest>, JsonRejection>,
 ) -> Response {
+    let body = body
+        .map(|Json(request)| request)
+        .map_err(|rejection| json_rejection_body_error(&rejection));
     let ctx = RequestContext::new(headers, peer.0);
-    op_response(link_account_op(&state, auth_user, provider, &ctx, req).await)
+    op_response(link_account_op(&state, auth_user, provider, &ctx, body).await)
 }
 
 /// POST /auth/oauth/{provider}/unlink (and /api/auth/oauth/{provider}/unlink)
@@ -1332,10 +1337,10 @@ mod tests {
             Path("google".to_string()),
             HeaderMap::new(),
             PeerAddr(Some("203.0.113.7:4000".parse().unwrap())),
-            Json(LinkRequest {
+            Ok(Json(LinkRequest {
                 code: "code".to_string(),
                 state: "state".to_string(),
-            }),
+            })),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);

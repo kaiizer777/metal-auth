@@ -2948,10 +2948,10 @@ mod oauth_op_tests {
             auth_user,
             "google".to_string(),
             &ctx,
-            LinkRequest {
+            Ok(LinkRequest {
                 code: "code".to_string(),
                 state: "state".to_string(),
-            },
+            }),
         )
         .await
         .expect_err("link without state cookie must fail");
@@ -3201,10 +3201,10 @@ mod oauth_op_tests {
             auth_user_with_id(user_id),
             "google".to_string(),
             &ctx,
-            LinkRequest {
+            Ok(LinkRequest {
                 code: "valid_code".to_string(),
                 state: state_token,
-            },
+            }),
         )
         .await
         .expect("link account");

@@ -2567,7 +2567,7 @@ mod core_tests {
             &ctx,
             SignupRequest {
                 email: "valid@example.com".to_string(),
-                password: "short".to_string(),
+                password: format!("s_{}", uuid::Uuid::new_v4().simple())[..5].to_string(),
             },
         )
         .await

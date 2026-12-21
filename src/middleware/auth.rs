@@ -1,11 +1,5 @@
 //! Authentication middleware and user extractor.
 
-use axum::{
-    body::Body,
-    extract::{FromRequestParts, State},
-    http::{Request, Response, request::Parts},
-    middleware::Next,
-};
 use uuid::Uuid;
 
 use crate::{
@@ -14,6 +8,9 @@ use crate::{
     session::{bearer::read_bearer_token, cookie::read_session_cookie},
     state::AppState,
 };
+
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::middleware::require_auth;
 
 /// Authenticated user credentials and session context injected into request extensions.
 #[derive(Debug, Clone)]
@@ -24,44 +21,13 @@ pub struct AuthUser {
     pub session_type: String,
 }
 
-impl<S> FromRequestParts<S> for AuthUser
-where
-    S: Send + Sync,
-{
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or_else(|| AppError::from_code(ErrorCode::SessionNotFound))
-    }
-}
-
-impl<S> FromRequestParts<S> for Session
-where
-    S: Send + Sync,
-{
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or_else(|| AppError::from_code(ErrorCode::SessionNotFound))
-    }
-}
-
-/// Axum middleware enforcing session authentication via cookie or bearer token.
-pub async fn require_auth(
-    State(state): State<AppState>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response<Body>, AppError> {
-    let raw_id = read_session_cookie(req.headers(), &state.config.session.cookie_name)
-        .or_else(|| read_bearer_token(req.headers()))
+/// Framework-neutral session resolution from cookie or bearer token.
+pub async fn resolve_auth_session(
+    state: &AppState,
+    headers: &http::HeaderMap,
+) -> Result<(AuthUser, Session), AppError> {
+    let raw_id = read_session_cookie(headers, &state.config.session.cookie_name)
+        .or_else(|| read_bearer_token(headers))
         .ok_or_else(|| AppError::from_code(ErrorCode::SessionNotFound))?;
 
     let session = state.session_service.get_session(&raw_id).await?;
@@ -71,20 +37,16 @@ pub async fn require_auth(
         session_hash: session.token_hash.clone(),
         session_type: session.session_type.clone(),
     };
-
-    // Share the validated row with handlers (e.g. GET /auth/session) so they
-    // don't re-SELECT the same session `require_auth` just checked and touched.
-    req.extensions_mut().insert(auth_user);
-    req.extensions_mut().insert(session);
-    Ok(next.run(req).await)
+    Ok((auth_user, session))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "axum"))]
 mod tests {
     use super::*;
     use axum::http::StatusCode;
     #[cfg(feature = "postgres")]
     use axum::{Router, middleware::from_fn_with_state, routing::get};
+    use axum::{body::Body, extract::FromRequestParts, http::Request};
     #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
     #[cfg(feature = "postgres")]

@@ -1,7 +1,8 @@
 //! # metal-auth
 //!
-//! A modular authentication and identity library for Rust built on Axum, backed by
-//! PostgreSQL, MySQL, or MongoDB behind one store trait.
+//! A modular, framework-neutral authentication and identity library for Rust with an
+//! optional Axum adapter (`default = ["postgres", "axum"]`), backed by PostgreSQL,
+//! MySQL, or MongoDB behind one store trait.
 //!
 //! ## Architectural Layers
 //!
@@ -10,8 +11,8 @@
 //!   proxy trust live in one [`Config`]; nothing else is read at runtime.
 //! - **Security & Cryptography** ([`crypto`]): Argon2id password hashing with timing-parity verification,
 //!   cryptographically secure token generation, and password blocklist validation.
-//! - **State & Services** ([`AppState`], [`Auth`], [`AuthService`], [`AuthServiceImpl`]): Centralized application
-//!   state and transactional authentication business logic with anti-enumeration safeguards.
+//! - **State & Services** ([`AppState`], [`Auth`], [`AuthCore`], [`AuthService`], [`AuthServiceImpl`]): Centralized
+//!   application state and transactional authentication business logic with anti-enumeration safeguards.
 //! - **Email Dispatch** ([`EmailDispatcher`], [`EmailSender`], [`NoopEmailSender`]): Configurable email hooks
 //!   for verification and password reset workflows; delivery is always detached from the request path.
 //! - **Persistence Models** ([`User`], [`Session`], [`VerificationToken`], [`PasswordResetToken`]): Strongly-typed
@@ -19,7 +20,14 @@
 //!   DTOs ([`UserResponse`]).
 //! - **Error Handling** ([`AppError`], [`ConfigError`], [`ErrorCode`], [`ErrorResponse`]): Standardized typed
 //!   error codes, field-level configuration failures, and unified JSON response envelopes.
-//! - **HTTP Routing** ([`auth_routes`]): Preconfigured Axum authentication route definitions (callers must attach [`cors_layer`](handler::cors_layer) if not using [`handler::create_router`]).
+//! - **HTTP Routing** (`axum` feature): Preconfigured Axum authentication route definitions
+//!   (`auth_routes`, `oauth_routes`, `session_routes`, `totp_routes`, `handler::create_router`,
+//!   `handler::cors_layer`). With any database backend feature, [`AuthCore`] is the framework-neutral
+//!   facade holding the validated state, and the framework-neutral operations
+//!   `handler::{auth,oauth,session,totp}::*_op` also compile without `axum`, using
+//!   [`handler::RequestContext`], [`handler::HttpReply`], [`handler::OpError`],
+//!   [`handler::parse_json_body`], [`handler::client_ip`], [`handler::resolve_client_ip`], and
+//!   [`handler::require_totp_key`].
 //!
 //! ## Configuration Source
 //!
@@ -36,8 +44,8 @@
 //!
 //! ## Serving
 //!
-//! Client addresses for rate limits and audit records come from the socket peer. Serve the router
-//! with connect info so the peer is present:
+//! With the default `axum` feature enabled, client addresses for rate limits and audit records come
+//! from the socket peer. Serve the router with connect info so the peer is present:
 //!
 //! ```text
 //! axum::serve(
@@ -64,13 +72,13 @@
 //! - [`session`]: Extension module reserved for future phase stateful session storage backends and lifecycle policies.
 //! - [`oauth`]: Extension module reserved for future phase OAuth2 and OpenID Connect (OIDC) identity provider integrations.
 
+pub mod adapter;
 pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod email;
 pub mod error;
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub mod handler;
 pub mod middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
@@ -81,9 +89,16 @@ pub mod session;
 pub mod state;
 pub mod totp;
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use auth::Auth;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+pub use auth::AuthCore;
 pub use auth::UserResponse;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use auth::{Auth, AuthService, AuthServiceImpl, AuthenticatedLogin};
+pub use auth::{AuthService, AuthServiceImpl, AuthenticatedLogin};
 pub use config::{
     AppConfig, Config, DatabaseBackend, MongoConfig, OAuthConfig, ProviderConfig, RateLimitConfig,
     SessionConfig, TotpConfig, redact_url,
@@ -106,11 +121,20 @@ pub use email::{
     PasswordResetEmailPayload, SharedEmailSender, VerificationEmailPayload,
 };
 pub use error::{AppError, AppResult, ConfigError, DbError, ErrorCode, ErrorResponse};
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub use handler::{auth_routes, oauth_routes, session_routes, totp_routes};
-pub use middleware::security_headers_middleware;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
-pub use middleware::{AuthUser, csrf_middleware, require_auth};
+pub use middleware::AuthUser;
+#[cfg(feature = "axum")]
+pub use middleware::security_headers_middleware;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+pub use middleware::{csrf_middleware, require_auth};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use oauth::{
     AppleProvider, DiscordProvider, FacebookProvider, GitHubProvider, GoogleProvider,

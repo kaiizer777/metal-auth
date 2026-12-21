@@ -273,7 +273,7 @@ impl Config {
         }
         let uri = self
             .base_url
-            .parse::<axum::http::Uri>()
+            .parse::<http::Uri>()
             .map_err(|_| ConfigError::InvalidEnvVar("BASE_URL"))?;
         // Fragments would survive into email-link construction; `#` can only
         // start a fragment here since it must be percent-encoded elsewhere.
@@ -339,7 +339,7 @@ impl Config {
                 });
             }
             if trimmed != "*" {
-                axum::http::HeaderValue::from_str(trimmed).map_err(|source| {
+                http::HeaderValue::from_str(trimmed).map_err(|source| {
                     ConfigError::InvalidOrigin {
                         value: trimmed.to_string(),
                         source,
@@ -349,14 +349,14 @@ impl Config {
         }
         for method in &self.allowed_methods {
             let trimmed = method.trim();
-            axum::http::Method::from_str(trimmed).map_err(|source| ConfigError::InvalidMethod {
+            http::Method::from_str(trimmed).map_err(|source| ConfigError::InvalidMethod {
                 value: trimmed.to_string(),
                 source,
             })?;
         }
         for header in &self.allowed_headers {
             let trimmed = header.trim();
-            axum::http::header::HeaderName::from_str(trimmed).map_err(|source| {
+            http::header::HeaderName::from_str(trimmed).map_err(|source| {
                 ConfigError::InvalidHeader {
                     value: trimmed.to_string(),
                     source,

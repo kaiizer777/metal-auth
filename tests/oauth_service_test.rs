@@ -2618,3 +2618,730 @@ async fn login_adopts_user_won_by_concurrent_insert() {
             .unwrap();
     assert_eq!(users_for_email.0, 1, "email must stay unique");
 }
+
+mod oauth_op_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::common::{
+        DB_LOCK, dynamic_email, dynamic_ip, dynamic_password, setup_test_app, test_auth_config,
+        truncate_tables,
+    };
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+    use metal_auth::{
+        AppState, AuthUser, Config, DatabaseStore, EmailDispatcher, ErrorCode, OAuthProvider,
+        OAuthService, RateLimitConfig, RateLimiter, SessionService, UserInfo,
+        db::InMemorySharedStateStore,
+        handler::{
+            JsonBodyError, OpError, RequestContext,
+            oauth::{
+                AppleCallbackForm, CallbackQuery, InitiateQuery, LinkRequest, link_account_op,
+                list_accounts_op, oauth_callback_op, oauth_callback_post_op, oauth_initiate_op,
+                oauth_link_initiate_op, unlink_account_op,
+            },
+            totp::FreshProofRequest,
+        },
+    };
+    use uuid::Uuid;
+
+    use super::{
+        MockOAuthProvider, create_test_oauth_service, extract_state_from_url, insert_verified_user,
+    };
+
+    fn disabled_rate_limit() -> RateLimitConfig {
+        RateLimitConfig {
+            enabled: false,
+            ..RateLimitConfig::default()
+        }
+    }
+
+    fn google_mock_for(provider_user_id: &str, email: &str) -> Arc<MockOAuthProvider> {
+        Arc::new(MockOAuthProvider::new(
+            "google",
+            UserInfo {
+                provider_id: "google".to_string(),
+                provider_user_id: provider_user_id.to_string(),
+                email: Some(email.to_string()),
+                email_verified: true,
+                name: None,
+                avatar_url: None,
+            },
+        ))
+    }
+
+    fn google_mock() -> Arc<MockOAuthProvider> {
+        google_mock_for(&format!("goog-op-{}", Uuid::new_v4()), &dynamic_email())
+    }
+
+    fn offline_state(google_mock: Arc<MockOAuthProvider>, rate_limit: RateLimitConfig) -> AppState {
+        let mut cfg = Config::default();
+        cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
+        cfg.rate_limit = rate_limit;
+        cfg.auth = test_auth_config();
+
+        let pool = sqlx::PgPool::connect_lazy(&cfg.database_url).expect("lazy postgres pool");
+        let store: Arc<dyn DatabaseStore> = Arc::new(metal_auth::PostgresStore::new(pool));
+        let dispatcher = Arc::new(
+            EmailDispatcher::new_blocking(None, Duration::from_secs(10))
+                .with_base_url("https://example.com"),
+        );
+        let mut state = AppState::with_configs_dispatcher_and_store(cfg, Some(dispatcher), store)
+            .expect("offline app state");
+        state.rate_limiter = Arc::new(
+            RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(InMemorySharedStateStore::new()),
+            )
+            .expect("in-memory rate limiter"),
+        );
+
+        let cfg_arc = Arc::new(state.config.clone());
+        let session_service = Arc::new(SessionService::new(
+            Arc::clone(&state.store),
+            Arc::clone(&cfg_arc),
+        ));
+        let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+        providers.insert("google".to_string(), google_mock as Arc<dyn OAuthProvider>);
+        let oauth_service = OAuthService::with_providers(
+            Arc::clone(&state.store),
+            cfg_arc,
+            session_service,
+            Arc::clone(&state.totp_service),
+            providers,
+            Arc::new(InMemorySharedStateStore::new()),
+        );
+        state.with_oauth_service(Arc::new(oauth_service))
+    }
+
+    fn header_values(headers: &[(HeaderName, HeaderValue)], name: HeaderName) -> Vec<&str> {
+        headers
+            .iter()
+            .filter(|(header_name, _)| *header_name == name)
+            .filter_map(|(_, value)| value.to_str().ok())
+            .collect()
+    }
+
+    fn has_clear_state_cookie(headers: &[(HeaderName, HeaderValue)]) -> bool {
+        header_values(headers, header::SET_COOKIE)
+            .iter()
+            .any(|value| value.starts_with("oauth_state=;") && value.contains("Max-Age=0"))
+    }
+
+    fn state_cookie_pair(set_cookie: &str) -> String {
+        set_cookie
+            .split(';')
+            .next()
+            .expect("state cookie pair")
+            .to_string()
+    }
+
+    fn context_with_cookie_pair(pair: &str) -> RequestContext {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(pair).expect("valid cookie header"),
+        );
+        let ip = dynamic_ip();
+        let peer = Some(format!("{ip}:4000").parse().expect("valid peer address"));
+        RequestContext::new(headers, peer)
+    }
+
+    fn auth_user_with_id(user_id: Uuid) -> AuthUser {
+        AuthUser {
+            user_id,
+            session_hash: "session-hash".to_string(),
+            session_type: "cookie".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_initiate_redirect_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let reply = oauth_initiate_op(
+            &state,
+            "google",
+            &ctx,
+            InitiateQuery {
+                redirect_url: Some("/dashboard".to_string()),
+            },
+        )
+        .await
+        .expect("initiate redirect");
+
+        assert_eq!(reply.status, StatusCode::FOUND);
+        let locations = header_values(&reply.headers, header::LOCATION);
+        assert_eq!(locations.len(), 1);
+        assert!(locations[0].starts_with("https://mock.google.com/auth?state="));
+        assert!(locations[0].contains("&code_challenge="));
+
+        let cookies = header_values(&reply.headers, header::SET_COOKIE);
+        assert_eq!(cookies.len(), 1);
+        assert!(cookies[0].contains("oauth_state="));
+        assert!(cookies[0].contains("Max-Age=600"));
+        assert!(cookies[0].contains("HttpOnly"));
+        assert!(cookies[0].contains("SameSite=Lax"));
+        assert!(reply.body.is_empty());
+        assert!(header_values(&reply.headers, header::CONTENT_TYPE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_initiate_json_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        let ctx = RequestContext::new(headers, None);
+
+        let reply = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url: None })
+            .await
+            .expect("initiate json");
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            header_values(&reply.headers, header::CONTENT_TYPE),
+            vec!["application/json"]
+        );
+        assert!(header_values(&reply.headers, header::LOCATION).is_empty());
+        let cookies = header_values(&reply.headers, header::SET_COOKIE);
+        assert_eq!(cookies.len(), 1);
+        assert!(cookies[0].contains("oauth_state="));
+
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).expect("json body");
+        let authorize_url = parsed["authorize_url"]
+            .as_str()
+            .expect("authorize_url string");
+        assert!(authorize_url.starts_with("https://mock.google.com/auth?state="));
+        assert!(authorize_url.contains("&code_challenge="));
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_initiate_rate_limit_shape() {
+        let rate_limit = RateLimitConfig {
+            enabled: true,
+            max_attempts: 1,
+            ..RateLimitConfig::default()
+        };
+        let state = offline_state(google_mock(), rate_limit);
+        let ctx = RequestContext::new(
+            HeaderMap::new(),
+            Some("203.0.113.41:4000".parse().expect("peer addr")),
+        );
+
+        let first = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url: None })
+            .await
+            .expect("first initiate consumes budget");
+        assert_eq!(first.status, StatusCode::FOUND);
+
+        let err = oauth_initiate_op(&state, "google", &ctx, InitiateQuery { redirect_url: None })
+            .await
+            .expect_err("rate limited initiate must fail");
+
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.error.error_code(), ErrorCode::RateLimitExceeded);
+        let retry_values = header_values(&err.headers, header::RETRY_AFTER);
+        assert_eq!(retry_values.len(), 1);
+        let retry_after: u64 = retry_values[0].parse().expect("numeric Retry-After");
+        assert!(retry_after >= 1);
+        assert!(has_clear_state_cookie(&err.headers));
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_link_initiate_redirect_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let auth_user = AuthUser {
+            user_id: Uuid::new_v4(),
+            session_hash: "session-hash".to_string(),
+            session_type: "cookie".to_string(),
+        };
+
+        let reply = oauth_link_initiate_op(
+            &state,
+            auth_user,
+            "google".to_string(),
+            &ctx,
+            InitiateQuery {
+                redirect_url: Some("/settings".to_string()),
+            },
+        )
+        .await
+        .expect("link initiate redirect");
+
+        assert_eq!(reply.status, StatusCode::FOUND);
+        let locations = header_values(&reply.headers, header::LOCATION);
+        assert_eq!(locations.len(), 1);
+        assert!(locations[0].starts_with("https://mock.google.com/auth?state="));
+        assert!(locations[0].contains("&code_challenge="));
+        let cookies = header_values(&reply.headers, header::SET_COOKIE);
+        assert_eq!(cookies.len(), 1);
+        assert!(cookies[0].contains("oauth_state="));
+        assert!(reply.body.is_empty());
+        assert!(header_values(&reply.headers, header::CONTENT_TYPE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_callback_missing_code_error_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let OpError { error, headers } = oauth_callback_op(
+            &state,
+            "google".to_string(),
+            &ctx,
+            CallbackQuery {
+                code: None,
+                state: None,
+                error: None,
+                session_type: None,
+            },
+        )
+        .await
+        .expect_err("missing callback code must fail");
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.error_code(), ErrorCode::OAuthCodeInvalid);
+        assert!(has_clear_state_cookie(&headers));
+        let rendered = error.into_http_reply();
+        assert_eq!(rendered.status, StatusCode::BAD_REQUEST);
+        assert_eq!(rendered.body.code, ErrorCode::OAuthCodeInvalid);
+        assert_eq!(rendered.body.message, "oauth code is invalid");
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_callback_post_missing_code_error_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let OpError { error, headers } = oauth_callback_post_op(
+            &state,
+            "google".to_string(),
+            &ctx,
+            AppleCallbackForm {
+                code: None,
+                state: None,
+                error: None,
+                user: None,
+            },
+        )
+        .await
+        .expect_err("missing callback form code must fail");
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.error_code(), ErrorCode::OAuthCodeInvalid);
+        assert!(has_clear_state_cookie(&headers));
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_link_account_missing_state_error_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+        let auth_user = AuthUser {
+            user_id: Uuid::new_v4(),
+            session_hash: "session-hash".to_string(),
+            session_type: "cookie".to_string(),
+        };
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user,
+            "google".to_string(),
+            &ctx,
+            Ok(LinkRequest {
+                code: "code".to_string(),
+                state: "state".to_string(),
+            }),
+        )
+        .await
+        .expect_err("link without state cookie must fail");
+
+        assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+        assert_eq!(error.error_code(), ErrorCode::OAuthStateInvalid);
+        assert!(has_clear_state_cookie(&headers));
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_unlink_provider_before_body_error_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let OpError { error, headers } = unlink_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "not-a-provider".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .expect_err("unsupported provider must fail before body");
+
+        assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(error.error_code(), ErrorCode::OAuthProviderNotFound);
+        assert!(has_clear_state_cookie(&headers));
+
+        let OpError { error, headers } = unlink_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .expect_err("invalid body must fail");
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.error_code(), ErrorCode::ValidationError);
+        assert_eq!(error.response_message(), "Invalid request body");
+        assert!(headers.is_empty());
+
+        let OpError { error, headers } = unlink_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "google".to_string(),
+            &ctx,
+            Ok(FreshProofRequest {
+                password: None,
+                totp_code: None,
+            }),
+        )
+        .await
+        .expect_err("empty fresh proof must fail");
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.error_code(), ErrorCode::ValidationError);
+        assert_eq!(
+            error.response_message(),
+            "provide exactly one of password or totp_code"
+        );
+        assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_op_offline_link_account_provider_before_body_error_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "not-a-provider".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .expect_err("unsupported provider must fail before body");
+
+        assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(error.error_code(), ErrorCode::OAuthProviderNotFound);
+        assert!(has_clear_state_cookie(&headers));
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .expect_err("invalid body must fail");
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.error_code(), ErrorCode::ValidationError);
+        assert_eq!(error.response_message(), "Invalid request body");
+        assert!(headers.is_empty());
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::PayloadTooLarge),
+        )
+        .await
+        .expect_err("oversized body must fail");
+
+        assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.error_code(), ErrorCode::ValidationError);
+        assert_eq!(error.response_message(), "Request body too large");
+        assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_op_db_callback_login_redirect_multiple_set_cookie() {
+        let _guard = DB_LOCK.lock().await;
+        let Some(app) = setup_test_app().await else {
+            return;
+        };
+        truncate_tables(app.pool()).await.expect("truncate");
+
+        let svc = create_test_oauth_service(&app, google_mock(), None);
+        let (auth_url, set_cookie) = svc
+            .get_authorization_url("google", Some("/dashboard".to_string()))
+            .expect("auth url");
+        let state_token = extract_state_from_url(&auth_url).to_string();
+        let state = app.state.clone().with_oauth_service(Arc::new(svc));
+        let ctx = context_with_cookie_pair(&state_cookie_pair(&set_cookie));
+
+        let reply = oauth_callback_op(
+            &state,
+            "google".to_string(),
+            &ctx,
+            CallbackQuery {
+                code: Some("valid_code".to_string()),
+                state: Some(state_token),
+                error: None,
+                session_type: None,
+            },
+        )
+        .await
+        .expect("callback login");
+
+        assert_eq!(reply.status, StatusCode::FOUND);
+        assert_eq!(
+            header_values(&reply.headers, header::LOCATION),
+            vec!["/dashboard"]
+        );
+        assert!(reply.body.is_empty());
+        let cookies = header_values(&reply.headers, header::SET_COOKIE);
+        assert!(
+            cookies.len() >= 2,
+            "login callback must preserve multiple Set-Cookie headers: {cookies:?}"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with(&format!("{}=", state.config.session.cookie_name)))
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("csrf_token="))
+        );
+        assert!(has_clear_state_cookie(&reply.headers));
+    }
+
+    #[tokio::test]
+    async fn oauth_op_db_callback_post_login_redirect_shape() {
+        let _guard = DB_LOCK.lock().await;
+        let Some(app) = setup_test_app().await else {
+            return;
+        };
+        truncate_tables(app.pool()).await.expect("truncate");
+
+        let svc = create_test_oauth_service(&app, google_mock(), None);
+        let (auth_url, set_cookie) = svc
+            .get_authorization_url("google", Some("/dashboard".to_string()))
+            .expect("auth url");
+        let state_token = extract_state_from_url(&auth_url).to_string();
+        let state = app.state.clone().with_oauth_service(Arc::new(svc));
+        let ctx = context_with_cookie_pair(&state_cookie_pair(&set_cookie));
+
+        let reply = oauth_callback_post_op(
+            &state,
+            "google".to_string(),
+            &ctx,
+            AppleCallbackForm {
+                code: Some("valid_code".to_string()),
+                state: Some(state_token),
+                error: None,
+                user: None,
+            },
+        )
+        .await
+        .expect("callback post login");
+
+        assert_eq!(reply.status, StatusCode::FOUND);
+        assert_eq!(
+            header_values(&reply.headers, header::LOCATION),
+            vec!["/dashboard"]
+        );
+        assert!(reply.body.is_empty());
+        let cookies = header_values(&reply.headers, header::SET_COOKIE);
+        assert!(
+            cookies.len() >= 2,
+            "form_post login must preserve multiple Set-Cookie headers: {cookies:?}"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with(&format!("{}=", state.config.session.cookie_name)))
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with("csrf_token="))
+        );
+        assert!(has_clear_state_cookie(&reply.headers));
+    }
+
+    #[tokio::test]
+    async fn oauth_op_db_list_accounts_json_body_shape() {
+        let _guard = DB_LOCK.lock().await;
+        let Some(app) = setup_test_app().await else {
+            return;
+        };
+        truncate_tables(app.pool()).await.expect("truncate");
+
+        let email = dynamic_email();
+        let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
+
+        let reply = list_accounts_op(&app.state, user_id)
+            .await
+            .expect("empty account list");
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            header_values(&reply.headers, header::CONTENT_TYPE),
+            vec!["application/json"]
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).expect("json body");
+        assert_eq!(parsed.as_array().expect("json array").len(), 0);
+
+        let provider_user_id = format!("goog-list-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind("google")
+        .bind(&provider_user_id)
+        .bind(&email)
+        .execute(app.pool())
+        .await
+        .expect("insert oauth account");
+
+        let reply = list_accounts_op(&app.state, user_id)
+            .await
+            .expect("linked account list");
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            header_values(&reply.headers, header::CONTENT_TYPE),
+            vec!["application/json"]
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).expect("json body");
+        let accounts = parsed.as_array().expect("json array");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["provider_id"], "google");
+        assert_eq!(accounts[0]["provider_user_id"], provider_user_id);
+        assert_eq!(accounts[0]["user_id"], user_id.to_string());
+        assert_eq!(accounts[0]["email"], email);
+    }
+
+    #[tokio::test]
+    async fn oauth_op_db_link_account_success_body_and_clear_cookie() {
+        let _guard = DB_LOCK.lock().await;
+        let Some(app) = setup_test_app().await else {
+            return;
+        };
+        truncate_tables(app.pool()).await.expect("truncate");
+
+        let email = dynamic_email();
+        let user_id = insert_verified_user(&app, &email, "argon2id$somehash").await;
+        let provider_sub = format!("goog-link-op-{}", Uuid::new_v4());
+        let svc = create_test_oauth_service(&app, google_mock_for(&provider_sub, &email), None);
+        let (auth_url, set_cookie) = svc
+            .initiate_link_flow("google", user_id, None, None)
+            .expect("initiate link flow");
+        let state_token = extract_state_from_url(&auth_url).to_string();
+        let state = app.state.clone().with_oauth_service(Arc::new(svc));
+        let ctx = context_with_cookie_pair(&state_cookie_pair(&set_cookie));
+
+        let reply = link_account_op(
+            &state,
+            auth_user_with_id(user_id),
+            "google".to_string(),
+            &ctx,
+            Ok(LinkRequest {
+                code: "valid_code".to_string(),
+                state: state_token,
+            }),
+        )
+        .await
+        .expect("link account");
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            header_values(&reply.headers, header::CONTENT_TYPE),
+            vec!["application/json"]
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).expect("json body");
+        assert_eq!(parsed["provider_id"], "google");
+        assert_eq!(parsed["provider_user_id"], provider_sub);
+        assert_eq!(parsed["user_id"], user_id.to_string());
+        assert!(has_clear_state_cookie(&reply.headers));
+
+        let link_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = 'google'",
+        )
+        .bind(user_id)
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+        assert_eq!(link_count.0, 1);
+    }
+
+    #[tokio::test]
+    async fn oauth_op_db_unlink_account_success_body() {
+        let _guard = DB_LOCK.lock().await;
+        let Some(app) = setup_test_app().await else {
+            return;
+        };
+        truncate_tables(app.pool()).await.expect("truncate");
+
+        let email = dynamic_email();
+        let password = dynamic_password();
+        let password_hash = metal_auth::crypto::hash_password(&password, app.state.auth_config())
+            .expect("hash password");
+        let user_id = insert_verified_user(&app, &email, &password_hash).await;
+        let provider_sub = format!("goog-unlink-op-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind("google")
+        .bind(&provider_sub)
+        .bind(&email)
+        .execute(app.pool())
+        .await
+        .expect("insert oauth account");
+
+        let svc = create_test_oauth_service(&app, google_mock_for(&provider_sub, &email), None);
+        let state = app.state.clone().with_oauth_service(Arc::new(svc));
+        let ip = dynamic_ip();
+        let ctx = RequestContext::new(
+            HeaderMap::new(),
+            Some(format!("{ip}:4000").parse().expect("peer addr")),
+        );
+
+        let reply = unlink_account_op(
+            &state,
+            auth_user_with_id(user_id),
+            "google".to_string(),
+            &ctx,
+            Ok(FreshProofRequest {
+                password: Some(password),
+                totp_code: None,
+            }),
+        )
+        .await
+        .expect("unlink account");
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            header_values(&reply.headers, header::CONTENT_TYPE),
+            vec!["application/json"]
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&reply.body).expect("json body");
+        assert_eq!(parsed, serde_json::json!({"message": "account unlinked"}));
+
+        let link_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = 'google'",
+        )
+        .bind(user_id)
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+        assert_eq!(link_count.0, 0);
+    }
+}

@@ -982,19 +982,24 @@ impl std::fmt::Debug for EnrollTotpResponse {
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "axum")]
+    use crate::handler::{
+        PeerAddr,
+        auth::{AuthHandlerState, login},
+    };
+    #[cfg(feature = "axum")]
     use crate::{
         auth::{models::LoginRequest, service::AuthServiceImpl},
+        email::EmailDispatcher,
+        session::SessionService,
+    };
+    use crate::{
         config::TotpConfig,
         crypto::hash_password,
         db::DbPoolOptions,
-        email::EmailDispatcher,
-        handler::{
-            PeerAddr,
-            auth::{AuthHandlerState, login},
-        },
-        session::SessionService,
         totp::crypto::{TOTP_STEP_SECS, current_totp_counter, generate_totp},
     };
+    #[cfg(feature = "axum")]
     use axum::{
         Json,
         body::to_bytes,
@@ -2721,11 +2726,13 @@ mod tests {
         assert!(!ctx.service.is_totp_enabled(user_id).await.expect("state"));
     }
 
+    #[cfg(feature = "axum")]
     fn handler_state(ctx: &DbTestContext) -> AuthHandlerState {
         handler_state_with_config(ctx, &ctx.config)
     }
 
     /// Login state whose TOTP and session services both run against `config`.
+    #[cfg(feature = "axum")]
     fn handler_state_with_config(ctx: &DbTestContext, config: &Arc<Config>) -> AuthHandlerState {
         // AuthServiceImpl validates the production Argon2 floor; the TOTP hash fixtures
         // use cheaper parameters because verification reads the PHC header.
@@ -2767,6 +2774,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn keyless_deployment_still_mints_a_challenge() {
         let Some(ctx) = setup_db_context().await else {
@@ -2855,6 +2863,7 @@ mod tests {
         assert_eq!(stored.as_array().expect("array").len(), 9);
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn login_gate_issues_a_challenge_without_a_session() {
         let Some(ctx) = setup_db_context().await else {
@@ -2888,6 +2897,7 @@ mod tests {
         assert_eq!(count_rows(&ctx.pool, "sessions", user_id).await, 0);
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn auth_router_without_totp_routes_refuses_a_two_factor_login() {
         use crate::handler::auth::routes_with_state;
@@ -2928,6 +2938,7 @@ mod tests {
         assert_eq!(count_rows(&ctx.pool, "sessions", user_id).await, 0);
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn activation_cannot_land_between_the_gate_read_and_the_session_commit() {
         let Some(ctx) = setup_db_context().await else {
@@ -3050,6 +3061,7 @@ mod tests {
         assert!(ctx.service.is_totp_enabled(new_user).await.expect("state"));
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn activation_after_an_absent_row_gate_leaves_the_session_live() {
         let Some(ctx) = setup_db_context().await else {
@@ -3088,6 +3100,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "axum")]
     #[tokio::test]
     async fn login_without_totp_keeps_the_session_body() {
         let Some(ctx) = setup_db_context().await else {

@@ -1,12 +1,8 @@
 //! CSRF protection via Double Submit Cookie pattern bound to the
 //! authenticated session's stored token.
 
-use axum::{
-    body::Body,
-    extract::State,
-    http::{Method, Request, Response},
-    middleware::Next,
-};
+#[cfg(all(test, feature = "axum", feature = "postgres"))]
+use http::Method;
 use subtle::ConstantTimeEq;
 
 use crate::{
@@ -19,15 +15,27 @@ use crate::{
     state::AppState,
 };
 
-/// Axum middleware enforcing session-bound Double Submit Cookie CSRF protection.
+#[cfg(feature = "axum")]
+pub use crate::adapter::axum::middleware::{csrf_middleware, maybe_attach_csrf_cookie};
+
+/// Outcome of framework-neutral CSRF evaluation.
+pub struct CsrfOutcome {
+    /// Bound session verified on mutating requests, to be attached as a request extension.
+    pub bound_session: Option<Session>,
+    /// Set-Cookie header value to repair a missing/stale CSRF cookie on safe methods.
+    pub repair_cookie: Option<http::HeaderValue>,
+}
+
+/// Framework-neutral session-bound Double Submit Cookie CSRF evaluation and
+/// safe-method cookie repair.
 ///
 /// A mutating request passes only when the `csrf_token` cookie and the
 /// `X-CSRF-Token` header both equal the authenticated session's stored
 /// CSRF token. The bound token comes from the `Session` request
 /// extension inserted by `require_auth`, or — on routes without it —
-/// from a lookup by the raw session cookie. Safe-method responses
-/// overwrite a missing or wrong CSRF cookie with the bound token; with
-/// no resolvable session they issue nothing.
+/// from a lookup by the raw session cookie. Safe-method evaluation
+/// fills [`CsrfOutcome::repair_cookie`] to overwrite a missing or wrong CSRF
+/// cookie with the bound token; with no resolvable session it leaves it unset.
 ///
 /// # Split-Host Architecture & Subdomain Scope
 /// By default, cookies are host-only. In split-host or multi-subdomain architectures (e.g.
@@ -48,50 +56,59 @@ use crate::{
 /// `/api/auth/oauth/apple/callback` bypass CSRF header checks because Apple Sign In delivers
 /// `form_post` callbacks cross-origin and authenticates them via signed OAuth state. All other
 /// OAuth callbacks and link/unlink routes remain subject to CSRF verification when cookies are present.
-pub async fn csrf_middleware(
-    State(state): State<AppState>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response<Body>, AppError> {
-    // 1. Bearer-only requests carry no ambient authority and are CSRF-safe.
-    // A request that ALSO presents a session cookie is cookie-authenticated
-    // (require_auth prefers the cookie) and must still pass the CSRF check.
+pub async fn evaluate_csrf(
+    state: &AppState,
+    method: &http::Method,
+    path: &str,
+    headers: &http::HeaderMap,
+    extension_session: Option<Session>,
+) -> Result<CsrfOutcome, AppError> {
     let has_session_cookie =
-        read_session_cookie(req.headers(), &state.config.session.cookie_name).is_some();
-    let has_csrf_cookie = read_session_cookie(req.headers(), "csrf_token").is_some();
-    let has_csrf_header = req.headers().contains_key("x-csrf-token");
+        read_session_cookie(headers, &state.config.session.cookie_name).is_some();
+    let has_csrf_cookie = read_session_cookie(headers, "csrf_token").is_some();
+    let has_csrf_header = headers.contains_key("x-csrf-token");
 
-    if has_bearer_token(req.headers()) && !has_session_cookie {
-        return Ok(next.run(req).await);
+    if has_bearer_token(headers) && !has_session_cookie {
+        return Ok(CsrfOutcome {
+            bound_session: None,
+            repair_cookie: None,
+        });
     }
 
-    // 2. Safe methods bypass verification; issuance repairs the cookie to
-    // the session-bound token when a session resolves, else issues nothing.
     if matches!(
-        req.method(),
-        &Method::GET | &Method::HEAD | &Method::OPTIONS | &Method::TRACE
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS | http::Method::TRACE
     ) {
-        return maybe_attach_csrf_cookie(req, next, &state).await;
+        let repair_cookie = compute_csrf_cookie_repair(headers, extension_session, state).await?;
+        return Ok(CsrfOutcome {
+            bound_session: None,
+            repair_cookie,
+        });
     }
 
-    // Cross-site Apple `form_post` callbacks are authenticated by signed state rather than a CSRF header.
-    if is_apple_oauth_callback_path(req.uri().path()) {
-        return Ok(next.run(req).await);
+    if is_apple_oauth_callback_path(path) {
+        return Ok(CsrfOutcome {
+            bound_session: None,
+            repair_cookie: None,
+        });
     }
 
-    // Requests presenting neither ambient cookies nor CSRF headers carry no ambient authority.
     if !has_session_cookie && !has_csrf_cookie && !has_csrf_header {
-        return Ok(next.run(req).await);
+        return Ok(CsrfOutcome {
+            bound_session: None,
+            repair_cookie: None,
+        });
     }
 
-    // 3. Classify the presented session before pair presence: an expired
-    // or missing session carries no authority and proceeds as anonymous,
-    // while an uninspectable lookup fails closed.
-    let extension_session = req.extensions().get::<Session>().cloned();
-    let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
+    let raw_session_id = read_session_cookie(headers, &state.config.session.cookie_name);
     let bound_session =
-        match resolve_bound_csrf_token(extension_session, raw_session_id, &state).await {
-            BoundCsrfToken::NoAuthority => return Ok(next.run(req).await),
+        match resolve_bound_csrf_token(extension_session, raw_session_id, state).await {
+            BoundCsrfToken::NoAuthority => {
+                return Ok(CsrfOutcome {
+                    bound_session: None,
+                    repair_cookie: None,
+                });
+            }
             BoundCsrfToken::Unavailable(error) => {
                 drop(error);
                 tracing::error!(event = "csrf_session_lookup_failed");
@@ -100,13 +117,8 @@ pub async fn csrf_middleware(
             BoundCsrfToken::Bound(session) => session,
         };
 
-    // 4. Mutating methods (POST, PUT, PATCH, DELETE) require cookie and
-    // header both equal to the session's stored token.
-    let csrf_cookie_val = read_session_cookie(req.headers(), "csrf_token");
-    let csrf_header_val = req
-        .headers()
-        .get("x-csrf-token")
-        .and_then(|v| v.to_str().ok());
+    let csrf_cookie_val = read_session_cookie(headers, "csrf_token");
+    let csrf_header_val = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
 
     let (Some(cookie_val), Some(header_val)) = (csrf_cookie_val, csrf_header_val) else {
         return Err(AppError::from_code(ErrorCode::CsrfTokenMissing));
@@ -146,10 +158,10 @@ pub async fn csrf_middleware(
         return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
     }
 
-    // Pair-valid only: the extension now proves bound authority, so handlers
-    // gated on cookie clearing can trust it (mirrors `require_auth`).
-    req.extensions_mut().insert(bound_session);
-    Ok(next.run(req).await)
+    Ok(CsrfOutcome {
+        bound_session: Some(bound_session),
+        repair_cookie: None,
+    })
 }
 
 /// Classification of the session authority behind a request's CSRF token.
@@ -204,15 +216,13 @@ fn is_apple_oauth_callback_path(path: &str) -> bool {
     )
 }
 
-/// Attach the session-bound CSRF cookie on safe methods when the
-/// presented cookie differs from the session's stored token.
-pub async fn maybe_attach_csrf_cookie(
-    req: Request<Body>,
-    next: Next,
+/// Compute the `Set-Cookie` header value to repair a missing/stale CSRF cookie on safe methods.
+pub async fn compute_csrf_cookie_repair(
+    headers: &http::HeaderMap,
+    extension_session: Option<Session>,
     state: &AppState,
-) -> Result<Response<Body>, AppError> {
-    let extension_session = req.extensions().get::<Session>().cloned();
-    let raw_session_id = read_session_cookie(req.headers(), &state.config.session.cookie_name);
+) -> Result<Option<http::HeaderValue>, AppError> {
+    let raw_session_id = read_session_cookie(headers, &state.config.session.cookie_name);
     let bound_token = match resolve_bound_csrf_token(extension_session, raw_session_id, state).await
     {
         BoundCsrfToken::Bound(session) => session.csrf_token,
@@ -224,31 +234,32 @@ pub async fn maybe_attach_csrf_cookie(
         }
     };
 
-    let presented = read_session_cookie(req.headers(), "csrf_token");
-    let mut response = next.run(req).await;
+    let Some(bound_token) = bound_token else {
+        return Ok(None);
+    };
 
-    if let Some(bound_token) = bound_token {
-        let bound_trim = bound_token.trim();
-        let matches_bound = presented.as_deref().is_some_and(|value| {
-            let value_trim = value.trim();
-            value_trim.len() == bound_trim.len()
-                && bool::from(value_trim.as_bytes().ct_eq(bound_trim.as_bytes()))
-        });
+    let presented = read_session_cookie(headers, "csrf_token");
+    let bound_trim = bound_token.trim();
+    let matches_bound = presented.as_deref().is_some_and(|value| {
+        let value_trim = value.trim();
+        value_trim.len() == bound_trim.len()
+            && bool::from(value_trim.as_bytes().ct_eq(bound_trim.as_bytes()))
+    });
 
-        if !matches_bound {
-            match set_csrf_cookie(&state.config, bound_trim) {
-                Ok(cookie_hv) => {
-                    response.headers_mut().append("set-cookie", cookie_hv);
-                }
-                Err(e) => tracing::error!(event = "csrf_cookie_build_failed", error = %e),
-            }
-        }
+    if matches_bound {
+        return Ok(None);
     }
 
-    Ok(response)
+    match set_csrf_cookie(&state.config, bound_trim) {
+        Ok(cookie_hv) => Ok(Some(cookie_hv)),
+        Err(e) => {
+            tracing::error!(event = "csrf_cookie_build_failed", error = %e);
+            Ok(None)
+        }
+    }
 }
 
-#[cfg(all(test, feature = "postgres"))]
+#[cfg(all(test, feature = "axum", feature = "postgres"))]
 mod tests {
     use super::*;
     use axum::{
@@ -256,6 +267,10 @@ mod tests {
         body::to_bytes,
         middleware::from_fn_with_state,
         routing::{get, post},
+    };
+    use axum::{
+        body::Body,
+        http::{Request, Response},
     };
     #[cfg(feature = "postgres")]
     use sqlx::postgres::PgPoolOptions;
@@ -434,17 +449,24 @@ mod tests {
     #[cfg(feature = "postgres")]
     async fn bearer_token_bypasses_csrf_on_post() {
         let state = test_app_state();
-        let app = test_router(state);
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
 
+        // Self-consistent pair that is not the bound token: the request
+        // reaches the handler only because the bearer bypass skips the
+        // bound-token comparison.
         let req = Request::builder()
             .method(Method::POST)
             .uri("/test")
             .header("authorization", "Bearer some_jwt_or_token")
+            .header("cookie", format!("csrf_token={PLANTED_CSRF_TOKEN}"))
+            .header("x-csrf-token", PLANTED_CSRF_TOKEN)
             .body(Body::empty())
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"post_ok");
     }
 
     #[tokio::test]
@@ -1112,5 +1134,11 @@ mod tests {
             .bind(user_id)
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn csrf_middleware_paths_resolve() {
+        let _ = crate::middleware::csrf::csrf_middleware;
+        let _ = crate::middleware::csrf::maybe_attach_csrf_cookie;
     }
 }

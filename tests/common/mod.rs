@@ -1,19 +1,32 @@
 #![allow(dead_code)]
 
 use std::future::Future;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 use std::sync::Arc;
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 use std::time::Duration;
 
-use axum::{
-    body::Body,
-    http::{HeaderMap, Method, Request, StatusCode, header},
-};
+#[cfg(feature = "axum")]
+use axum::body::Body;
+use http::{HeaderMap, header};
+#[cfg(feature = "axum")]
+use http::{Method, Request, StatusCode};
+use metal_auth::AppConfig;
+#[cfg(feature = "axum")]
+use metal_auth::ErrorCode;
 #[cfg(feature = "postgres")]
 use metal_auth::User;
-use metal_auth::{
-    AppConfig, AppState, Config, EmailDispatcher, ErrorCode,
-    email::test_utils::CapturingEmailSender,
-};
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+use metal_auth::{AppState, Config, EmailDispatcher, email::test_utils::CapturingEmailSender};
 #[cfg(feature = "postgres")]
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -236,6 +249,7 @@ pub async fn truncate_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 /// Structured test response envelope providing parsed JSON, status, raw body string, and headers.
 #[derive(Debug, Clone)]
+#[cfg(feature = "axum")]
 pub struct TestResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -243,6 +257,7 @@ pub struct TestResponse {
     pub body_str: String,
 }
 
+#[cfg(feature = "axum")]
 impl TestResponse {
     pub async fn from_response(resp: axum::response::Response) -> Self {
         let status = resp.status();
@@ -282,6 +297,10 @@ impl TestResponse {
 
 /// Shared test harness managing an in-memory Axum router, live PostgreSQL connection pool,
 /// capturing email sender, and synchronous dispatch helpers.
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 #[derive(Clone)]
 pub struct TestApp {
     pub router: axum::Router,
@@ -299,6 +318,10 @@ pub struct TestApp {
     pub mongo_guard: Option<Arc<MongoTestGuard>>,
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 fn unique_test_client_ip() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -306,6 +329,10 @@ fn unique_test_client_ip() -> String {
     format!("203.0.{}.{}", (n / 254) % 256 + 1, n % 254 + 1)
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 impl TestApp {
     /// Dispatches an arbitrary HTTP request against the test router.
     pub async fn dispatch(&self, req: Request<Body>) -> TestResponse {
@@ -405,6 +432,7 @@ impl TestApp {
 }
 
 /// Builds a JSON request with `application/json` Content-Type header.
+#[cfg(feature = "axum")]
 pub fn json_request(method: Method, uri: &str, body: serde_json::Value) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -417,6 +445,7 @@ pub fn json_request(method: Method, uri: &str, body: serde_json::Value) -> Reque
 }
 
 /// Builds a JSON request with additional headers.
+#[cfg(feature = "axum")]
 pub fn json_request_with_headers(
     method: Method,
     uri: &str,
@@ -438,6 +467,7 @@ pub fn json_request_with_headers(
 }
 
 /// Builds an empty-body request.
+#[cfg(feature = "axum")]
 pub fn empty_request(method: Method, uri: &str) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -447,6 +477,7 @@ pub fn empty_request(method: Method, uri: &str) -> Request<Body> {
 }
 
 /// Builds an empty-body request with additional headers.
+#[cfg(feature = "axum")]
 pub fn empty_request_with_headers(method: Method, uri: &str, headers: HeaderMap) -> Request<Body> {
     let mut builder = Request::builder().method(method).uri(uri);
     for (k, v) in &headers {
@@ -603,7 +634,7 @@ pub fn test_auth_config() -> AppConfig {
 }
 
 /// Initializes a live-DB test app with the Argon2 floor and blocking email dispatcher.
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 pub async fn setup_test_app() -> Option<TestApp> {
     setup_test_app_with(|_| {}).await
 }
@@ -612,12 +643,12 @@ pub async fn setup_test_app() -> Option<TestApp> {
 ///
 /// `AppState` owns its `Config`, so settings a test depends on — TOTP rate-limit budgets in
 /// particular — must be fixed before the state is built.
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 pub async fn setup_test_app_with(customize: impl FnOnce(&mut Config)) -> Option<TestApp> {
     setup_test_app_inner(customize).await
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(feature = "postgres", feature = "axum"))]
 async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<TestApp> {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
@@ -721,7 +752,7 @@ async fn setup_test_app_inner(customize: impl FnOnce(&mut Config)) -> Option<Tes
 /// Initializes a live MySQL test app with the Argon2 floor and capturing email sender.
 /// Panics if `MYSQL_DATABASE_URL` (or `MYSQL_URL`) is unset, not a `mysql://` URL, or the
 /// database cannot be reached or migrated.
-#[cfg(feature = "mysql")]
+#[cfg(all(feature = "mysql", feature = "axum"))]
 pub async fn setup_mysql_test_app() -> TestApp {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
@@ -918,7 +949,7 @@ impl MongoTestFixture {
 /// or the server cannot be reached.
 ///
 /// Each call uses an isolated database name to prevent race conditions.
-#[cfg(feature = "mongodb")]
+#[cfg(all(feature = "mongodb", feature = "axum"))]
 pub async fn setup_mongo_test_app() -> TestApp {
     if std::env::var("TEST_SKIP_DOTENV").is_err() {
         dotenvy::dotenv().ok();
@@ -1065,6 +1096,10 @@ pub fn extract_cookie_header_string(headers: &HeaderMap, name: &str) -> Option<S
 ///
 /// Protected TOTP routes sit behind CSRF middleware; omitting the header would test the CSRF
 /// layer instead of the handler.
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub fn session_request(
     app: &TestApp,
     method: Method,
@@ -1130,6 +1165,10 @@ pub fn invalid_totp_code(secret_base32: &str) -> String {
 }
 
 /// Signs up and verifies the email through the in-process mailer.
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn create_verified_user(app: &TestApp) -> (String, String) {
     let email = dynamic_email();
     let password = dynamic_password();
@@ -1164,6 +1203,10 @@ pub async fn create_verified_user(app: &TestApp) -> (String, String) {
     (email, password)
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn login(app: &TestApp, email: &str, password: &str) -> Session {
     let resp = app
         .post_json(
@@ -1185,6 +1228,10 @@ pub async fn login(app: &TestApp, email: &str, password: &str) -> Session {
 }
 
 /// Password login for a 2FA user: challenge token, no session cookie.
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn challenge(app: &TestApp, email: &str, password: &str) -> String {
     let resp = app
         .post_json(
@@ -1209,6 +1256,10 @@ pub async fn challenge(app: &TestApp, email: &str, password: &str) -> String {
         .to_string()
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn enroll(
     app: &TestApp,
     session: &Session,
@@ -1234,6 +1285,10 @@ pub async fn enroll(
     resp.json.clone()
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn confirm(app: &TestApp, session: &Session, secret: &str, ip: &str) -> TestResponse {
     // Confirm at the current step: it stays inside the ±1 window across a step boundary
     // and under clock skew, unlike the lower edge. Later assertions use the next step.
@@ -1242,6 +1297,10 @@ pub async fn confirm(app: &TestApp, session: &Session, secret: &str, ip: &str) -
     confirm_with_code(app, session, &code, ip).await
 }
 
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn confirm_with_code(
     app: &TestApp,
     session: &Session,
@@ -1263,6 +1322,10 @@ pub async fn confirm_with_code(
 ///
 /// Returns the pre-enablement session too: a password login for a 2FA user yields a
 /// challenge, not a cookie, so later protected calls must reuse this session.
+#[cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 pub async fn enabled_user(
     app: &TestApp,
     ip: &str,

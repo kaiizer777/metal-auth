@@ -1,13 +1,9 @@
 use std::num::ParseIntError;
 
-use axum::{
-    Json,
-    http::{
-        StatusCode,
-        header::{InvalidHeaderName, InvalidHeaderValue},
-        method::InvalidMethod,
-    },
-    response::{IntoResponse, Response},
+use http::{
+    StatusCode,
+    header::{HeaderName, HeaderValue, InvalidHeaderName, InvalidHeaderValue},
+    method::InvalidMethod,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +102,14 @@ pub enum ErrorCode {
 pub struct ErrorResponse {
     pub code: ErrorCode,
     pub message: String,
+}
+
+/// Framework-neutral HTTP error reply produced by [`AppError::into_http_reply`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpReply {
+    pub status: StatusCode,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: ErrorResponse,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -290,6 +294,9 @@ pub enum AppError {
     #[error("validation error: {0}")]
     ValidationError(String),
 
+    #[error("payload too large")]
+    PayloadTooLarge,
+
     #[error("invalid token")]
     InvalidToken,
 
@@ -320,6 +327,9 @@ pub enum AppError {
 
     #[error("rate limit exceeded")]
     RateLimitExceeded,
+
+    #[error("rate limit exceeded (retry after {0}s)")]
+    RateLimitExceededWithRetry(u64),
 
     // Phase 6 — OAuth / Social Login
     #[error("invalid oauth state")]
@@ -425,7 +435,7 @@ impl AppError {
             Self::PasswordTooLong => ErrorCode::PasswordTooLong,
             Self::PasswordTooCommon => ErrorCode::PasswordTooCommon,
             Self::InvalidEmail => ErrorCode::InvalidEmail,
-            Self::ValidationError(_) => ErrorCode::ValidationError,
+            Self::ValidationError(_) | Self::PayloadTooLarge => ErrorCode::ValidationError,
             Self::InvalidToken => ErrorCode::InvalidToken,
             Self::TokenExpired => ErrorCode::TokenExpired,
             // Phase 4
@@ -434,7 +444,9 @@ impl AppError {
             Self::SessionInvalid => ErrorCode::SessionInvalid,
             Self::CsrfTokenMissing => ErrorCode::CsrfTokenMissing,
             Self::CsrfTokenInvalid => ErrorCode::CsrfTokenInvalid,
-            Self::RateLimitExceeded => ErrorCode::RateLimitExceeded,
+            Self::RateLimitExceeded | Self::RateLimitExceededWithRetry(_) => {
+                ErrorCode::RateLimitExceeded
+            }
             // Phase 6
             Self::OAuthStateInvalid => ErrorCode::OAuthStateInvalid,
             Self::OAuthCodeInvalid => ErrorCode::OAuthCodeInvalid,
@@ -477,6 +489,7 @@ impl AppError {
             Self::DatabaseUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Config(_)
             | Self::Database(_)
             | Self::Migration(_)
@@ -506,6 +519,7 @@ impl AppError {
             Self::OAuthProviderError | Self::OAuthTokenExchangeFailed => StatusCode::BAD_GATEWAY,
             // 429
             Self::RateLimitExceeded
+            | Self::RateLimitExceededWithRetry(_)
             | Self::TotpRateLimitExceeded
             | Self::OAuthRateLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
             // 200 — sentinel, not a failure
@@ -573,6 +587,7 @@ impl AppError {
                 }
             }
             Self::InvalidToken => "Invalid or already used token".to_owned(),
+            Self::PayloadTooLarge => "Request body too large".to_owned(),
             Self::TokenExpired => "Token has expired".to_owned(),
             // Phase 4
             Self::SessionNotFound | Self::SessionExpired | Self::SessionInvalid => {
@@ -580,7 +595,9 @@ impl AppError {
             }
             Self::CsrfTokenMissing => "CSRF token is missing".to_owned(),
             Self::CsrfTokenInvalid => "CSRF token is invalid".to_owned(),
-            Self::RateLimitExceeded => "Too many requests, please try again later".to_owned(),
+            Self::RateLimitExceeded | Self::RateLimitExceededWithRetry(_) => {
+                "Too many requests, please try again later".to_owned()
+            }
             // Phase 6
             Self::OAuthStateInvalid => "invalid oauth state".to_owned(),
             Self::OAuthCodeInvalid => "oauth code is invalid".to_owned(),
@@ -710,9 +727,9 @@ pub(crate) fn truncate_for_log(input: &str) -> &str {
     }
 }
 
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        match &self {
+impl AppError {
+    fn log_error(&self) {
+        match self {
             Self::Config(err) => tracing::error!(error = %err, "configuration error"),
             Self::Database(err) => tracing::error!(error = %err, "internal database error"),
             Self::DatabaseUnavailable(err) => tracing::error!(error = %err, "database unavailable"),
@@ -736,6 +753,7 @@ impl IntoResponse for AppError {
             Self::ValidationError(msg) => {
                 tracing::debug!(msg = %truncate_for_log(msg), "validation error")
             }
+            Self::PayloadTooLarge => tracing::debug!("request body too large"),
             Self::InvalidToken => tracing::debug!("invalid or consumed token"),
             Self::TokenExpired => tracing::debug!("expired token presented"),
             // EmailAlreadyExists is internal-only — never reaches this handler in normal flow
@@ -747,7 +765,9 @@ impl IntoResponse for AppError {
             Self::CsrfTokenMissing | Self::CsrfTokenInvalid => {
                 tracing::debug!("csrf validation failure")
             }
-            Self::RateLimitExceeded => tracing::warn!("rate limit exceeded"),
+            Self::RateLimitExceeded | Self::RateLimitExceededWithRetry(_) => {
+                tracing::warn!("rate limit exceeded")
+            }
             // Phase 6
             Self::OAuthStateInvalid => tracing::warn!("oauth state validation failed"),
             Self::OAuthCodeInvalid => tracing::warn!("oauth code invalid"),
@@ -785,20 +805,24 @@ impl IntoResponse for AppError {
                 tracing::error!("transactions not supported on this database deployment")
             }
         }
+    }
+
+    /// Render this error into a framework-neutral HTTP reply, emitting structured logs.
+    #[must_use]
+    pub fn into_http_reply(self) -> HttpReply {
+        self.log_error();
 
         let retry_after = match &self {
+            Self::RateLimitExceededWithRetry(secs) => Some(*secs),
             Self::OAuthRateLimitExceeded { retry_after } => *retry_after,
             _ => None,
         };
         let status = self.status_code();
-        let payload = ErrorResponse::from(&self);
-        let mut resp = (status, Json(payload)).into_response();
+        let body = ErrorResponse::from(&self);
+        let mut headers = Vec::new();
 
         if let Some(secs) = retry_after {
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from(secs),
-            );
+            headers.push((http::header::RETRY_AFTER, HeaderValue::from(secs)));
         }
 
         // RFC 6750 §3.1: Bearer 401s must carry a WWW-Authenticate challenge.
@@ -806,15 +830,17 @@ impl IntoResponse for AppError {
             self,
             Self::SessionNotFound | Self::SessionExpired | Self::SessionInvalid
         ) {
-            resp.headers_mut().insert(
-                axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static(
-                    r#"Bearer realm="metal-auth", error="invalid_token""#,
-                ),
-            );
+            headers.push((
+                http::header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(r#"Bearer realm="metal-auth", error="invalid_token""#),
+            ));
         }
 
-        resp
+        HttpReply {
+            status,
+            headers,
+            body,
+        }
     }
 }
 
@@ -857,6 +883,8 @@ pub type AppResult<T> = Result<T, AppError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "axum")]
+    use axum::response::IntoResponse;
 
     #[test]
     fn test_error_code_serialization_and_deserialization() {
@@ -975,6 +1003,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "axum")]
     async fn test_app_error_status_codes_and_payloads() {
         let test_cases: Vec<(AppError, StatusCode, ErrorCode, &'static str)> = vec![
             (
@@ -1419,22 +1448,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn error_code_csrf_token_missing_maps_to_403() {
-        use axum::response::IntoResponse;
         let response = AppError::from_code(ErrorCode::CsrfTokenMissing).into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn error_code_rate_limit_exceeded_maps_to_429() {
-        use axum::response::IntoResponse;
         let response = AppError::from_code(ErrorCode::RateLimitExceeded).into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn session_401_responses_include_www_authenticate_header() {
-        use axum::response::IntoResponse;
         let session_errors = [
             AppError::SessionNotFound,
             AppError::SessionExpired,
@@ -1596,6 +1625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "axum")]
     fn oauth_rate_limit_emits_retry_after_header_when_present() {
         let with_retry = AppError::OAuthRateLimitExceeded {
             retry_after: Some(42),

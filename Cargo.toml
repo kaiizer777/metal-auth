@@ -44,8 +44,12 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # async trait (dyn-compatible email hook)
 async-trait = "0.1"
 
+# HTTP core
+http = "1"
+bytes = "1"
+
 # web framework
-axum = "0.8"
+axum = { version = "0.8", optional = true }
 
 # DB
 sqlx = { version = "0.9", optional = true, default-features = false, features = [
@@ -61,7 +65,7 @@ mongodb = { version = "3", optional = true }
 bson = { version = "2", optional = true, features = ["chrono-0_4", "uuid-1"] }
 
 # middleware
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", optional = true, features = ["cors", "trace"] }
 
 # serialization
 serde = { version = "1", features = ["derive"] }
@@ -79,7 +83,8 @@ unicode-normalization = "0.1"
 tracing = "0.1"
 
 [features]
-default = ["postgres"]
+default = ["postgres", "axum"]
+axum = ["dep:axum", "dep:tower-http"]
 postgres = ["dep:sqlx", "sqlx/postgres"]
 mysql = ["dep:sqlx", "sqlx/mysql"]
 mongodb = ["dep:mongodb", "dep:bson"]
@@ -106,99 +111,114 @@ opt-level = 3
 [[test]]
 name = "auth_journey_tests"
 path = "tests/auth_journey_tests.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "issue39_rotate_reset_interleave"
 path = "tests/issue39_rotate_reset_interleave.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "login_reset_race_tests"
 path = "tests/login_reset_race_tests.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "middleware_test"
 path = "tests/middleware_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "missing_db_url_contract_test"
 path = "tests/missing_db_url_contract_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "oauth_e2e_test"
 path = "tests/oauth_e2e_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "oauth_integration_test"
 path = "tests/oauth_integration_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "oauth_security_test"
 path = "tests/oauth_security_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "oauth_service_test"
 path = "tests/oauth_service_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "outbox_worker_tests"
 path = "tests/outbox_worker_tests.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "password_reset_journey_tests"
 path = "tests/password_reset_journey_tests.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "security_edge_journey_tests"
 path = "tests/security_edge_journey_tests.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "security_tests"
 path = "tests/security_tests.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "session_integration"
 path = "tests/session_integration.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "totp_credential_binding_test"
 path = "tests/totp_credential_binding_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "totp_e2e_test"
 path = "tests/totp_e2e_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "totp_handler_test"
 path = "tests/totp_handler_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "totp_migration_test"
 path = "tests/totp_migration_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "totp_security_test"
 path = "tests/totp_security_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
 
 [[test]]
 name = "user_row_lock_strength_test"
 path = "tests/user_row_lock_strength_test.rs"
-required-features = ["postgres"]
+required-features = ["postgres", "axum"]
+
+[[test]]
+name = "mysql_e2e_test"
+path = "tests/mysql_e2e_test.rs"
+required-features = ["mysql", "axum"]
+
+[[test]]
+name = "mongo_e2e_test"
+path = "tests/mongo_e2e_test.rs"
+required-features = ["mongodb", "axum"]
+
+[[test]]
+name = "dotenv_isolation_test"
+path = "tests/dotenv_isolation_test.rs"
+required-features = ["postgres", "axum"]

@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::http::StatusCode;
 use chrono::Utc;
+use http::StatusCode;
 use metal_auth::{
     AppError, Config, ConfigError, EmailDispatcher, ErrorCode, PasswordResetEmailPayload,
     SharedEmailSender, VerificationEmailPayload,

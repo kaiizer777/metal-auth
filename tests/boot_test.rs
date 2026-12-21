@@ -1,3 +1,8 @@
+#![cfg(all(
+    feature = "axum",
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::str::FromStr;
 

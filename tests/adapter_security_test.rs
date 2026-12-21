@@ -470,3 +470,146 @@ mod mysql_security {
         let _ = store.users().delete_user(user.id).await;
     }
 }
+
+#[cfg(feature = "axum")]
+mod rendered_http_reply {
+    use axum::body::to_bytes;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
+    use metal_auth::handler::HttpReply;
+    use metal_auth::{AppError, ErrorCode, ErrorResponse};
+    use serde_json::json;
+
+    fn single_content_type(resp: &axum::response::Response) -> Option<&str> {
+        let mut values = resp.headers().get_all(header::CONTENT_TYPE).iter();
+        let first = values.next().and_then(|value| value.to_str().ok());
+        if values.next().is_some() {
+            return None;
+        }
+        first
+    }
+
+    #[tokio::test]
+    async fn rendered_json_reply_has_single_application_json_content_type() {
+        let reply = HttpReply::json(StatusCode::OK, &json!({"ok": true})).expect("json reply");
+        let resp = reply.into_response();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            single_content_type(&resp),
+            Some("application/json"),
+            "JSON reply must render exactly one Content-Type"
+        );
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(parsed, json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn rendered_reply_preserves_multiple_set_cookie_values() {
+        let reply = HttpReply::json(StatusCode::OK, &json!({"ok": true}))
+            .expect("json reply")
+            .with_header(
+                header::SET_COOKIE,
+                HeaderValue::from_static("session=abc; Path=/; HttpOnly"),
+            )
+            .with_header(
+                header::SET_COOKIE,
+                HeaderValue::from_static("csrf_token=def; Path=/; SameSite=Strict"),
+            );
+        let resp = reply.into_response();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookies: Vec<&str> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            cookies,
+            vec![
+                "session=abc; Path=/; HttpOnly",
+                "csrf_token=def; Path=/; SameSite=Strict",
+            ]
+        );
+        assert_eq!(
+            single_content_type(&resp),
+            Some("application/json"),
+            "multiple Set-Cookie values must not duplicate or drop Content-Type"
+        );
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body bytes");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(parsed, json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn rendered_empty_and_redirect_replies_have_no_spurious_content_type() {
+        let empty = HttpReply::empty(StatusCode::NO_CONTENT).into_response();
+        assert_eq!(empty.status(), StatusCode::NO_CONTENT);
+        assert!(
+            empty.headers().get(header::CONTENT_TYPE).is_none(),
+            "empty reply must not gain Content-Type"
+        );
+        let bytes = to_bytes(empty.into_body(), usize::MAX)
+            .await
+            .expect("empty body bytes");
+        assert!(bytes.is_empty());
+
+        let redirect = HttpReply::redirect(StatusCode::FOUND, HeaderValue::from_static("/next"))
+            .into_response();
+        assert_eq!(redirect.status(), StatusCode::FOUND);
+        let locations: Vec<&str> = redirect
+            .headers()
+            .get_all(header::LOCATION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(locations, vec!["/next"]);
+        assert!(
+            redirect.headers().get(header::CONTENT_TYPE).is_none(),
+            "redirect reply must not gain Content-Type"
+        );
+        let bytes = to_bytes(redirect.into_body(), usize::MAX)
+            .await
+            .expect("redirect body bytes");
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rendered_app_error_has_single_json_content_type_and_challenge() {
+        let resp = AppError::SessionNotFound.into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(single_content_type(&resp), Some("application/json"));
+        let mut challenges = resp.headers().get_all(header::WWW_AUTHENTICATE).iter();
+        assert_eq!(
+            challenges.next().and_then(|value| value.to_str().ok()),
+            Some(r#"Bearer realm="metal-auth", error="invalid_token""#)
+        );
+        assert!(challenges.next().is_none());
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("error body bytes");
+        let error: ErrorResponse = serde_json::from_slice(&bytes).expect("error envelope");
+        assert_eq!(error.code, ErrorCode::SessionNotFound);
+        assert_eq!(error.message, "Session is invalid or has expired");
+
+        let resp = AppError::Unauthenticated.into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(single_content_type(&resp), Some("application/json"));
+        assert!(
+            resp.headers().get(header::WWW_AUTHENTICATE).is_none(),
+            "non-session 401 must carry no Bearer challenge"
+        );
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("error body bytes");
+        let error: ErrorResponse = serde_json::from_slice(&bytes).expect("error envelope");
+        assert_eq!(error.code, ErrorCode::Unauthenticated);
+        assert_eq!(error.message, "Authentication required");
+    }
+}

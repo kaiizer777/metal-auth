@@ -3018,6 +3018,56 @@ mod oauth_op_tests {
     }
 
     #[tokio::test]
+    async fn oauth_op_offline_link_account_provider_before_body_error_shape() {
+        let state = offline_state(google_mock(), disabled_rate_limit());
+        let ctx = RequestContext::new(HeaderMap::new(), None);
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "not-a-provider".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .expect_err("unsupported provider must fail before body");
+
+        assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(error.error_code(), ErrorCode::OAuthProviderNotFound);
+        assert!(has_clear_state_cookie(&headers));
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::Invalid),
+        )
+        .await
+        .expect_err("invalid body must fail");
+
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.error_code(), ErrorCode::ValidationError);
+        assert_eq!(error.response_message(), "Invalid request body");
+        assert!(headers.is_empty());
+
+        let OpError { error, headers } = link_account_op(
+            &state,
+            auth_user_with_id(Uuid::new_v4()),
+            "google".to_string(),
+            &ctx,
+            Err(JsonBodyError::PayloadTooLarge),
+        )
+        .await
+        .expect_err("oversized body must fail");
+
+        assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.error_code(), ErrorCode::ValidationError);
+        assert_eq!(error.response_message(), "Request body too large");
+        assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
     async fn oauth_op_db_callback_login_redirect_multiple_set_cookie() {
         let _guard = DB_LOCK.lock().await;
         let Some(app) = setup_test_app().await else {

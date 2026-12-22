@@ -600,19 +600,33 @@ async fn test_mongo_users_lifecycle() {
         .expect("user exists");
     assert_eq!(updated.password_hash, new_hash);
 
-    // 6. Delete user
-    let deleted = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("delete user");
-    assert!(deleted);
-    let after_delete = store
-        .users()
-        .get_user_by_id(user.id)
-        .await
-        .expect("fetch deleted user");
-    assert!(after_delete.is_none());
+    // 6. Delete user: a standalone cascade requires the explicit opt-in.
+    if store.is_replica_set() || store.allow_non_transactional_standalone() {
+        let deleted = store
+            .users()
+            .delete_user(user.id)
+            .await
+            .expect("delete user");
+        assert!(deleted);
+        let after_delete = store
+            .users()
+            .get_user_by_id(user.id)
+            .await
+            .expect("fetch deleted user");
+        assert!(after_delete.is_none());
+    } else {
+        let rejected = store.users().delete_user(user.id).await;
+        assert!(matches!(rejected, Err(AppError::TransactionNotSupported)));
+        assert!(
+            store
+                .users()
+                .get_user_by_id(user.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the guard must leave the user intact"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2190,12 +2204,21 @@ async fn test_mongo_cascade_delete() {
         .expect("create 2fa token");
 
     // Perform cascade delete of the parent user (7-collection cascade)
-    let deleted = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("delete user cascades in mongodb");
-    assert!(deleted);
+    let deleted = store.users().delete_user(user.id).await;
+    if !store.is_replica_set() && !store.allow_non_transactional_standalone() {
+        assert!(matches!(deleted, Err(AppError::TransactionNotSupported)));
+        assert!(
+            store
+                .users()
+                .get_user_by_id(user.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the guard must leave the user intact"
+        );
+        return;
+    }
+    assert!(deleted.expect("delete user cascades in mongodb"));
 
     // Verify all 7 child entities were cascaded
     assert!(
@@ -2338,7 +2361,47 @@ async fn test_mongo_delete_user_non_existent() {
     };
     let random_id = Uuid::new_v4();
     let res = store.users().delete_user(random_id).await;
-    assert!(!res.unwrap());
+    if store.is_replica_set() || store.allow_non_transactional_standalone() {
+        assert!(!res.unwrap());
+    } else {
+        assert!(matches!(res, Err(AppError::TransactionNotSupported)));
+    }
+}
+
+#[tokio::test]
+async fn test_mongo_delete_user_standalone_without_opt_in_fails_closed() {
+    let Some(store) = get_test_mongo_store().await else {
+        eprintln!(
+            "skipping test_mongo_delete_user_standalone_without_opt_in_fails_closed: MONGO_URL not set"
+        );
+        return;
+    };
+    if store.is_replica_set() || store.allow_non_transactional_standalone() {
+        eprintln!(
+            "skipping test_mongo_delete_user_standalone_without_opt_in_fails_closed: \
+             needs standalone without MONGO_ALLOW_NON_TRANSACTIONAL_STANDALONE"
+        );
+        return;
+    }
+
+    let email = format!("guard_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "hash")
+        .await
+        .expect("create user");
+
+    let res = store.users().delete_user(user.id).await;
+    assert!(matches!(res, Err(AppError::TransactionNotSupported)));
+    assert!(
+        store
+            .users()
+            .get_user_by_id(user.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "a rejected cascade must not delete the user"
+    );
 }
 
 #[tokio::test]

@@ -14,7 +14,12 @@ use metal_auth::{
             OUTBOX_STATUS_SENT,
         },
         mongo::{
-            indexes::{EMAIL_OUTBOX_COLLECTION, ensure_indexes},
+            indexes::{
+                EMAIL_OUTBOX_COLLECTION, OAUTH_ACCOUNTS_COLLECTION,
+                PASSWORD_RESET_TOKENS_COLLECTION, SESSIONS_COLLECTION, TOTP_SECRETS_COLLECTION,
+                TOTP_USED_CODES_COLLECTION, TWO_FACTOR_TOKENS_COLLECTION, USERS_COLLECTION,
+                VERIFICATION_TOKENS_COLLECTION, ensure_indexes,
+            },
             models::{
                 EmailOutboxDoc, OAuthAccountDoc, PasswordResetTokenDoc, SessionDoc, TotpSecretDoc,
                 TotpUsedCodeDoc, TwoFactorTokenDoc, UserDoc, VerificationTokenDoc,
@@ -2130,6 +2135,14 @@ async fn test_mongo_oauth_accounts_indexes() {
     assert_ne!(user_id.options.as_ref().and_then(|o| o.unique), Some(true));
 }
 
+/// 32 fresh random bytes, so a rerun never collides with a previous run's rows.
+fn unique_hash() -> [u8; 32] {
+    let mut hash = [0u8; 32];
+    hash[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    hash[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    hash
+}
+
 #[tokio::test]
 async fn test_mongo_cascade_delete() {
     let Some(store) = get_test_mongo_store().await else {
@@ -2157,14 +2170,14 @@ async fn test_mongo_cascade_delete() {
         .await
         .expect("create session");
 
-    let v_hash = [111u8; 32];
+    let v_hash = unique_hash();
     store
         .tokens()
         .create_verification_token(user.id, &v_hash, Utc::now() + chrono::Duration::hours(1))
         .await
         .expect("create vtoken");
 
-    let r_hash = [112u8; 32];
+    let r_hash = unique_hash();
     store
         .tokens()
         .create_password_reset_token(user.id, &r_hash, Utc::now() + chrono::Duration::hours(1))
@@ -2184,14 +2197,14 @@ async fn test_mongo_cascade_delete() {
         .await
         .expect("upsert totp secret");
 
-    let used_hash = [113u8; 32];
+    let used_hash = unique_hash();
     store
         .totp()
         .record_used_code(user.id, &used_hash)
         .await
         .expect("record used code");
 
-    let c_hash = [114u8; 32];
+    let c_hash = unique_hash();
     store
         .totp()
         .create_two_factor_token(
@@ -2216,6 +2229,30 @@ async fn test_mongo_cascade_delete() {
                 .is_some(),
             "the guard must leave the user intact"
         );
+
+        // The guard refuses the cascade, so undo the seeding by hand: this
+        // branch must not leak rows into the shared test database on every run.
+        let (client, db_name) = test_mongo_client().await;
+        let db = client.database(&db_name);
+        let user_id = bson::Uuid::from(user.id);
+        for collection in [
+            SESSIONS_COLLECTION,
+            VERIFICATION_TOKENS_COLLECTION,
+            PASSWORD_RESET_TOKENS_COLLECTION,
+            OAUTH_ACCOUNTS_COLLECTION,
+            TOTP_SECRETS_COLLECTION,
+            TOTP_USED_CODES_COLLECTION,
+            TWO_FACTOR_TOKENS_COLLECTION,
+        ] {
+            db.collection::<bson::Document>(collection)
+                .delete_many(doc! { "user_id": user_id })
+                .await
+                .expect("clean up seeded child record");
+        }
+        db.collection::<bson::Document>(USERS_COLLECTION)
+            .delete_one(doc! { "_id": user_id })
+            .await
+            .expect("clean up seeded user");
         return;
     }
     assert!(deleted.expect("delete user cascades in mongodb"));

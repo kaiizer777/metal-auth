@@ -6,6 +6,9 @@ use crate::{
 };
 use http::{HeaderMap, HeaderValue};
 
+/// Name of the CSRF double-submit cookie. Reserved: no other cookie may use it.
+pub(crate) const CSRF_COOKIE_NAME: &str = "csrf_token";
+
 /// Trait abstracting access to session cookie configuration.
 ///
 /// Implemented for both [`Config`] and [`SessionConfig`], enabling cookie helpers
@@ -80,9 +83,12 @@ fn valid_token_chars(token: &str) -> bool {
 }
 
 /// Cookie names follow RFC 6265 `token`: letters, digits, and
-/// `!#$%&'*+-.^_`|~` only. Builders re-check defensively so an unvalidated
-/// `SessionConfig` can never produce a splittable `Set-Cookie`.
-fn valid_cookie_name(name: &str) -> bool {
+/// `!#$%&'*+-.^_`|~` only.
+///
+/// `SessionConfig::validate` and `OAuthConfig::validate` use this same
+/// predicate; builders re-check defensively so an unvalidated config can
+/// never produce a splittable `Set-Cookie`.
+pub(crate) fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -224,7 +230,7 @@ pub fn build_csrf_cookie(
         return Err(AppError::Internal);
     }
     let mut parts = vec![
-        format!("csrf_token={}", csrf_token),
+        format!("{CSRF_COOKIE_NAME}={}", csrf_token),
         format!("Path={}", sc.cookie_path()),
         // SameSite=Strict (stricter than session cookie — CSRF token warrants tighter policy).
         "SameSite=Strict".to_string(),
@@ -293,7 +299,7 @@ pub fn set_csrf_cookie(
 /// Returns `AppError::Internal` when the header value cannot be encoded.
 pub fn build_clear_csrf_cookie(sc: &impl SessionCookieSource) -> Result<HeaderValue, AppError> {
     let mut parts = vec![
-        "csrf_token=".to_string(),
+        format!("{CSRF_COOKIE_NAME}="),
         "Max-Age=0".to_string(),
         "Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_string(),
         format!("Path={}", sc.cookie_path()),
@@ -558,6 +564,16 @@ mod tests {
 
         let cookie2 = set_csrf_cookie(&cfg.session, "csrftoken456").expect("hex token encodes");
         assert_eq!(cookie, cookie2);
+    }
+
+    #[test]
+    fn csrf_builders_use_the_csrf_cookie_constant() {
+        let cfg = test_config();
+        let set = set_csrf_cookie(&cfg, "tok123").expect("hex token encodes");
+        let clear = clear_csrf_cookie(&cfg).expect("clear csrf cookie encodes");
+        let prefix = format!("{CSRF_COOKIE_NAME}=");
+        assert!(set.to_str().unwrap().starts_with(&prefix));
+        assert!(clear.to_str().unwrap().starts_with(&prefix));
     }
 
     #[test]

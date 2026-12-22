@@ -10,7 +10,7 @@ use crate::{
     error::{AppError, ErrorCode},
     session::{
         bearer::has_bearer_token,
-        cookie::{read_session_cookie, set_csrf_cookie},
+        cookie::{CSRF_COOKIE_NAME, read_session_cookie, set_csrf_cookie},
     },
     state::AppState,
 };
@@ -65,7 +65,7 @@ pub async fn evaluate_csrf(
 ) -> Result<CsrfOutcome, AppError> {
     let has_session_cookie =
         read_session_cookie(headers, &state.config.session.cookie_name).is_some();
-    let has_csrf_cookie = read_session_cookie(headers, "csrf_token").is_some();
+    let has_csrf_cookie = read_session_cookie(headers, CSRF_COOKIE_NAME).is_some();
     let has_csrf_header = headers.contains_key("x-csrf-token");
 
     if has_bearer_token(headers) && !has_session_cookie {
@@ -117,7 +117,7 @@ pub async fn evaluate_csrf(
             BoundCsrfToken::Bound(session) => session,
         };
 
-    let csrf_cookie_val = read_session_cookie(headers, "csrf_token");
+    let csrf_cookie_val = read_session_cookie(headers, CSRF_COOKIE_NAME);
     let csrf_header_val = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
 
     let (Some(cookie_val), Some(header_val)) = (csrf_cookie_val, csrf_header_val) else {
@@ -238,7 +238,7 @@ pub async fn compute_csrf_cookie_repair(
         return Ok(None);
     };
 
-    let presented = read_session_cookie(headers, "csrf_token");
+    let presented = read_session_cookie(headers, CSRF_COOKIE_NAME);
     let bound_trim = bound_token.trim();
     let matches_bound = presented.as_deref().is_some_and(|value| {
         let value_trim = value.trim();

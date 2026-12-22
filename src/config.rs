@@ -376,6 +376,12 @@ impl Config {
                 reason: "must not match the session cookie name",
             });
         }
+        if self.oauth.state_cookie_name == crate::session::cookie::CSRF_COOKIE_NAME {
+            return Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                reason: "must not match the CSRF cookie name",
+            });
+        }
         Ok(())
     }
 
@@ -1430,10 +1436,10 @@ impl SessionConfig {
                 reason: "must not be empty",
             });
         }
-        if !is_valid_cookie_ascii(&self.cookie_name) {
+        if !crate::session::cookie::valid_cookie_name(&self.cookie_name) {
             return Err(ConfigError::InvalidValue {
                 field: "cookie_name",
-                reason: "must contain only valid non-control ASCII characters without semicolons",
+                reason: "must be a valid cookie name (RFC 6265 token characters)",
             });
         }
         // Same name and path as the session cookie lets the challenge overwrite it.
@@ -1441,6 +1447,14 @@ impl SessionConfig {
             return Err(ConfigError::InvalidValue {
                 field: "cookie_name",
                 reason: "is reserved for the TOTP challenge cookie",
+            });
+        }
+        // The CSRF cookie is not HttpOnly and shares the session path: a
+        // colliding name lets it overwrite the session cookie.
+        if self.cookie_name == crate::session::cookie::CSRF_COOKIE_NAME {
+            return Err(ConfigError::InvalidValue {
+                field: "cookie_name",
+                reason: "is reserved for the CSRF cookie",
             });
         }
         if self.cookie_path.trim().is_empty() {
@@ -1741,34 +1755,6 @@ impl Default for OAuthConfig {
     }
 }
 
-// RFC 6265 cookie-name token characters; spaces/separators break Set-Cookie.
-fn is_valid_cookie_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            matches!(
-                b,
-                b'0'..=b'9'
-                    | b'A'..=b'Z'
-                    | b'a'..=b'z'
-                    | b'!'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-            )
-        })
-}
-
 // RFC 6265 path-value minus whitespace: browsers trim it, breaking lookup.
 fn is_valid_cookie_path(path: &str) -> bool {
     !path.is_empty() && path.bytes().all(|b| b >= 0x21 && b != 0x7f && b != b';')
@@ -1786,7 +1772,7 @@ impl OAuthConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !is_valid_cookie_name(&self.state_cookie_name) {
+        if !crate::session::cookie::valid_cookie_name(&self.state_cookie_name) {
             return Err(ConfigError::InvalidValue {
                 field: "oauth.state_cookie_name",
                 reason: "must be a valid cookie name (RFC 6265 token characters)",
@@ -3398,6 +3384,80 @@ mod tests {
             })
         ));
         assert!(SessionConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn session_cookie_name_must_be_rfc6265_token() {
+        for name in ["my sid", "sid=1", "a,b", "a/b"] {
+            let sc = SessionConfig {
+                cookie_name: name.into(),
+                ..SessionConfig::default()
+            };
+            assert!(
+                matches!(
+                    sc.validate(),
+                    Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        ..
+                    })
+                ),
+                "{name} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn session_cookie_name_must_not_collide_with_reserved_cookies() {
+        for reserved in [
+            TOTP_CHALLENGE_COOKIE,
+            crate::session::cookie::CSRF_COOKIE_NAME,
+        ] {
+            let sc = SessionConfig {
+                cookie_name: reserved.into(),
+                ..SessionConfig::default()
+            };
+            assert!(
+                matches!(
+                    sc.validate(),
+                    Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        ..
+                    })
+                ),
+                "{reserved} must be reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn session_cookie_name_accepts_valid_custom_and_default() {
+        // Exact reserved-name matches collide; prefixed variants do not.
+        for name in [
+            "sid",
+            "my_session",
+            "__Host-sid",
+            "__Host-csrf_token",
+            "a.b-c_d",
+        ] {
+            let sc = SessionConfig {
+                cookie_name: name.into(),
+                ..SessionConfig::default()
+            };
+            assert!(sc.validate().is_ok(), "{name} must be accepted");
+        }
+    }
+
+    #[test]
+    fn oauth_state_cookie_name_must_not_collide_with_csrf_cookie() {
+        let mut cfg = test_infra_config();
+        cfg.oauth.state_cookie_name = crate::session::cookie::CSRF_COOKIE_NAME.into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                ..
+            })
+        ));
     }
 
     #[test]

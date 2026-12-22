@@ -1345,12 +1345,13 @@ pub struct SessionConfig {
     pub cookie_path: String,
     #[serde(default = "default_cookie_same_site")]
     pub cookie_same_site: String,
-    /// Emit the `Secure` attribute on session, CSRF and TOTP-challenge cookies.
+    /// Emit the `Secure` attribute on session, CSRF, TOTP-challenge and OAuth
+    /// state cookies.
     ///
-    /// Disabling it sends bearer-equivalent session and CSRF tokens over
-    /// plaintext HTTP, where a network attacker can read or plant them. It is
-    /// meant only for local http development: `Config::validate` rejects
-    /// `false` when `BASE_URL` is https, and production must keep it `true`.
+    /// Disabling it sends these bearer-equivalent tokens over plaintext HTTP,
+    /// where a network attacker can read or plant them. It is meant only for
+    /// local http development: `Config::validate` rejects `false` when
+    /// `BASE_URL` is https, and production must keep it `true`.
     #[serde(default = "default_cookie_secure")]
     pub cookie_secure: bool,
     #[serde(default = "default_idle_timeout_secs")]
@@ -1518,8 +1519,9 @@ impl SessionConfig {
         if !self.cookie_secure {
             tracing::warn!(
                 event = "insecure_cookie_configured",
-                "cookie_secure is false: session and CSRF cookies are sent without \
-                 the Secure attribute; use this only for local http development"
+                "cookie_secure is false: session, CSRF, TOTP-challenge and OAuth \
+                 state cookies are sent without the Secure attribute; use this \
+                 only for local http development"
             );
         }
         let same_site_lower = self.cookie_same_site.trim().to_ascii_lowercase();

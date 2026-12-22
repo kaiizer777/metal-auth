@@ -623,7 +623,7 @@ async fn handle_callback_internal(
     let session_type = if wants_bearer { "bearer" } else { "cookie" };
 
     let cookie_header =
-        resolved_state_cookie_header(headers, &state.config.oauth.state_cookie_name);
+        resolved_state_cookie_header(headers, &state.oauth_service.state_mgr().cookie_name);
 
     // Resolve the presented session cookie once, before the exchange: the
     // exchange claims the state, so an ambiguity rejected afterwards could
@@ -837,7 +837,7 @@ pub async fn link_account_op(
         return Err(error);
     }
     let cookie_header =
-        resolved_state_cookie_header(&ctx.headers, &state.config.oauth.state_cookie_name);
+        resolved_state_cookie_header(&ctx.headers, &state.oauth_service.state_mgr().cookie_name);
     let account = state
         .oauth_service
         .link_account_identity(
@@ -1403,6 +1403,95 @@ mod tests {
             .await
             .expect_err("distinct duplicate state cookies must be rejected");
         assert!(matches!(error.error, AppError::OAuthStateInvalid));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn callback_reads_state_cookie_under_the_service_manager_name() {
+        use crate::oauth::{OAuthService, OAuthStateManager};
+        use std::collections::HashMap;
+
+        let mut state = state_without_providers();
+        let config_name = state.config.oauth.state_cookie_name.clone();
+        let manager_name = format!("{config_name}_injected");
+
+        // An embedder-injected service whose manager issues a different name
+        // than the app config: the handler must follow the service that
+        // validates the cookie, not the config.
+        let mut manager = OAuthStateManager::new(
+            &state.config.oauth,
+            state.config.session.cookie_secure,
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        );
+        manager.cookie_name = manager_name.clone();
+        let service = OAuthService::new_with_manager(
+            Arc::clone(&state.store),
+            HashMap::new(),
+            manager,
+            Arc::clone(&state.session_service),
+            Arc::clone(&state.totp_service),
+            Arc::new(state.config.clone()),
+        );
+        state = state.with_oauth_service(Arc::new(service));
+
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        assert!(
+            state_cookie.starts_with(&format!("{manager_name}=")),
+            "the injected manager must issue its own cookie name"
+        );
+        let state_value = state_cookie
+            .split_once('=')
+            .expect("cookie pair")
+            .1
+            .to_string();
+
+        let callback = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            async move {
+                handle_callback_internal(
+                    &state,
+                    &headers,
+                    None,
+                    CallbackParams {
+                        provider: "google",
+                        code: Some("code"),
+                        state: Some(&state_token),
+                        error: None,
+                        session_type: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // The config-named cookie is not what the service reads: fail closed
+        // without claiming the state.
+        let mut config_named = HeaderMap::new();
+        config_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{config_name}={state_value}"))
+                .expect("valid header value"),
+        );
+        let error = callback(config_named, state_token.clone())
+            .await
+            .expect_err("the config-named cookie must not satisfy the injected manager");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The manager-named cookie validates: the callback reaches the
+        // provider lookup instead of OAuthStateInvalid.
+        let mut manager_named = HeaderMap::new();
+        manager_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(manager_named, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "the service-named state cookie must validate: {:?}",
+            error.error
+        );
     }
 
     #[tokio::test]

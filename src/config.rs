@@ -3278,7 +3278,10 @@ mod tests {
 
     #[test]
     fn config_validate_rejects_samesite_none_without_secure() {
+        // http keeps the https+insecure rule out of the way, so only the
+        // SameSite=None rule can reject this config.
         let cfg = Config {
+            base_url: "http://localhost:3000".into(),
             session: SessionConfig {
                 cookie_same_site: "None".into(),
                 cookie_secure: false,
@@ -3286,7 +3289,13 @@ mod tests {
             },
             ..test_infra_config()
         };
-        assert!(cfg.validate().is_err());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                reason,
+            }) if reason.contains("SameSite=None requires cookie_secure=true")
+        ));
     }
 
     #[test]

@@ -2405,6 +2405,19 @@ async fn test_mongo_delete_user_standalone_without_opt_in_fails_closed() {
 }
 
 #[tokio::test]
+async fn test_mongo_delete_user_standalone_without_opt_in_fails_closed_without_db() {
+    // Lazy client, no MONGO_URL: the guard must reject before any I/O, so this
+    // pins the fail-closed branch on every topology, including CI replica sets.
+    let client = Client::with_uri_str("mongodb://127.0.0.1:27017")
+        .await
+        .expect("lazy client");
+    let store = MongoStore::new(client, "metal_auth_test", false, false);
+
+    let res = store.users().delete_user(Uuid::new_v4()).await;
+    assert!(matches!(res, Err(AppError::TransactionNotSupported)));
+}
+
+#[tokio::test]
 async fn test_mongo_tx_delete_user_rollback() {
     let Some(store) = get_test_mongo_store().await else {
         eprintln!("skipping test_mongo_tx_delete_user_rollback: MONGO_URL not set");

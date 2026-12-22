@@ -67,11 +67,14 @@ pub async fn evaluate_csrf(
     extension_session: Option<Session>,
 ) -> Result<CsrfOutcome, AppError> {
     let session_cookie = resolve_cookie(headers, &state.config.session.cookie_name);
-    let has_unique_session_cookie = matches!(session_cookie, CookieResolution::Unique(_));
     let has_csrf_cookie = read_session_cookie(headers, CSRF_COOKIE_NAME).is_some();
     let has_csrf_header = headers.contains_key("x-csrf-token");
 
-    if has_bearer_token(headers) && !has_unique_session_cookie {
+    // Bearer requests carry no CSRF pair, so they are exempt only when no
+    // session cookie is presented at all. An ambiguous cookie is not absent:
+    // exempting it would let a bearer header skip the double-submit check on
+    // a browser whose session cannot be identified.
+    if has_bearer_token(headers) && matches!(session_cookie, CookieResolution::Absent) {
         return Ok(CsrfOutcome {
             bound_session: None,
             repair_cookie: None,
@@ -1086,7 +1089,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_session_cookie_keeps_bearer_requests_anonymous() {
+    async fn ambiguous_session_cookie_rejects_bearer_requests_without_an_extension() {
+        // Fail-closed trade-off: a bearer client whose browser also carries
+        // conflicting session cookies is rejected on CSRF-mounted routes
+        // (bearer sessions have no CSRF token) until the conflicting cookie
+        // is removed. This mirrors a unique stale cookie, which already
+        // forced the pair path.
         let state = test_app_state();
         let cookie_name = state.config.session.cookie_name.clone();
         let app = test_router(state);
@@ -1102,7 +1110,11 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(
+            resp.headers().get("set-cookie").is_none(),
+            "a rejected request must not clear or repair cookies"
+        );
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
     }
 
     #[tokio::test]
@@ -1152,6 +1164,41 @@ mod tests {
                 "cookie",
                 format!("{ambiguous}; csrf_token={BOUND_CSRF_TOKEN}"),
             )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_session_cookie_with_bearer_and_bound_extension_still_verifies_the_pair() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+        let ambiguous = format!("{cookie_name}=first; {cookie_name}=second");
+
+        // No pair: the bound session demands one; the bearer header cannot
+        // exempt the request from the pair path.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header("cookie", &ambiguous)
+            .header("authorization", "Bearer opaque-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenMissing).await;
+
+        // Matching pair: the extension binds it despite the ambiguous raw cookie.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{ambiguous}; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("authorization", "Bearer opaque-token")
             .header("x-csrf-token", BOUND_CSRF_TOKEN)
             .body(Body::empty())
             .unwrap();

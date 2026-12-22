@@ -10,7 +10,10 @@ use crate::{
     error::{AppError, ErrorCode},
     session::{
         bearer::has_bearer_token,
-        cookie::{CSRF_COOKIE_NAME, read_session_cookie, set_csrf_cookie},
+        cookie::{
+            CSRF_COOKIE_NAME, CookieResolution, read_session_cookie, resolve_cookie,
+            set_csrf_cookie,
+        },
     },
     state::AppState,
 };
@@ -63,12 +66,12 @@ pub async fn evaluate_csrf(
     headers: &http::HeaderMap,
     extension_session: Option<Session>,
 ) -> Result<CsrfOutcome, AppError> {
-    let has_session_cookie =
-        read_session_cookie(headers, &state.config.session.cookie_name).is_some();
+    let session_cookie = resolve_cookie(headers, &state.config.session.cookie_name);
+    let has_unique_session_cookie = matches!(session_cookie, CookieResolution::Unique(_));
     let has_csrf_cookie = read_session_cookie(headers, CSRF_COOKIE_NAME).is_some();
     let has_csrf_header = headers.contains_key("x-csrf-token");
 
-    if has_bearer_token(headers) && !has_session_cookie {
+    if has_bearer_token(headers) && !has_unique_session_cookie {
         return Ok(CsrfOutcome {
             bound_session: None,
             repair_cookie: None,
@@ -93,14 +96,27 @@ pub async fn evaluate_csrf(
         });
     }
 
-    if !has_session_cookie && !has_csrf_cookie && !has_csrf_header {
+    // A conflicting session cookie is not "no session": with no already-bound
+    // session to fall back on, the CSRF pair cannot be verified, so reject
+    // instead of passing the request as anonymous.
+    if matches!(session_cookie, CookieResolution::Ambiguous) && extension_session.is_none() {
+        tracing::warn!(event = "csrf_session_cookie_ambiguous");
+        return Err(AppError::from_code(ErrorCode::CsrfTokenInvalid));
+    }
+
+    // Ambiguity is not absence: keep the request on the bound-pair path.
+    let session_presented = !matches!(session_cookie, CookieResolution::Absent);
+    if !session_presented && !has_csrf_cookie && !has_csrf_header {
         return Ok(CsrfOutcome {
             bound_session: None,
             repair_cookie: None,
         });
     }
 
-    let raw_session_id = read_session_cookie(headers, &state.config.session.cookie_name);
+    let raw_session_id = match session_cookie {
+        CookieResolution::Unique(raw) => Some(raw),
+        CookieResolution::Absent | CookieResolution::Ambiguous => None,
+    };
     let bound_session =
         match resolve_bound_csrf_token(extension_session, raw_session_id, state).await {
             BoundCsrfToken::NoAuthority => {
@@ -1011,6 +1027,161 @@ mod tests {
             let body = to_bytes(resp.into_body(), 1024).await.unwrap();
             let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(err.code, ErrorCode::InternalError, "method={method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_session_cookie_is_rejected_on_post_and_allowed_on_get() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = test_router(state);
+        let ambiguous = format!("{cookie_name}=first; {cookie_name}=second");
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header("cookie", &ambiguous)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+
+        // Safe methods stay exempt.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/test")
+            .header("cookie", &ambiguous)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_session_cookie_rejects_even_with_a_matching_csrf_pair() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = test_router(state);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!(
+                    "{cookie_name}=first; {cookie_name}=second; \
+                     csrf_token={BOUND_CSRF_TOKEN}"
+                ),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(
+            resp.headers().get("set-cookie").is_none(),
+            "a rejected request must not clear or repair cookies"
+        );
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenInvalid).await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_session_cookie_keeps_bearer_requests_anonymous() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = test_router(state);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{cookie_name}=first; {cookie_name}=second"),
+            )
+            .header("authorization", "Bearer opaque-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_session_cookie_on_the_apple_callback_stays_exempt() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = Router::new()
+            .route("/oauth/apple/callback", post(|| async { "apple_ok" }))
+            .layer(from_fn_with_state(state.clone(), csrf_middleware))
+            .with_state(state);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/apple/callback")
+            .header(
+                "cookie",
+                format!("{cookie_name}=first; {cookie_name}=second"),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_session_cookie_with_bound_extension_still_verifies_the_pair() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = bound_test_router(state, bound_session(Some(BOUND_CSRF_TOKEN)));
+        let ambiguous = format!("{cookie_name}=first; {cookie_name}=second");
+
+        // No pair: the bound session demands one; never silently anonymous.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header("cookie", &ambiguous)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_csrf_rejected(resp, ErrorCode::CsrfTokenMissing).await;
+
+        // Matching pair: the extension binds it despite the ambiguous raw cookie.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/test")
+            .header(
+                "cookie",
+                format!("{ambiguous}; csrf_token={BOUND_CSRF_TOKEN}"),
+            )
+            .header("x-csrf-token", BOUND_CSRF_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn identical_duplicate_session_cookie_is_not_ambiguous() {
+        let state = test_app_state();
+        let cookie_name = state.config.session.cookie_name.clone();
+        let app = test_router(state);
+
+        for cookie in [
+            format!("{cookie_name}=same"),
+            format!("{cookie_name}=same; {cookie_name}=same"),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/test")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap();
+            // Not the ambiguity rejection: it reaches the (unreachable) store
+            // lookup exactly like a single session cookie does.
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.code, ErrorCode::InternalError);
         }
     }
 

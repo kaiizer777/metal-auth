@@ -629,11 +629,21 @@ async fn handle_callback_internal(
     // exchange claims the state, so an ambiguity rejected afterwards could
     // never be retried. The lookup itself stays after the exchange, where a
     // failure still discards the minted session.
+    //
+    // The ambiguity rejection is the one callback error that keeps the state
+    // cookie: nothing was claimed, so the browser must be able to retry after
+    // dropping the conflicting session cookie. Every other error path still
+    // clears it through `oauth_error`.
     let presented_cookie = if wants_bearer {
         None
     } else {
-        presented_session_cookie(headers, &state.config.session.cookie_name)
-            .map_err(|error| oauth_error(state, provider, error))?
+        match presented_session_cookie(headers, &state.config.session.cookie_name) {
+            Ok(cookie) => cookie,
+            Err(AppError::OAuthStateInvalid) => {
+                return Err(OpError::from(AppError::OAuthStateInvalid));
+            }
+            Err(error) => return Err(oauth_error(state, provider, error)),
+        }
     };
 
     let result = state
@@ -1439,8 +1449,15 @@ mod tests {
             .await
             .expect_err("an ambiguous session cookie must be rejected");
         assert!(matches!(error.error, AppError::OAuthStateInvalid));
+        // Nothing was claimed, so the rejection must not expire the state
+        // cookie: a browser that removes the conflicting cookie can retry.
+        assert!(
+            header_values(&error.headers, header::SET_COOKIE).is_empty(),
+            "the pre-exchange rejection must preserve the state cookie"
+        );
 
-        // Rejected before the exchange: the very same state still validates.
+        // Rejected before the exchange: the very same state still validates,
+        // retried with the state cookie the rejection left untouched.
         let mut clean = HeaderMap::new();
         clean.append(
             header::COOKIE,
@@ -1452,6 +1469,40 @@ mod tests {
         assert!(
             matches!(error.error, AppError::OAuthProviderNotFound),
             "the rejected callback must not have claimed the state: {:?}",
+            error.error
+        );
+
+        // Bearer callbacks skip the presented-session precheck entirely.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut bearer = HeaderMap::new();
+        bearer.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        for value in ["first", "second"] {
+            bearer.append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{cookie_name}={value}"))
+                    .expect("valid header value"),
+            );
+        }
+        let error = handle_callback_internal(
+            &state,
+            &bearer,
+            None,
+            CallbackParams {
+                provider: "google",
+                code: Some("code"),
+                state: Some(&state_token),
+                error: None,
+                session_type: Some("bearer"),
+            },
+        )
+        .await
+        .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "bearer callbacks skip the presented-session precheck: {:?}",
             error.error
         );
 

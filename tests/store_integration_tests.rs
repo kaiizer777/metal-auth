@@ -90,26 +90,38 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
         .expect("user exists");
     assert_eq!(updated.password_hash, new_hash);
 
-    // 5. Delete user
-    let deleted = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("delete user");
-    assert!(deleted);
-    let after_delete = store
-        .users()
-        .get_user_by_id(user.id)
-        .await
-        .expect("fetch deleted user");
-    assert!(after_delete.is_none());
+    // 5. Delete user. Standalone Mongo without the explicit opt-in rejects
+    // the cascade; the guard must leave the user intact.
+    match store.users().delete_user(user.id).await {
+        Ok(deleted) => {
+            assert!(deleted);
+            let after_delete = store
+                .users()
+                .get_user_by_id(user.id)
+                .await
+                .expect("fetch deleted user");
+            assert!(after_delete.is_none());
 
-    let deleted_again = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("delete non-existent user");
-    assert!(!deleted_again);
+            let deleted_again = store
+                .users()
+                .delete_user(user.id)
+                .await
+                .expect("delete non-existent user");
+            assert!(!deleted_again);
+        }
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user.id)
+                    .await
+                    .expect("fetch user after rejected delete")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 }
 
 async fn assert_sessions_lifecycle(store: &dyn DatabaseStore) {
@@ -560,14 +572,25 @@ async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
         .expect("get after unlink");
     assert!(after_unlink.is_none());
 
-    // Cascade delete: 0 linked accounts
-    assert!(
-        store
-            .users()
-            .delete_user(zero_link_user.id)
-            .await
-            .expect("delete user with 0 linked accounts")
-    );
+    // Cascade delete: 0 linked accounts. Standalone Mongo without the explicit
+    // opt-in rejects the cascade; the guard must leave the user intact.
+    match store.users().delete_user(zero_link_user.id).await {
+        Ok(deleted) => assert!(deleted),
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(zero_link_user.id)
+                    .await
+                    .expect("fetch user after rejected cascade")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            let _ = store.users().delete_user(other_user.id).await;
+            return;
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 
     // Cascade delete: N linked accounts
     let p_uid_1 = format!("uid1_{}", Uuid::new_v4());

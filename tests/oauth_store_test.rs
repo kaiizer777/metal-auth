@@ -136,29 +136,51 @@ async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
         .await
         .expect("re-link before user deletion");
 
-    let deleted = store
-        .users()
-        .delete_user(user_one.id)
-        .await
-        .expect("delete user");
-    assert!(deleted);
+    // Standalone Mongo without the explicit opt-in rejects the cascade; the
+    // guard must leave the user and its linked account intact.
+    match store.users().delete_user(user_one.id).await {
+        Ok(deleted) => {
+            assert!(deleted);
 
-    assert!(
-        store
-            .oauth()
-            .get_account(provider_id, &provider_user_id)
-            .await
-            .expect("get after cascade delete")
-            .is_none()
-    );
-    assert!(
-        store
-            .oauth()
-            .list_accounts_for_user(user_one.id)
-            .await
-            .expect("list after cascade delete")
-            .is_empty()
-    );
+            assert!(
+                store
+                    .oauth()
+                    .get_account(provider_id, &provider_user_id)
+                    .await
+                    .expect("get after cascade delete")
+                    .is_none()
+            );
+            assert!(
+                store
+                    .oauth()
+                    .list_accounts_for_user(user_one.id)
+                    .await
+                    .expect("list after cascade delete")
+                    .is_empty()
+            );
+        }
+        Err(AppError::TransactionNotSupported) => {
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user_one.id)
+                    .await
+                    .expect("fetch user after rejected delete")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            assert!(
+                store
+                    .oauth()
+                    .get_account(provider_id, &provider_user_id)
+                    .await
+                    .expect("get account after rejected delete")
+                    .is_some(),
+                "the guard must not partially cascade the linked account"
+            );
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 
     let _ = store.users().delete_user(user_two.id).await;
 }

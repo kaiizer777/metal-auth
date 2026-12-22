@@ -336,20 +336,33 @@ async fn test_mongo_complete_auth_journey() {
     assert_eq!(active_sessions.len(), 0);
 
     // ── 7. Teardown / User Cascade Deletion ──────────────────────────────────
-    let deleted = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("teardown: delete user");
-    assert!(deleted);
-    assert!(
-        store
-            .users()
-            .get_user_by_id(user.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // Standalone Mongo without the explicit opt-in rejects the cascade; the
+    // guard must leave the user intact.
+    match store.users().delete_user(user.id).await {
+        Ok(deleted) => {
+            assert!(deleted);
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        Err(AppError::TransactionNotSupported) => {
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user.id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+        }
+        Err(e) => panic!("teardown: unexpected delete error: {e:?}"),
+    }
 
     // Drop isolated test database
     fixture.teardown().await;

@@ -1170,33 +1170,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_cookie_header_feeds_state_cookie_from_later_field() {
-        use crate::db::InMemorySharedStateStore;
-        use crate::oauth::OAuthStateManager;
+    #[cfg(feature = "postgres")]
+    async fn callback_reads_state_cookie_from_second_cookie_field() {
+        use crate::config::Config;
+        use crate::oauth::OAuthService;
+        use crate::session::SessionService;
+        use sqlx::PgPool;
+        use std::collections::HashMap;
         use std::sync::Arc;
 
-        let cfg = crate::config::OAuthConfig {
-            state_secret: "01234567890123456789012345678901".to_string(),
-            ..Default::default()
-        };
-        let mgr = OAuthStateManager::new(&cfg, false, Arc::new(InMemorySharedStateStore::new()));
-        let (state_token, set_cookie) = mgr
+        // Lazy pool: neither branch below reaches the database.
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let mut cfg = Config::default();
+        cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
+        let cfg = Arc::new(state.config.clone());
+        let session_service = Arc::new(SessionService::new(
+            Arc::clone(&state.store),
+            Arc::clone(&cfg),
+        ));
+        // No providers: reaching the provider lookup means state validation
+        // already passed, which is the only thing this test needs to prove.
+        state.oauth_service = Arc::new(OAuthService::with_providers(
+            Arc::clone(&state.store),
+            cfg,
+            session_service,
+            Arc::clone(&state.totp_service),
+            HashMap::new(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+
+        let (state_token, set_cookie) = state
+            .oauth_service
+            .state_mgr()
             .create_state("google", "verifier", None)
             .expect("create state");
+        let state_cookie = set_cookie
+            .split(';')
+            .next()
+            .expect("state cookie pair")
+            .to_string();
 
-        let mut headers = HeaderMap::new();
-        headers.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
-        headers.append(
-            header::COOKIE,
-            HeaderValue::from_str(&set_cookie).expect("state cookie is a valid header value"),
-        );
+        let callback = |headers: HeaderMap| {
+            let state = state.clone();
+            let state_token = state_token.clone();
+            async move {
+                handle_callback_internal(
+                    &state,
+                    &headers,
+                    None,
+                    CallbackParams {
+                        provider: "google",
+                        code: Some("code"),
+                        state: Some(&state_token),
+                        error: None,
+                        session_type: None,
+                    },
+                )
+                .await
+            }
+        };
 
-        let joined = joined_cookie_header(&headers).expect("cookie fields joined");
-        let payload = mgr
-            .validate(&joined, &state_token, "google")
+        // The state cookie is absent from the first field: it must not be seen.
+        let mut first_only = HeaderMap::new();
+        first_only.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        let error = callback(first_only)
             .await
-            .expect("state cookie in the second field must validate");
-        assert_eq!(payload.provider_id, "google");
+            .expect_err("state cookie is in a field the handler must not read alone");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The state cookie in a second Cookie field must be joined and validated.
+        let mut split = HeaderMap::new();
+        split.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        split.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(split)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "state from the second Cookie field must validate before the provider lookup: {:?}",
+            error.error
+        );
     }
 
     fn header_values(headers: &[(HeaderName, HeaderValue)], name: HeaderName) -> Vec<&str> {

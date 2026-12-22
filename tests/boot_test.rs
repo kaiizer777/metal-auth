@@ -85,6 +85,25 @@ async fn test_auth_facade_rejects_keyless_totp_config() {
 
 #[tokio::test]
 #[cfg(feature = "postgres")]
+async fn test_insecure_cookie_rejected_on_https_base_url() {
+    let mut cfg = test_config();
+    assert!(cfg.base_url.starts_with("https://"));
+    cfg.session.cookie_secure = false;
+
+    let pool = PgPool::connect_lazy(&cfg.database_url).expect("lazy pool creation");
+    let result = AppState::new(pool, cfg);
+    assert!(
+        matches!(
+            result,
+            Err(AppError::Config(ConfigError::InvalidValue { field, .. }))
+                if field == "cookie_secure"
+        ),
+        "an https BASE_URL with insecure cookies must not boot"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "postgres")]
 async fn test_keyed_config_serves_the_totp_verification_route() {
     let cfg = test_config();
 

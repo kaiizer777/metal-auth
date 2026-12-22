@@ -61,7 +61,6 @@ async fn setup_live_db() -> Option<(PgPool, AppState)> {
             absolute_lifetime_secs: 86400,
             cookie_path: "/".to_string(),
             cookie_same_site: "Lax".to_string(),
-            cookie_secure: false,
             cookie_domain: None,
             ..Default::default()
         },

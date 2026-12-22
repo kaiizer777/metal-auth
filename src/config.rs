@@ -364,6 +364,14 @@ impl Config {
             })?;
         }
         self.session.validate()?;
+        // Secure cookies are mandatory over TLS; plaintext http is the only
+        // case where dropping the attribute is a legitimate local-dev choice.
+        if !self.session.cookie_secure && uri.scheme_str() == Some("https") {
+            return Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                reason: "must be true when BASE_URL is https; insecure cookies are for local http development only",
+            });
+        }
         self.rate_limit.validate()?;
         self.oauth.validate()?;
         self.totp.validate()?;
@@ -1337,6 +1345,12 @@ pub struct SessionConfig {
     pub cookie_path: String,
     #[serde(default = "default_cookie_same_site")]
     pub cookie_same_site: String,
+    /// Emit the `Secure` attribute on session, CSRF and TOTP-challenge cookies.
+    ///
+    /// Disabling it sends bearer-equivalent session and CSRF tokens over
+    /// plaintext HTTP, where a network attacker can read or plant them. It is
+    /// meant only for local http development: `Config::validate` rejects
+    /// `false` when `BASE_URL` is https, and production must keep it `true`.
     #[serde(default = "default_cookie_secure")]
     pub cookie_secure: bool,
     #[serde(default = "default_idle_timeout_secs")]
@@ -1500,6 +1514,13 @@ impl SessionConfig {
                 field: "absolute_lifetime_secs",
                 reason: "must not exceed 2592000 seconds (30 days)",
             });
+        }
+        if !self.cookie_secure {
+            tracing::warn!(
+                event = "insecure_cookie_configured",
+                "cookie_secure is false: session and CSRF cookies are sent without \
+                 the Secure attribute; use this only for local http development"
+            );
         }
         let same_site_lower = self.cookie_same_site.trim().to_ascii_lowercase();
         if !matches!(same_site_lower.as_str(), "lax" | "strict" | "none") {
@@ -3222,6 +3243,37 @@ mod tests {
             ..test_infra_config()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn config_validate_rejects_insecure_cookie_on_https_base_url() {
+        let cfg = Config {
+            session: SessionConfig {
+                cookie_secure: false,
+                ..SessionConfig::default()
+            },
+            ..test_infra_config()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_validate_accepts_insecure_cookie_on_http_base_url() {
+        let cfg = Config {
+            base_url: "http://localhost:3000".into(),
+            session: SessionConfig {
+                cookie_secure: false,
+                ..SessionConfig::default()
+            },
+            ..test_infra_config()
+        };
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

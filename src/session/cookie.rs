@@ -80,9 +80,8 @@ fn valid_token_chars(token: &str) -> bool {
 }
 
 /// Cookie names follow RFC 6265 `token`: letters, digits, and
-/// `!#$%&'*+-.^_`|~` only. `Config::validate` enforces this too; builders
-/// re-check defensively so an unvalidated `SessionConfig` can never produce
-/// a splittable `Set-Cookie`.
+/// `!#$%&'*+-.^_`|~` only. Builders re-check defensively so an unvalidated
+/// `SessionConfig` can never produce a splittable `Set-Cookie`.
 fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
@@ -324,21 +323,69 @@ pub fn clear_csrf_cookie(sc: &impl SessionCookieSource) -> Result<HeaderValue, A
     build_clear_csrf_cookie(sc)
 }
 
-/// Extract the session cookie value from the `Cookie` header.
-pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
-    let cookie_header = headers.get("cookie")?.to_str().ok()?;
-    for pair in cookie_header.split(';') {
-        let pair = pair.trim();
-        if let Some((k, v)) = pair.split_once('=')
-            && k.trim() == cookie_name
-        {
-            let value = v.trim().to_string();
-            if !value.is_empty() {
-                return Some(value);
+/// Every `Cookie` header field joined in order with `"; "`.
+///
+/// RFC 7540 §8.1.2.5 lets a client or proxy split one cookie jar across
+/// several `Cookie` fields; consumers must see their concatenation, not just
+/// the first field. A field that is not valid header text is skipped, never
+/// fatal.
+pub(crate) fn joined_cookie_header(headers: &HeaderMap) -> Option<String> {
+    let mut joined: Option<String> = None;
+    for field in headers.get_all(http::header::COOKIE) {
+        let Ok(field) = field.to_str() else {
+            continue;
+        };
+        match joined {
+            Some(ref mut buffer) => {
+                buffer.push_str("; ");
+                buffer.push_str(field);
             }
+            None => joined = Some(field.to_owned()),
         }
     }
-    None
+    joined
+}
+
+/// Resolve one cookie name from a joined `Cookie` header, fail closed on
+/// ambiguity.
+///
+/// Empty values are ignored. One distinct non-empty value resolves to it;
+/// two or more distinct non-empty values resolve to `None` so a planted
+/// duplicate can never shadow the real cookie. The warning names the cookie
+/// only, never a value.
+fn resolve_cookie_value(joined: &str, name: &str) -> Option<String> {
+    let mut resolved: Option<&str> = None;
+    let mut ambiguous = false;
+    for pair in joined.split(';') {
+        let Some((key, value)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() != name {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match resolved {
+            None => resolved = Some(value),
+            Some(previous) if previous == value => {}
+            Some(_) => ambiguous = true,
+        }
+    }
+    if ambiguous {
+        tracing::warn!(event = "duplicate_cookie_rejected", cookie = %name);
+        return None;
+    }
+    resolved.map(str::to_string)
+}
+
+/// Extract a cookie value from every `Cookie` header field.
+///
+/// Fields are joined in order, then resolved under the fail-closed duplicate
+/// contract of [`resolve_cookie_value`].
+pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    resolve_cookie_value(&joined_cookie_header(headers)?, cookie_name)
 }
 
 #[cfg(test)]
@@ -580,13 +627,86 @@ mod tests {
         );
     }
 
+    fn append_cookie(headers: &mut HeaderMap, field: &'static str) {
+        headers.append(http::header::COOKIE, HeaderValue::from_static(field));
+    }
+
     #[test]
-    fn first_duplicate_cookie_wins() {
+    fn joins_cookie_fields_in_order() {
         let mut headers = HeaderMap::new();
-        headers.insert("cookie", HeaderValue::from_static("sid=first; sid=second"));
+        assert_eq!(joined_cookie_header(&headers), None);
+
+        append_cookie(&mut headers, "a=1");
+        append_cookie(&mut headers, "b=2; c=3");
+        assert_eq!(
+            joined_cookie_header(&headers).as_deref(),
+            Some("a=1; b=2; c=3")
+        );
+    }
+
+    #[test]
+    fn reads_cookie_from_later_header_field() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "theme=dark");
+        append_cookie(&mut headers, "sid=from_second");
         assert_eq!(
             read_session_cookie(&headers, "sid"),
-            Some("first".to_string())
+            Some("from_second".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_identical_values_resolve() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=same; theme=dark");
+        append_cookie(&mut headers, "sid=same");
+        assert_eq!(
+            read_session_cookie(&headers, "sid"),
+            Some("same".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_distinct_values_fail_closed_within_one_field() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_static("sid=first; sid=second"));
+        assert_eq!(read_session_cookie(&headers, "sid"), None);
+    }
+
+    #[test]
+    fn duplicate_distinct_values_fail_closed_across_fields() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=first");
+        append_cookie(&mut headers, "sid=second");
+        assert_eq!(read_session_cookie(&headers, "sid"), None);
+    }
+
+    #[test]
+    fn empty_values_never_shadow_a_real_one() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=; sid=real");
+        append_cookie(&mut headers, "sid=");
+        assert_eq!(
+            read_session_cookie(&headers, "sid"),
+            Some("real".to_string())
+        );
+
+        let mut only_empty = HeaderMap::new();
+        append_cookie(&mut only_empty, "sid=; sid=");
+        assert_eq!(read_session_cookie(&only_empty, "sid"), None);
+    }
+
+    #[test]
+    fn skips_non_utf8_cookie_field() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"sid=\x80\x81").expect("obs-text is a valid header value"),
+        );
+        append_cookie(&mut headers, "sid=good");
+        assert_eq!(
+            read_session_cookie(&headers, "sid"),
+            Some("good".to_string())
         );
     }
 }

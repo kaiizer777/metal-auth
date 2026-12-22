@@ -27,7 +27,9 @@ use crate::{
     middleware::AuthUser,
     oauth::{OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
-    session::cookie::{read_session_cookie, set_csrf_cookie, set_session_cookie},
+    session::cookie::{
+        joined_cookie_header, read_session_cookie, set_csrf_cookie, set_session_cookie,
+    },
     state::AppState,
 };
 
@@ -590,7 +592,7 @@ async fn handle_callback_internal(
     let wants_json = wants_oauth_json(headers, params.session_type);
     let session_type = if wants_bearer { "bearer" } else { "cookie" };
 
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let cookie_header = joined_cookie_header(headers);
 
     let result = state
         .oauth_service
@@ -598,7 +600,7 @@ async fn handle_callback_internal(
             provider,
             code,
             state_param,
-            cookie_header,
+            cookie_header.as_deref(),
             session_type,
             logged_ip,
             user_agent,
@@ -781,10 +783,7 @@ pub async fn link_account_op(
     if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "link").await {
         return Err(error);
     }
-    let cookie_header = ctx
-        .headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok());
+    let cookie_header = joined_cookie_header(&ctx.headers);
     let account = state
         .oauth_service
         .link_account_identity(
@@ -792,7 +791,7 @@ pub async fn link_account_op(
             &provider,
             &req.code,
             &req.state,
-            cookie_header,
+            cookie_header.as_deref(),
         )
         .await
         .map_err(|error| oauth_error(state, &provider, error))?;
@@ -1168,6 +1167,36 @@ mod tests {
         let mut bearer_headers = HeaderMap::new();
         bearer_headers.insert("x-auth-type", header::HeaderValue::from_static("bearer"));
         assert!(wants_oauth_json(&bearer_headers, None));
+    }
+
+    #[tokio::test]
+    async fn callback_cookie_header_feeds_state_cookie_from_later_field() {
+        use crate::db::InMemorySharedStateStore;
+        use crate::oauth::OAuthStateManager;
+        use std::sync::Arc;
+
+        let cfg = crate::config::OAuthConfig {
+            state_secret: "01234567890123456789012345678901".to_string(),
+            ..Default::default()
+        };
+        let mgr = OAuthStateManager::new(&cfg, false, Arc::new(InMemorySharedStateStore::new()));
+        let (state_token, set_cookie) = mgr
+            .create_state("google", "verifier", None)
+            .expect("create state");
+
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_str(&set_cookie).expect("state cookie is a valid header value"),
+        );
+
+        let joined = joined_cookie_header(&headers).expect("cookie fields joined");
+        let payload = mgr
+            .validate(&joined, &state_token, "google")
+            .await
+            .expect("state cookie in the second field must validate");
+        assert_eq!(payload.provider_id, "google");
     }
 
     fn header_values(headers: &[(HeaderName, HeaderValue)], name: HeaderName) -> Vec<&str> {

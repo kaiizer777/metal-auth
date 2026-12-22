@@ -269,6 +269,35 @@ async fn test_csrf_valid_match_passes_post() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// HTTP/2 clients and proxies may split one cookie jar across several
+/// `Cookie` fields; the CSRF pair must be read from their concatenation.
+#[tokio::test]
+async fn test_csrf_reads_cookies_from_second_header_field() {
+    let state = dummy_app_state();
+    let cookie_name = state.config.session.cookie_name.clone();
+    let app = bound_test_csrf_app(state);
+
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/mutate")
+        .header("x-csrf-token", BOUND_CSRF_TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    req.headers_mut().append(
+        header::COOKIE,
+        "theme=dark".parse().expect("valid cookie field"),
+    );
+    req.headers_mut().append(
+        header::COOKIE,
+        format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}")
+            .parse()
+            .expect("valid cookie field"),
+    );
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 // =========================================================================
 // Rate Limiter Unit and Integration Tests
 // =========================================================================

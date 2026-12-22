@@ -386,12 +386,21 @@ fn resolve_cookie_value(joined: &str, name: &str) -> Option<String> {
     resolved.map(str::to_string)
 }
 
-/// Extract a cookie value from every `Cookie` header field.
+/// Resolve one cookie by name from every `Cookie` header field.
+///
+/// Fields are joined in order, then resolved under the fail-closed duplicate
+/// contract of [`resolve_cookie_value`]. This is the single parsing authority
+/// for session, CSRF and OAuth state cookies alike.
+pub(crate) fn read_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    resolve_cookie_value(&joined_cookie_header(headers)?, cookie_name)
+}
+
+/// Extract a session cookie value from every `Cookie` header field.
 ///
 /// Fields are joined in order, then resolved under the fail-closed duplicate
 /// contract of [`resolve_cookie_value`].
 pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
-    resolve_cookie_value(&joined_cookie_header(headers)?, cookie_name)
+    read_cookie(headers, cookie_name)
 }
 
 #[cfg(test)]

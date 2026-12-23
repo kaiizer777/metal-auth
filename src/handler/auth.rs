@@ -1,4 +1,4 @@
-//! Auth endpoint handlers and framework-neutral operations for all 6 auth endpoints.
+//! Auth endpoint handlers and framework-neutral operations for the auth endpoints.
 //!
 //! All error responses use envelope `{"code":"...","message":"..."}`.
 //! All success responses use `{"message":"..."}` or domain fields.
@@ -24,7 +24,7 @@ use axum::{
 use crate::{
     auth::models::{
         LoginRequest, LoginResponse, MessageResponse, PasswordResetConfirmRequest,
-        PasswordResetRequest, SignupRequest, VerifyEmailRequest,
+        PasswordResetRequest, ResendVerificationRequest, SignupRequest, VerifyEmailRequest,
     },
     auth::service::{AuthServiceImpl, normalize_email},
     config::{Config, RateLimitConfig},
@@ -199,6 +199,10 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
             axum::routing::post(verify_email).fallback(method_not_allowed),
         )
         .route(
+            "/verify/resend",
+            axum::routing::post(resend_verification).fallback(method_not_allowed),
+        )
+        .route(
             "/password/reset-request",
             axum::routing::post(request_password_reset).fallback(method_not_allowed),
         )
@@ -250,6 +254,10 @@ pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError
         .route(
             "/verify",
             axum::routing::post(verify_email).fallback(method_not_allowed),
+        )
+        .route(
+            "/verify/resend",
+            axum::routing::post(resend_verification).fallback(method_not_allowed),
         )
         .route(
             "/password/reset-request",
@@ -796,6 +804,59 @@ pub async fn verify_email(
         }
     };
     op_response(verify_email_op(&state, &ctx, req).await)
+}
+
+/// Neutral resend operation: applies the resend budgets, then reissues the verification link.
+///
+/// Anti-enumeration: the response is identical whether or not the address is registered.
+pub async fn resend_verification_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: ResendVerificationRequest,
+) -> Result<HttpReply, OpError> {
+    req.validate()?;
+
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let normalized_email = normalize_email(&req.email);
+
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter
+        .check_verification_resend(&ip, &normalized_email)
+        .await
+    {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "verification_resend",
+        );
+        return Err(rate_limit_error(rejection).into());
+    }
+
+    state.service.resend_verification(&req.email).await?;
+    Ok(HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse::new(
+            "if an account with that email exists, a verification link has been sent",
+        ),
+    )?)
+}
+
+/// POST /auth/verify/resend
+///
+/// Reissues the email verification link for the given address.
+#[cfg(feature = "axum")]
+pub async fn resend_verification(
+    State(state): State<AuthHandlerState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    body: Result<Json<ResendVerificationRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_rejection_response(e),
+    };
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(resend_verification_op(&state, &ctx, req).await)
 }
 
 /// POST /auth/password/reset-request
@@ -1757,6 +1818,50 @@ mod tests {
         let resp = logout(State(state), None, HeaderMap::new(), PeerAddr(None)).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!resp.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn resend_verification_route_is_mounted_on_both_routers() {
+        use tower::ServiceExt;
+
+        let mut config = Config::default();
+        config.auth.require_email_verification = false;
+        config.totp.encryption_key = Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES));
+        let config = Arc::new(config);
+
+        let state = create_test_state();
+        let bare = routes(state.service.clone(), Arc::clone(&config)).expect("bare routes");
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let app_state = AppState::with_configs_and_dispatcher(
+            pool,
+            config.as_ref().clone(),
+            Some(Arc::new(EmailDispatcher::new_blocking(
+                None,
+                std::time::Duration::from_secs(10),
+            ))),
+        )
+        .expect("valid test AppState");
+        let hardened = routes_with_app_state(app_state).expect("hardened routes");
+
+        for (mount, router) in [("bare", bare), ("hardened", hardened)] {
+            let req = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/verify/resend")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{mount} mount must serve POST /verify/resend"
+            );
+            assert_eq!(
+                resp.headers().get(header::ALLOW).unwrap(),
+                "POST",
+                "{mount} mount"
+            );
+        }
     }
 
     #[tokio::test]

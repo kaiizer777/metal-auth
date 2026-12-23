@@ -1,15 +1,17 @@
 //! Core auth service business logic.
 //!
-//! All six operations: signup, login, logout, verify_email,
+//! All seven operations: signup, login, logout, verify_email, resend_verification,
 //! request_password_reset, reset_password.
 //!
 //! Security invariants enforced here (non-exhaustive):
 //! - `password.chars().count()` for all length checks (not `.len()`)
 //! - Argon2 dummy verify on login miss (anti-enumeration timing)
 //! - signup returns Ok(()) on duplicate email (anti-enumeration)
-//! - request_password_reset always queries DB; always returns Ok(())
+//! - request_password_reset and resend_verification always query the DB and always
+//!   return Ok(()) (anti-enumeration)
 //! - token tables are DELETE-on-consume within a transaction (no TOCTOU)
 //! - reset_password deletes ALL reset tokens and pending 2FA challenges for the user
+//! - reset_password marks the email verified: the reset link proves mailbox possession
 //! - email dispatch is detached from the response path (mailer latency is never observable)
 
 use std::sync::{
@@ -51,6 +53,7 @@ pub trait AuthService: Send + Sync {
     async fn login(&self, email: &str, password: &str) -> AppResult<Uuid>;
     async fn logout(&self, session_id: &str) -> AppResult<()>;
     async fn verify_email(&self, token: &str) -> AppResult<()>;
+    async fn resend_verification(&self, email: &str) -> AppResult<()>;
     async fn request_password_reset(&self, email: &str) -> AppResult<()>;
     async fn reset_password(&self, token: &str, new_password: &str) -> AppResult<()>;
 }
@@ -87,6 +90,10 @@ pub struct AuthServiceImpl {
     dummy_reset_count: AtomicUsize,
     // Test-only proof of dummy reset-work rollback completion; never in Debug/logs/responses.
     dummy_reset_completed_count: AtomicUsize,
+    // Test-only proof of dummy resend-work invocation; never in Debug/logs/responses.
+    dummy_resend_count: AtomicUsize,
+    // Test-only proof of dummy resend-work rollback completion; never in Debug/logs/responses.
+    dummy_resend_completed_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -126,6 +133,8 @@ impl AuthServiceImpl {
             dispatcher,
             dummy_reset_count: AtomicUsize::new(0),
             dummy_reset_completed_count: AtomicUsize::new(0),
+            dummy_resend_count: AtomicUsize::new(0),
+            dummy_resend_completed_count: AtomicUsize::new(0),
         })
     }
 
@@ -280,6 +289,49 @@ impl AuthServiceImpl {
 
         if let Err(err) = work {
             tracing::debug!(err = %err, "dummy reset work failed");
+        }
+    }
+
+    /// Best-effort dummy work for an unregistered resend request: mirrors the
+    /// registered transaction's lock-select, prior-token delete and outbox
+    /// insert against a fresh random user id, then rolls back. The token
+    /// INSERT cannot mirror (FK to a nonexistent user) — the one accepted
+    /// residual delta, same as [`Self::run_dummy_reset_work`]. Failures are
+    /// logged at debug and never change `Ok(())`.
+    async fn run_dummy_verification_resend_work(
+        &self,
+        normalized_email: &str,
+        dummy_user_id: Uuid,
+        payload_json: serde_json::Value,
+    ) {
+        self.dummy_resend_count.fetch_add(1, Ordering::SeqCst);
+
+        let work = async {
+            let mut tx = self.store.begin().await?;
+
+            tx.users().get_password_hash_locked(dummy_user_id).await?;
+
+            tx.tokens()
+                .delete_verification_tokens_for_user(dummy_user_id)
+                .await?;
+
+            tx.outbox()
+                .insert_outbox(
+                    normalized_email,
+                    crate::db::models::EMAIL_TYPE_VERIFICATION,
+                    payload_json,
+                )
+                .await?;
+
+            tx.rollback().await?;
+            self.dummy_resend_completed_count
+                .fetch_add(1, Ordering::SeqCst);
+            Ok::<(), AppError>(())
+        }
+        .await;
+
+        if let Err(err) = work {
+            tracing::debug!(err = %err, "dummy verification resend work failed");
         }
     }
 
@@ -441,6 +493,129 @@ impl AuthServiceImpl {
         .await
     }
 
+    // ─── Resend verification ─────────────────────────────────────────────────
+
+    /// Reissue the email verification link.
+    ///
+    /// Anti-enumeration: always queries the DB, always prepares the same token
+    /// and payload, and always returns `Ok(())`. Single-live-token: prior
+    /// verification tokens for the user are deleted in the same locked
+    /// transaction that inserts the fresh one. Unregistered requests run
+    /// rolled-back dummy work instead.
+    pub async fn resend_verification(&self, email: &str) -> AppResult<()> {
+        validate_email(email)?;
+        let normalized_email = normalize_email(email);
+
+        // Always run the same SELECT — round-trip cost is structurally identical.
+        let maybe_user = self
+            .store
+            .users()
+            .get_user_by_email(&normalized_email)
+            .await?;
+
+        // Shared preparation for both populations; unregistered artefacts discarded.
+        let payload_user_id = maybe_user
+            .as_ref()
+            .map(|user| user.id)
+            .unwrap_or_else(Uuid::new_v4);
+        let (raw_token, token_hash) = generate_token();
+        let ttl = self.config.verification_token_ttl_secs as i64;
+        let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+
+        let url = EmailDispatcher::build_verification_url(
+            self.dispatcher.base_url().unwrap_or(""),
+            &raw_token,
+        );
+        let payload = VerificationEmailPayload {
+            user_id: payload_user_id,
+            to: normalized_email.clone(),
+            token: raw_token,
+            url,
+            expires_at,
+        };
+        let payload_json = serde_json::to_value(&payload).map_err(|e| {
+            tracing::error!(err = %e, "failed to serialize verification payload");
+            AppError::Internal
+        })?;
+
+        if let Some(user) = maybe_user {
+            let user_id = user.id;
+            let store = self.store.clone();
+
+            // Tx section only (token/payload precomputed above stay outside):
+            // a conflict retry re-runs delete-then-insert, preserving the
+            // single-live-token policy.
+            crate::db::with_write_conflict_retry(|| {
+                let store = store.clone();
+                let normalized_email = normalized_email.clone();
+                let payload_json = payload_json.clone();
+                async move {
+                    let mut tx = store.begin().await?;
+
+                    // Serialize concurrent issuance for this user: the row lock orders
+                    // racing requests so the second DELETE observes the first INSERT.
+                    if tx
+                        .users()
+                        .get_password_hash_locked(user_id)
+                        .await?
+                        .is_none()
+                    {
+                        let _ = tx.rollback().await;
+                        return Ok(());
+                    }
+
+                    if let Err(e) = tx
+                        .tokens()
+                        .delete_verification_tokens_for_user(user_id)
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+
+                    let insert_res = tx
+                        .tokens()
+                        .create_verification_token(user_id, &token_hash, expires_at)
+                        .await;
+
+                    if let Err(e) = insert_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+
+                    let outbox_res = tx
+                        .outbox()
+                        .insert_outbox(
+                            &normalized_email,
+                            crate::db::models::EMAIL_TYPE_VERIFICATION,
+                            payload_json,
+                        )
+                        .await;
+
+                    if let Err(e) = outbox_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+
+                    tx.commit().await?;
+
+                    Ok(())
+                }
+            })
+            .await?;
+
+            self.dispatcher.on_outbox_committed().await;
+        } else {
+            self.run_dummy_verification_resend_work(
+                &normalized_email,
+                payload_user_id,
+                payload_json,
+            )
+            .await;
+        }
+
+        Ok(())
+    }
     // ─── Request password reset ───────────────────────────────────────────────
 
     /// Initiate a password reset flow.
@@ -627,6 +802,15 @@ impl AuthServiceImpl {
                     return Err(e);
                 }
 
+                // The reset link was delivered to the mailbox, so redeeming it proves
+                // possession: clear the verification requirement in the same locked
+                // transaction. This is the unblock for accounts whose verification
+                // link expired or was lost.
+                if let Err(e) = tx.users().set_email_verified(user_id, true).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
                 // Invalidate ALL remaining reset tokens for this user
                 if let Err(e) = tx.tokens().delete_user_password_reset_tokens(user_id).await {
                     let _ = tx.rollback().await;
@@ -668,6 +852,10 @@ impl AuthService for AuthServiceImpl {
 
     async fn verify_email(&self, token: &str) -> AppResult<()> {
         self.verify_email(token).await
+    }
+
+    async fn resend_verification(&self, email: &str) -> AppResult<()> {
+        self.resend_verification(email).await
     }
 
     async fn request_password_reset(&self, email: &str) -> AppResult<()> {
@@ -1459,6 +1647,51 @@ mod tests {
         // Now login succeeds
         let res = ctx.service.login(&email, password).await;
         assert_eq!(res.unwrap(), user_id);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn unregistered_resend_equalises_work_without_side_effects() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        let ghost_email = format!("ghost_{}@example.com", Uuid::new_v4());
+        let counter_before = ctx.service.dummy_resend_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_resend_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service.resend_verification(&ghost_email).await.unwrap();
+        assert_eq!(
+            ctx.service.dummy_resend_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "unregistered resend must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_resend_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "unregistered resend must complete the equalising work once"
+        );
+        assert_eq!(
+            ctx.sender.verification_calls.lock().unwrap().len(),
+            0,
+            "unregistered resend must send no mail"
+        );
+        let outbox_row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM email_outbox WHERE recipient = $1")
+                .bind(&ghost_email)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox_row.get::<i64, _>("cnt"),
+            0,
+            "dummy outbox row must be rolled back"
+        );
     }
 
     #[tokio::test]

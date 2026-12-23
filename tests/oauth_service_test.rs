@@ -33,6 +33,10 @@ impl MockOAuthProvider {
             fail_exchange: AtomicBool::new(false),
         }
     }
+
+    async fn set_user_info(&self, user_info: UserInfo) {
+        *self.user_info.write().await = user_info;
+    }
 }
 
 #[async_trait]
@@ -82,7 +86,13 @@ fn create_test_oauth_service(
     if let Some(gh) = github_mock {
         providers.insert("github".to_string(), gh as Arc<dyn OAuthProvider>);
     }
+    create_oauth_service_with_providers(app, providers)
+}
 
+fn create_oauth_service_with_providers(
+    app: &TestApp,
+    providers: HashMap<String, Arc<dyn OAuthProvider>>,
+) -> OAuthService {
     let mut cfg = app.state.config.clone();
     cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
     let cfg_arc = Arc::new(cfg);
@@ -409,6 +419,365 @@ async fn test_oauth_auto_provisions_new_verified_user() {
     assert_eq!(db_user.0, email);
     assert!(db_user.1);
     assert_eq!(db_user.2, "$unusable$oauth$");
+}
+
+fn facebook_mock(provider_user_id: String, email: Option<String>) -> Arc<MockOAuthProvider> {
+    Arc::new(MockOAuthProvider::new(
+        "facebook",
+        UserInfo {
+            provider_id: "facebook".to_string(),
+            provider_user_id,
+            email,
+            email_verified: false,
+            name: None,
+            avatar_url: None,
+        },
+    ))
+}
+
+fn facebook_service(app: &TestApp, mock: Arc<MockOAuthProvider>) -> OAuthService {
+    let mut providers: HashMap<String, Arc<dyn OAuthProvider>> = HashMap::new();
+    providers.insert("facebook".to_string(), mock as Arc<dyn OAuthProvider>);
+    create_oauth_service_with_providers(app, providers)
+}
+
+async fn run_oauth_callback(
+    svc: &OAuthService,
+    provider: &str,
+) -> Result<OAuthCallbackOutcome, AppError> {
+    let (auth_url, set_cookie) = svc
+        .get_authorization_url(provider, None)
+        .expect("get auth url");
+    let state_token = extract_state_from_url(&auth_url).to_string();
+    svc.handle_callback_extended(
+        provider,
+        "valid_code",
+        &state_token,
+        Some(&set_cookie),
+        "cookie",
+        None,
+        None,
+    )
+    .await
+}
+
+async fn insert_local_user(app: &TestApp, email: &str, verified: bool, hash: &str) -> Uuid {
+    let user_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, email_verified) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(email)
+    .bind(hash)
+    .bind(verified)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    user_id
+}
+
+#[tokio::test]
+async fn facebook_first_login_provisions_unverified_and_relogin_by_identity() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(app.pool()).await.expect("truncate");
+
+    let email = dynamic_email();
+    let sub = format!("fb-sub-{}", Uuid::new_v4().simple());
+    let mock = facebook_mock(sub.clone(), Some(email.clone()));
+    let svc = facebook_service(&app, Arc::clone(&mock));
+
+    let res = match run_oauth_callback(&svc, "facebook")
+        .await
+        .expect("first login")
+    {
+        OAuthCallbackOutcome::Login(r) => r,
+        other => panic!("expected login, got {other:?}"),
+    };
+    assert!(res.is_created);
+    assert!(res.is_linked);
+    assert!(!res.user.email_verified);
+    assert_eq!(res.user.password_hash, "$unusable$oauth$");
+
+    let db_user: (String, bool, String) =
+        sqlx::query_as("SELECT email, email_verified, password_hash FROM users WHERE id = $1")
+            .bind(res.user.id)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(db_user.0, email);
+    assert!(
+        !db_user.1,
+        "facebook-provisioned user must be unverified in DB"
+    );
+    assert_eq!(db_user.2, "$unusable$oauth$");
+
+    let link_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
+            .bind(res.user.id)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(link_count, 1);
+
+    // Case A: the identity is linked now, so even a changed email logs in
+    // as the same user without creating rows.
+    mock.set_user_info(UserInfo {
+        provider_id: "facebook".to_string(),
+        provider_user_id: sub,
+        email: Some(dynamic_email()),
+        email_verified: false,
+        name: None,
+        avatar_url: None,
+    })
+    .await;
+    let res2 = match run_oauth_callback(&svc, "facebook").await.expect("relogin") {
+        OAuthCallbackOutcome::Login(r) => r,
+        other => panic!("expected login, got {other:?}"),
+    };
+    assert_eq!(res2.user.id, res.user.id);
+    assert!(!res2.is_created);
+    assert!(!res2.is_linked);
+
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+    assert_eq!(user_count, 1);
+    let link_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts")
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+    assert_eq!(link_count, 1);
+}
+
+async fn assert_facebook_collision_rejected(verified_local: bool) {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(app.pool()).await.expect("truncate");
+
+    let victim_email = dynamic_email();
+    let victim_hash = "argon2id$victim-known-hash";
+    let victim_id = insert_local_user(&app, &victim_email, verified_local, victim_hash).await;
+
+    let mock = facebook_mock(
+        format!("fb-attacker-{}", Uuid::new_v4().simple()),
+        Some(victim_email.clone()),
+    );
+    let svc = facebook_service(&app, mock);
+
+    let res = run_oauth_callback(&svc, "facebook").await;
+    assert!(
+        matches!(res, Err(AppError::OAuthAccountLinkConflict)),
+        "collision must be a link conflict, got {res:?}"
+    );
+
+    // Victim row untouched; no link, no session, no new user.
+    let victim: (String, bool, String) =
+        sqlx::query_as("SELECT email, email_verified, password_hash FROM users WHERE id = $1")
+            .bind(victim_id)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(victim.0, victim_email);
+    assert_eq!(victim.1, verified_local);
+    assert_eq!(victim.2, victim_hash);
+
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM users), \
+                (SELECT COUNT(*) FROM oauth_accounts), \
+                (SELECT COUNT(*) FROM sessions WHERE user_id = $1)",
+    )
+    .bind(victim_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 0, 0));
+}
+
+#[tokio::test]
+async fn facebook_login_collision_with_verified_local_rejected() {
+    assert_facebook_collision_rejected(true).await;
+}
+
+#[tokio::test]
+async fn facebook_login_collision_with_unverified_local_rejected() {
+    assert_facebook_collision_rejected(false).await;
+}
+
+#[tokio::test]
+async fn facebook_missing_or_blank_email_rejected() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(app.pool()).await.expect("truncate");
+
+    let sub = format!("fb-noemail-{}", Uuid::new_v4().simple());
+    let mock = facebook_mock(sub.clone(), None);
+    let svc = facebook_service(&app, Arc::clone(&mock));
+
+    let res = run_oauth_callback(&svc, "facebook").await;
+    assert!(
+        matches!(res, Err(AppError::OAuthEmailRequired)),
+        "missing: {res:?}"
+    );
+
+    mock.set_user_info(UserInfo {
+        provider_id: "facebook".to_string(),
+        provider_user_id: sub,
+        email: Some("   ".to_string()),
+        email_verified: false,
+        name: None,
+        avatar_url: None,
+    })
+    .await;
+    let res = run_oauth_callback(&svc, "facebook").await;
+    assert!(
+        matches!(res, Err(AppError::OAuthEmailRequired)),
+        "blank: {res:?}"
+    );
+
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM oauth_accounts)",
+    )
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+}
+
+#[tokio::test]
+async fn facebook_authenticated_link_guards_and_allows_verified_local() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(app.pool()).await.expect("truncate");
+
+    let info = UserInfo {
+        provider_id: "facebook".to_string(),
+        provider_user_id: format!("fb-link-{}", Uuid::new_v4().simple()),
+        email: Some(dynamic_email()),
+        email_verified: false,
+        name: None,
+        avatar_url: None,
+    };
+    let mock = facebook_mock(info.provider_user_id.clone(), info.email.clone());
+    let svc = facebook_service(&app, mock);
+
+    // Unverified local caller cannot link, Facebook or not.
+    let unverified = insert_local_user(&app, &dynamic_email(), false, "argon2id$hash").await;
+    let res = svc
+        .link_identity_to_user(unverified, "facebook", &info)
+        .await;
+    assert!(
+        matches!(res, Err(AppError::OAuthAccountLinkConflict)),
+        "unverified: {res:?}"
+    );
+
+    // Verified local caller links their own Facebook identity; the
+    // provider email need not match the local email.
+    let local_email = dynamic_email();
+    let owner = insert_local_user(&app, &local_email, true, "argon2id$hash").await;
+    let account = svc
+        .link_identity_to_user(owner, "facebook", &info)
+        .await
+        .expect("verified local may link facebook");
+    assert_eq!(account.user_id, owner);
+    assert_eq!(account.provider_id, "facebook");
+
+    // The same identity cannot be claimed by another verified user.
+    let other = insert_local_user(&app, &dynamic_email(), true, "argon2id$hash").await;
+    let res = svc.link_identity_to_user(other, "facebook", &info).await;
+    assert!(
+        matches!(res, Err(AppError::OAuthAccountLinkConflict)),
+        "cross-owner: {res:?}"
+    );
+
+    let rows: (Uuid, String) =
+        sqlx::query_as("SELECT user_id, email FROM oauth_accounts WHERE provider_id = 'facebook'")
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows.0, owner);
+    assert_eq!(rows.1, info.email.clone().unwrap());
+
+    let owner_email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(owner)
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+    assert_eq!(owner_email, local_email);
+}
+
+#[tokio::test]
+async fn facebook_link_intent_callback_links_without_new_session() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(app.pool()).await.expect("truncate");
+
+    let local_email = dynamic_email();
+    let user_id = insert_local_user(&app, &local_email, true, "argon2id$hash").await;
+    let fb_email = dynamic_email();
+    let sub = format!("fb-linkintent-{}", Uuid::new_v4().simple());
+
+    let mock = facebook_mock(sub.clone(), Some(fb_email.clone()));
+    let svc = facebook_service(&app, mock);
+
+    let session_svc = SessionService::new(
+        Arc::clone(&app.state.store),
+        Arc::new(app.state.config.clone()),
+    );
+    let (session, _raw) = session_svc
+        .create_session(user_id, "cookie", None, None)
+        .await
+        .unwrap();
+    let (auth_url, set_cookie) = svc
+        .initiate_link_flow(
+            "facebook",
+            user_id,
+            Some("/settings".to_string()),
+            Some(session.token_hash.clone()),
+        )
+        .expect("initiate link flow");
+    let state_token = extract_state_from_url(&auth_url).to_string();
+
+    let outcome = svc
+        .handle_callback_extended(
+            "facebook",
+            "valid_code",
+            &state_token,
+            Some(&set_cookie),
+            "cookie",
+            None,
+            None,
+        )
+        .await
+        .expect("facebook link callback");
+    match outcome {
+        OAuthCallbackOutcome::Linked { user, account, .. } => {
+            assert_eq!(user.id, user_id);
+            assert_eq!(account.user_id, user_id);
+            assert_eq!(account.provider_user_id, sub);
+        }
+        other => panic!("expected Linked outcome, got {other:?}"),
+    }
+
+    let extra_sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1 AND token_hash != $2")
+            .bind(user_id)
+            .bind(&session.token_hash)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert_eq!(extra_sessions, 0, "link callback must not mint a session");
 }
 
 #[tokio::test]

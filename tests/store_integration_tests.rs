@@ -91,7 +91,21 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
     assert_eq!(updated.password_hash, new_hash);
 
     // 5. Delete user. Standalone Mongo without the explicit opt-in rejects
-    // the cascade; the guard must leave the user intact.
+    // the cascade; the guard must leave the user intact. A child row is seeded
+    // first so a regression that deletes children before hitting the guard is
+    // visible in both arms.
+    let session_token_hash = hex::encode(sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &session_token_hash,
+            "cookie",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create session for cascade guard");
     match store.users().delete_user(user.id).await {
         Ok(deleted) => {
             assert!(deleted);
@@ -101,6 +115,15 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
                 .await
                 .expect("fetch deleted user");
             assert!(after_delete.is_none());
+            assert!(
+                store
+                    .sessions()
+                    .get_session_by_token_hash(&session_token_hash)
+                    .await
+                    .expect("fetch session after cascade")
+                    .is_none(),
+                "the cascade must remove the seeded child row"
+            );
 
             let deleted_again = store
                 .users()
@@ -118,6 +141,15 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
                     .expect("fetch user after rejected delete")
                     .is_some(),
                 "the guard must leave the user intact"
+            );
+            assert!(
+                store
+                    .sessions()
+                    .get_session_by_token_hash(&session_token_hash)
+                    .await
+                    .expect("fetch session after rejected delete")
+                    .is_some(),
+                "the guard must leave child rows intact"
             );
         }
         Err(e) => panic!("unexpected delete error: {e:?}"),

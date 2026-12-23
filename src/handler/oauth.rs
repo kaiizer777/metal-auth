@@ -1698,6 +1698,97 @@ mod tests {
         assert!(matches!(error.error, AppError::OAuthStateInvalid));
     }
 
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn link_reads_state_cookie_under_the_service_manager_name() {
+        use crate::oauth::{OAuthService, OAuthStateManager};
+        use std::collections::HashMap;
+
+        let mut state = state_without_providers();
+        let config_name = state.config.oauth.state_cookie_name.clone();
+        let manager_name = format!("{config_name}_injected");
+
+        // An embedder-injected service whose manager issues a different name
+        // than the app config: the handler must follow the service that
+        // validates the cookie, not the config.
+        let mut manager = OAuthStateManager::new(
+            &state.config.oauth,
+            state.config.session.cookie_secure,
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        );
+        manager.cookie_name = manager_name.clone();
+        let service = OAuthService::new_with_manager(
+            Arc::clone(&state.store),
+            HashMap::new(),
+            manager,
+            Arc::clone(&state.session_service),
+            Arc::clone(&state.totp_service),
+            Arc::new(state.config.clone()),
+        );
+        state = state.with_oauth_service(Arc::new(service));
+
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        assert!(
+            state_cookie.starts_with(&format!("{manager_name}=")),
+            "the injected manager must issue its own cookie name"
+        );
+        let state_value = state_cookie
+            .split_once('=')
+            .expect("cookie pair")
+            .1
+            .to_string();
+
+        let link = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            let auth_user = AuthUser {
+                user_id: Uuid::new_v4(),
+                session_hash: String::new(),
+                session_type: "cookie".to_string(),
+            };
+            async move {
+                link_account_op(
+                    &state,
+                    auth_user,
+                    "google".to_string(),
+                    &RequestContext::new(headers, None),
+                    Ok(LinkRequest {
+                        code: "code".to_string(),
+                        state: state_token,
+                    }),
+                )
+                .await
+            }
+        };
+
+        // The config-named cookie is not what the service reads: fail closed.
+        let mut config_named = HeaderMap::new();
+        config_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{config_name}={state_value}"))
+                .expect("valid header value"),
+        );
+        let error = link(config_named, state_token.clone())
+            .await
+            .expect_err("the config-named cookie must not satisfy the injected manager");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The manager-named cookie validates: the link path reaches the
+        // provider lookup instead of OAuthStateInvalid.
+        let mut manager_named = HeaderMap::new();
+        manager_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = link(manager_named, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "the service-named state cookie must validate: {:?}",
+            error.error
+        );
+    }
+
     fn header_values(headers: &[(HeaderName, HeaderValue)], name: HeaderName) -> Vec<&str> {
         headers
             .iter()

@@ -631,6 +631,16 @@ async fn test_mongo_users_lifecycle() {
                 .is_some(),
             "the guard must leave the user intact"
         );
+
+        // The guard refuses the cascade, so undo the seeding by hand: this
+        // branch must not leak rows into the shared test database on every run.
+        let (client, db_name) = test_mongo_client().await;
+        client
+            .database(&db_name)
+            .collection::<bson::Document>(USERS_COLLECTION)
+            .delete_one(doc! { "_id": bson::Uuid::from(user.id) })
+            .await
+            .expect("clean up seeded user");
     }
 }
 
@@ -2439,6 +2449,16 @@ async fn test_mongo_delete_user_standalone_without_opt_in_fails_closed() {
             .is_some(),
         "a rejected cascade must not delete the user"
     );
+
+    // The guard refuses the cascade, so undo the seeding by hand: this branch
+    // must not leak the user into the shared test database on every run.
+    let (client, db_name) = test_mongo_client().await;
+    client
+        .database(&db_name)
+        .collection::<bson::Document>(USERS_COLLECTION)
+        .delete_one(doc! { "_id": bson::Uuid::from(user.id) })
+        .await
+        .expect("clean up seeded user");
 }
 
 #[tokio::test]

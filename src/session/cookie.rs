@@ -358,7 +358,7 @@ pub(crate) fn joined_cookie_header(headers: &HeaderMap) -> Option<String> {
 /// is deliberately distinct from `Absent`: a consumer that treats both as "no
 /// cookie" can become fail-open, so security-sensitive callers must match on
 /// `Ambiguous` explicitly instead of collapsing to `Option`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum CookieResolution {
     /// No non-empty value for the requested cookie name was presented.
     Absent,
@@ -371,6 +371,18 @@ pub enum CookieResolution {
     /// No value can be chosen safely. Fail closed by rejecting or ignoring the
     /// request; never treat this as "no cookie was presented".
     Ambiguous,
+}
+
+// Manual `Debug`: `Unique` carries a live cookie value, which must never
+// reach logs or traces.
+impl std::fmt::Debug for CookieResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::Unique(_) => f.write_str("Unique([redacted])"),
+            Self::Ambiguous => f.write_str("Ambiguous"),
+        }
+    }
 }
 
 /// Resolve one cookie name from a joined `Cookie` header.
@@ -411,8 +423,10 @@ fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
 ///
 /// Fields are joined in order with `"; "` (RFC 7540 §8.1.2.5 lets a client or
 /// proxy split one cookie jar across several `Cookie` fields), then parsed as
-/// one header. This is the single parsing authority for session, CSRF and
-/// OAuth state cookies alike.
+/// one header. This is the single parsing authority for session and CSRF
+/// cookies. The OAuth state cookie helper (`extract_state_cookie` in
+/// `src/oauth/state.rs`) still parses the header itself with first-match
+/// semantics.
 ///
 /// # Fail-closed duplicate contract
 ///
@@ -449,6 +463,7 @@ fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
 ///     CookieResolution::Ambiguous
 /// );
 /// ```
+#[must_use]
 pub fn resolve_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolution {
     let Some(joined) = joined_cookie_header(headers) else {
         return CookieResolution::Absent;
@@ -862,6 +877,16 @@ mod tests {
         append_cookie(&mut headers, "sid=first");
         append_cookie(&mut headers, "sid=second");
         assert_eq!(resolve_cookie(&headers, "sid"), CookieResolution::Ambiguous);
+    }
+
+    #[test]
+    fn debug_redacts_unique_cookie_value() {
+        let rendered = format!("{:?}", CookieResolution::Unique("secret-token".to_string()));
+        assert!(!rendered.contains("secret-token"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+
+        assert_eq!(format!("{:?}", CookieResolution::Absent), "Absent");
+        assert_eq!(format!("{:?}", CookieResolution::Ambiguous), "Ambiguous");
     }
 
     #[test]

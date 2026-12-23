@@ -2504,6 +2504,18 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn bare_verification_resend_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/verify/resend",
+            serde_json::json!({
+                "email": format!("bare_resend_{}@example.com", uuid::Uuid::new_v4()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn bare_password_reset_request_is_rate_limited() {
         assert_bare_route_is_rate_limited(
             "/password/reset-request",

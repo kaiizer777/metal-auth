@@ -1703,6 +1703,16 @@ async fn test_no_secrets_in_tracing_logs() {
     let resp3 = ctx.router.clone().oneshot(req3).await.unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
 
+    // 3b. Verification resend request (audit event, neutral response)
+    let req_resend = json_request_with_ip(
+        Method::POST,
+        "/auth/verify/resend",
+        "198.51.100.43",
+        json!({"email": test_email}),
+    );
+    let resp_resend = ctx.router.clone().oneshot(req_resend).await.unwrap();
+    assert_eq!(resp_resend.status(), StatusCode::OK);
+
     // 4. Password reset confirmation with raw reset token and new secret password
     let (raw_reset_token, stored_reset_hash) = generate_token();
     let expires_at = Utc::now() + Duration::hours(1);
@@ -1773,6 +1783,11 @@ async fn test_no_secrets_in_tracing_logs() {
         logs.lines().any(|l| l.contains("security_event")
             && (l.contains("password_reset_requested") || l.contains("password_reset_request"))),
         "Tracing logs must record structured password_reset_request event with target security_event: {logs}"
+    );
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("security_event") && l.contains("verification_resend_requested")),
+        "Tracing logs must record structured verification_resend_requested event with target security_event: {logs}"
     );
     assert!(
         logs.contains("signup"),

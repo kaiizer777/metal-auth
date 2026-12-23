@@ -604,6 +604,47 @@ async fn test_journey_resend_keeps_one_live_token() {
 }
 
 #[tokio::test]
+async fn test_journey_resend_verification_anti_enumeration() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let password = dynamic_password();
+
+    let signup_res = app
+        .post_json(
+            ENDPOINT_SIGNUP,
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    assert_eq!(signup_res.status(), StatusCode::OK);
+    let user_id = app.email_sender.verification_calls()[0].user_id;
+
+    // Registered and unregistered addresses must be indistinguishable.
+    let known_res = app
+        .post_json(ENDPOINT_RESEND, json!({ "email": email }))
+        .await;
+    let unknown_res = app
+        .post_json(ENDPOINT_RESEND, json!({ "email": dynamic_email() }))
+        .await;
+
+    assert_eq!(known_res.status(), StatusCode::OK);
+    assert_eq!(unknown_res.status(), StatusCode::OK);
+    assert_eq!(unknown_res.json(), known_res.json());
+    assert_eq!(
+        known_res.json()["message"],
+        "if an account with that email exists, a verification link has been sent"
+    );
+
+    let token_count = count_verification_tokens_for_user(app.pool(), user_id)
+        .await
+        .expect("fetch verification token count");
+    assert_eq!(token_count, 1, "one live token per account");
+}
+
+#[tokio::test]
 async fn test_journey_logout_roundtrip() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

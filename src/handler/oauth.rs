@@ -1227,6 +1227,7 @@ mod tests {
         // Lazy pool: the cookie-resolution tests never reach the database.
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
         let mut cfg = Config::default();
+        cfg.auth.require_email_verification = false;
         cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
         let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
         state.rate_limiter = Arc::new(
@@ -1932,6 +1933,7 @@ mod tests {
         use sqlx::PgPool;
 
         let mut cfg = Config::default();
+        cfg.auth.require_email_verification = false;
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -1963,6 +1965,7 @@ mod tests {
         use sqlx::PgPool;
 
         let mut cfg = Config::default();
+        cfg.auth.require_email_verification = false;
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -2021,6 +2024,7 @@ mod tests {
         use sqlx::PgPool;
 
         let mut cfg = Config::default();
+        cfg.auth.require_email_verification = false;
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -2065,6 +2069,7 @@ mod tests {
         use sqlx::PgPool;
 
         let mut cfg = Config::default();
+        cfg.auth.require_email_verification = false;
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
@@ -2119,9 +2124,18 @@ mod tests {
         use sqlx::PgPool;
 
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/postgres").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, crate::config::Config::default(), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(
+            pool,
+            crate::config::Config {
+                auth: crate::config::AppConfig {
+                    require_email_verification: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
         let user = AuthUser {
             user_id: Uuid::new_v4(),
             session_hash: String::new(),
@@ -2219,9 +2233,18 @@ mod tests {
         use sqlx::PgPool;
 
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/postgres").unwrap();
-        let state =
-            AppState::with_configs_and_dispatcher(pool, crate::config::Config::default(), None)
-                .unwrap();
+        let state = AppState::with_configs_and_dispatcher(
+            pool,
+            crate::config::Config {
+                auth: crate::config::AppConfig {
+                    require_email_verification: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
         let user = AuthUser {
             user_id: Uuid::new_v4(),
             session_hash: String::new(),
@@ -2320,6 +2343,7 @@ mod tests {
         use sqlx::PgPool;
 
         let mut cfg = Config::default();
+        cfg.auth.require_email_verification = false;
         cfg.rate_limit.enabled = true;
         cfg.rate_limit.max_attempts = 1;
         let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();

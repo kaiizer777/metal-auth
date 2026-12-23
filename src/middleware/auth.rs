@@ -59,6 +59,11 @@ mod tests {
     fn test_app_state() -> AppState {
         let cfg = Config {
             database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
+            auth: crate::config::AppConfig {
+                // No sender in this fixture.
+                require_email_verification: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let pool = PgPoolOptions::new()

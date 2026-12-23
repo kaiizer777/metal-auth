@@ -399,7 +399,11 @@ mod tests {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()
             },
-            auth: Default::default(),
+            auth: crate::config::AppConfig {
+                // These fixtures build state without an email sender.
+                require_email_verification: false,
+                ..Default::default()
+            },
             trust_proxy_hops: 0,
         }
     }

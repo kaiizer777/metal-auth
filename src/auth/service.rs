@@ -42,7 +42,7 @@ use crate::{
     },
     db::{DatabaseStore, models::is_unusable_password_hash},
     email::{EmailDispatcher, PasswordResetEmailPayload, VerificationEmailPayload},
-    error::{AppError, AppResult},
+    error::{AppError, AppResult, ConfigError},
 };
 
 #[allow(async_fn_in_trait)]
@@ -107,6 +107,16 @@ impl AuthServiceImpl {
         dispatcher: Arc<EmailDispatcher>,
     ) -> Result<Self, AppError> {
         config.validate().map_err(AppError::Config)?;
+        // Fail closed: verification required without a mailer strands every
+        // account at signup (the outbox never claims without a sender).
+        // Auto-disabling verification here would silently weaken the default.
+        if config.require_email_verification && dispatcher.sender().is_none() {
+            return Err(AppError::Config(ConfigError::InvalidValue {
+                field: "require_email_verification",
+                reason: "email verification is required but no email sender is configured; provide an EmailSender or explicitly disable require_email_verification",
+            }));
+        }
+        // After the guard so a doomed boot pays no Argon2 cost.
         let dummy_hash = generate_dummy_hash(&config)?;
         dispatcher.ensure_worker_started();
         Ok(Self {
@@ -687,6 +697,9 @@ mod tests {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
             argon2_p_cost: 1,
+            // No sender in this fixture: the verification requirement is
+            // what the construction guard rejects, and these tests need a service.
+            require_email_verification: false,
             ..Default::default()
         });
         // Worker-free: these tests never deliver, and a detached dispatcher would spawn the
@@ -714,6 +727,52 @@ mod tests {
         ));
         let res = AuthServiceImpl::new(store, invalid_config, dispatcher);
         assert!(matches!(res, Err(AppError::Config(_))));
+    }
+
+    /// The only rejected cell of the verification × sender matrix is
+    /// (required, absent): the secure default must fail loudly instead of
+    /// auto-disabling verification.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn construction_requires_a_sender_only_when_verification_is_on() {
+        let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let sender: crate::email::hook::SharedEmailSender = Arc::new(ArcCapturingSender::default());
+
+        for (verification, sender_on, builds) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let config = Arc::new(AppConfig {
+                argon2_m_cost: 19456,
+                argon2_t_cost: 2,
+                argon2_p_cost: 1,
+                require_email_verification: verification,
+                ..Default::default()
+            });
+            let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+                sender_on.then(|| Arc::clone(&sender)),
+                std::time::Duration::from_secs(10),
+            ));
+            let result = AuthServiceImpl::new(Arc::clone(&store), config, dispatcher);
+            assert_eq!(
+                result.is_ok(),
+                builds,
+                "verification={verification} sender={sender_on}"
+            );
+            if let Err(err) = result {
+                assert!(matches!(
+                    err,
+                    AppError::Config(ConfigError::InvalidValue {
+                        field: "require_email_verification",
+                        ..
+                    })
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1066,6 +1125,7 @@ mod tests {
                 argon2_m_cost: 19456,
                 argon2_t_cost: 2,
                 argon2_p_cost: 1,
+                require_email_verification: false,
                 ..Default::default()
             }),
             Arc::new(EmailDispatcher::new_blocking(

@@ -2740,6 +2740,8 @@ mod tests {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
             argon2_p_cost: 1,
+            // No sender in this fixture: TOTP tests never exercise mail.
+            require_email_verification: false,
             ..Default::default()
         });
         let store: Arc<dyn crate::db::DatabaseStore> =

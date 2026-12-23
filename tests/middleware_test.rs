@@ -23,6 +23,11 @@ use metal_auth::{
 fn dummy_app_state() -> AppState {
     let cfg = Config {
         database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture.
+            require_email_verification: false,
+            ..Default::default()
+        },
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
@@ -65,6 +70,11 @@ async fn setup_live_db() -> Option<(PgPool, AppState)> {
             ..Default::default()
         },
         rate_limit: RateLimitConfig::default(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture.
+            require_email_verification: false,
+            ..Default::default()
+        },
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()

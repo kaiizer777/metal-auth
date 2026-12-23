@@ -912,6 +912,8 @@ fn create_test_state_with_pool(pool: PgPool) -> AuthHandlerState {
         argon2_p_cost: 1,
         password_min_len: 8,
         password_max_len: 128,
+        // No sender in this fixture: handler tests assert HTTP shapes, not mail.
+        require_email_verification: false,
         ..Default::default()
     });
     // Blocking mode is worker-free. A detached dispatcher would spawn the production
@@ -1762,13 +1764,14 @@ mod tests {
     async fn logout_unsupported_methods_return_405() {
         use tower::ServiceExt;
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let config = Config {
+        let mut config = Config {
             totp: crate::config::TotpConfig {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()
             },
             ..Config::default()
         };
+        config.auth.require_email_verification = false;
         let app_state = AppState::with_configs_and_dispatcher(
             pool,
             config,
@@ -1959,6 +1962,11 @@ mod tests {
     #[cfg(feature = "postgres")]
     fn limited_config(max_attempts: u32) -> Config {
         Config {
+            auth: crate::config::AppConfig {
+                // Fixtures built from this config carry no email sender.
+                require_email_verification: false,
+                ..Default::default()
+            },
             totp: crate::config::TotpConfig {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()

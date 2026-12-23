@@ -266,7 +266,11 @@ mod tests {
             rate_limit: crate::config::RateLimitConfig::default(),
             oauth: crate::config::OAuthConfig::default(),
             totp: crate::config::TotpConfig::default(),
-            auth: Default::default(),
+            auth: crate::config::AppConfig {
+                // These fixtures construct state without an email sender.
+                require_email_verification: false,
+                ..Default::default()
+            },
             trust_proxy_hops: 0,
         }
     }
@@ -305,6 +309,24 @@ mod tests {
         };
         let handle = dispatcher.dispatch_verification(payload).await;
         assert!(handle.is_none(), "no sender → dispatch returns None");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn with_configs_and_dispatcher_rejects_verification_without_a_sender() {
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let result =
+            AppState::with_configs_and_dispatcher(pool, crate::config::Config::default(), None);
+        assert!(
+            matches!(
+                result,
+                Err(AppError::Config(ConfigError::InvalidValue {
+                    field: "require_email_verification",
+                    ..
+                }))
+            ),
+            "the secure default without a mailer must fail closed"
+        );
     }
 
     #[cfg(feature = "postgres")]

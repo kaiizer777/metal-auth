@@ -2678,7 +2678,11 @@ mod oauth_op_tests {
         let mut cfg = Config::default();
         cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
         cfg.rate_limit = rate_limit;
-        cfg.auth = test_auth_config();
+        cfg.auth = metal_auth::AppConfig {
+            // The offline dispatcher below carries no sender.
+            require_email_verification: false,
+            ..test_auth_config()
+        };
 
         let pool = sqlx::PgPool::connect_lazy(&cfg.database_url).expect("lazy postgres pool");
         let store: Arc<dyn DatabaseStore> = Arc::new(metal_auth::PostgresStore::new(pool));

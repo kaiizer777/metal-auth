@@ -55,7 +55,11 @@ fn create_test_router() -> axum::Router {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // These cases assert validation/error semantics, not mail.
+            require_email_verification: false,
+            ..Default::default()
+        },
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
@@ -102,7 +106,11 @@ fn create_failing_db_router() -> axum::Router {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // These cases assert validation/error semantics, not mail.
+            require_email_verification: false,
+            ..Default::default()
+        },
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
@@ -175,12 +183,17 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
-    // Blocking dispatcher, no sender (as the default had): prevents the background
-    // worker's maintenance sweep from deleting rows seeded by a test mid-flight.
+    // Blocking dispatcher: prevents the background worker's maintenance sweep from
+    // deleting rows seeded by a test mid-flight. The no-op sender keeps the secure
+    // default (`require_email_verification = true`) constructible and lets
+    // `test_require_email_verification_block` exercise the refusal.
     let dispatcher = Arc::new(
-        EmailDispatcher::new_blocking(None, cfg.email_dispatch_timeout)
-            .with_base_url(&cfg.base_url)
-            .with_outbox_config(&cfg),
+        EmailDispatcher::new_blocking(
+            Some(Arc::new(metal_auth::NoopEmailSender)),
+            cfg.email_dispatch_timeout,
+        )
+        .with_base_url(&cfg.base_url)
+        .with_outbox_config(&cfg),
     );
     let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
         .expect("failed to create app state with live DB");

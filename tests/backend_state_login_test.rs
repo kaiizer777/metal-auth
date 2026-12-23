@@ -973,7 +973,11 @@ fn fake_config(backend: DatabaseBackend) -> metal_auth::Config {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: common::test_auth_config(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture; the fake suite verifies email explicitly.
+            require_email_verification: false,
+            ..common::test_auth_config()
+        },
         trust_proxy_hops: 0,
     }
 }

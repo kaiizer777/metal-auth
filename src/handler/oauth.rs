@@ -528,20 +528,10 @@ fn classify_presented_session(
 /// Resolve the session cookie presented to a callback exactly once.
 ///
 /// Two distinct values mean the browser will send an unpredictable session
-/// later, so the callback cannot guarantee it is not overwriting one: reject
-/// instead of reading the conflict as "no cookie".
-fn presented_session_cookie(
-    headers: &HeaderMap,
-    cookie_name: &str,
-) -> Result<Option<String>, AppError> {
-    match resolve_cookie(headers, cookie_name) {
-        CookieResolution::Absent => Ok(None),
-        CookieResolution::Unique(raw) => Ok(Some(raw)),
-        CookieResolution::Ambiguous => {
-            tracing::warn!(event = "oauth_callback_session_cookie_ambiguous");
-            Err(AppError::OAuthStateInvalid)
-        }
-    }
+/// later, so the callback cannot guarantee it is not overwriting one: the
+/// caller rejects `Ambiguous` instead of reading the conflict as "no cookie".
+fn presented_session_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolution {
+    resolve_cookie(headers, cookie_name)
 }
 
 /// Look up the presented session, if the callback carried one.
@@ -638,11 +628,14 @@ async fn handle_callback_internal(
         None
     } else {
         match presented_session_cookie(headers, &state.config.session.cookie_name) {
-            Ok(cookie) => cookie,
-            Err(AppError::OAuthStateInvalid) => {
-                return Err(OpError::from(AppError::OAuthStateInvalid));
+            CookieResolution::Absent => None,
+            CookieResolution::Unique(cookie) => Some(cookie),
+            CookieResolution::Ambiguous => {
+                tracing::warn!(event = "oauth_callback_session_cookie_ambiguous");
+                // Nothing was claimed, so the state cookie must survive for a
+                // retry after the browser drops the conflicting session cookie.
+                return Err(OpError::from(AppError::SessionInvalid));
             }
-            Err(error) => return Err(oauth_error(state, provider, error)),
         }
     };
 
@@ -1537,7 +1530,11 @@ mod tests {
         let error = callback(ambiguous, state_token.clone())
             .await
             .expect_err("an ambiguous session cookie must be rejected");
-        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+        assert!(
+            matches!(error.error, AppError::SessionInvalid),
+            "ambiguity is a session conflict, not an OAuth state failure: {:?}",
+            error.error
+        );
         // Nothing was claimed, so the rejection must not expire the state
         // cookie: a browser that removes the conflicting cookie can retry.
         assert!(
@@ -1806,13 +1803,13 @@ mod tests {
         let mut headers = HeaderMap::new();
         assert!(matches!(
             presented_session_cookie(&headers, "sid"),
-            Ok(None)
+            CookieResolution::Absent
         ));
 
         headers.insert(header::COOKIE, HeaderValue::from_static("sid=one"));
         assert!(matches!(
             presented_session_cookie(&headers, "sid"),
-            Ok(Some(raw)) if raw == "one"
+            CookieResolution::Unique(raw) if raw == "one"
         ));
 
         headers.insert(
@@ -1821,19 +1818,19 @@ mod tests {
         );
         assert!(matches!(
             presented_session_cookie(&headers, "sid"),
-            Ok(Some(raw)) if raw == "same"
+            CookieResolution::Unique(raw) if raw == "same"
         ));
 
         headers.insert(header::COOKIE, HeaderValue::from_static("sid=; sid=real"));
         assert!(matches!(
             presented_session_cookie(&headers, "sid"),
-            Ok(Some(raw)) if raw == "real"
+            CookieResolution::Unique(raw) if raw == "real"
         ));
 
         headers.insert(header::COOKIE, HeaderValue::from_static("sid=one; sid=two"));
         assert!(matches!(
             presented_session_cookie(&headers, "sid"),
-            Err(AppError::OAuthStateInvalid)
+            CookieResolution::Ambiguous
         ));
     }
 

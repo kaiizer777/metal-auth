@@ -665,7 +665,9 @@ async fn issue_session_after_gate(
 /// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
 /// no CSRF middleware, so a cross-site POST can force a logout (revocation
 /// only — it cannot clear cookies). The hardened mount wraps it in
-/// `csrf_middleware`; prefer that mount.
+/// `csrf_middleware`; prefer that mount. There, the bearer fallback above is
+/// unreachable: `csrf_middleware` rejects an ambiguous session cookie before
+/// this handler runs.
 /// Neutral logout operation.
 pub async fn logout_op(
     state: &AuthHandlerState,

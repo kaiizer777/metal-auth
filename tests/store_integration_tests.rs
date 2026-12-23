@@ -31,7 +31,7 @@ use uuid::Uuid;
 // Serializes the two helpers that prune the whole shared-state table.
 static SHARED_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
+async fn assert_users_lifecycle(store: &dyn DatabaseStore, expect_transaction_not_supported: bool) {
     let email = format!("store_user_{}@example.com", Uuid::new_v4());
     let password_hash = "$argon2id$v=19$m=19456,t=2,p=1$fake_hash_value";
 
@@ -108,6 +108,10 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
         .expect("create session for cascade guard");
     match store.users().delete_user(user.id).await {
         Ok(deleted) => {
+            assert!(
+                !expect_transaction_not_supported,
+                "backend ran the cascade but the caller expected a TransactionNotSupported rejection"
+            );
             assert!(deleted);
             let after_delete = store
                 .users()
@@ -133,6 +137,10 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
             assert!(!deleted_again);
         }
         Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                expect_transaction_not_supported,
+                "backend rejected the cascade with TransactionNotSupported but the caller expected it to run"
+            );
             assert!(
                 store
                     .users()
@@ -1716,7 +1724,7 @@ async fn test_store_backend_and_ping() {
 #[tokio::test]
 async fn test_store_users_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
-    assert_users_lifecycle(app.state.store().as_ref()).await;
+    assert_users_lifecycle(app.state.store().as_ref(), false).await;
 }
 
 #[cfg(all(feature = "postgres", feature = "axum"))]
@@ -1954,7 +1962,7 @@ mod mysql_contract_tests {
             eprintln!("skipping test_mysql_users_lifecycle: MYSQL_DATABASE_URL not set");
             return;
         };
-        assert_users_lifecycle(&store).await;
+        assert_users_lifecycle(&store, false).await;
     }
 
     #[tokio::test]
@@ -2182,7 +2190,11 @@ mod mongo_contract_tests {
             eprintln!("skipping test_mongo_users_lifecycle: MONGODB_URI not set");
             return;
         };
-        assert_users_lifecycle(&fixture.store).await;
+        assert_users_lifecycle(
+            &fixture.store,
+            !fixture.store.is_replica_set() && !fixture.store.allow_non_transactional_standalone(),
+        )
+        .await;
         fixture.teardown().await;
     }
 

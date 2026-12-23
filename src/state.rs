@@ -155,7 +155,13 @@ impl AppState {
             } else {
                 supplied.as_ref().clone()
             };
-            Arc::new(configured.with_store(Arc::clone(&store)))
+            // The base URL is what verification and reset links are built
+            // from: an injected dispatcher without it emits relative links.
+            Arc::new(
+                configured
+                    .with_base_url(&config.base_url)
+                    .with_store(Arc::clone(&store)),
+            )
         });
 
         let dispatcher = email_dispatcher.clone().unwrap_or_else(|| {
@@ -475,6 +481,11 @@ mod tests {
             gate_flag(stored).contains("store: true"),
             "injected dispatcher must carry the backend store on MySQL"
         );
+        assert_eq!(
+            stored.base_url(),
+            Some("https://example.com"),
+            "injected dispatcher must inherit the configured base URL"
+        );
     }
 
     #[cfg(feature = "mongodb")]
@@ -512,6 +523,11 @@ mod tests {
             gate_flag(stored).contains("store: true"),
             "injected dispatcher must carry the backend store on MongoDB"
         );
+        assert_eq!(
+            stored.base_url(),
+            Some("https://example.com"),
+            "injected dispatcher must inherit the configured base URL"
+        );
     }
 
     #[cfg(feature = "postgres")]
@@ -521,12 +537,14 @@ mod tests {
         let store: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(
             PgPool::connect_lazy("postgres://localhost/test").unwrap(),
         ));
-        let state = AppState::with_configs_dispatcher_and_store(
-            config,
-            Some(sender_bearing_dispatcher()),
-            store,
-        )
-        .expect("valid AppState initialization");
+        // A stale caller-set base URL must not survive: config is the single source.
+        let injected = sender_bearing_dispatcher()
+            .as_ref()
+            .clone()
+            .with_base_url("https://stale.example.org");
+        let state =
+            AppState::with_configs_dispatcher_and_store(config, Some(Arc::new(injected)), store)
+                .expect("valid AppState initialization");
         let stored = state
             .email_dispatcher
             .as_ref()
@@ -534,6 +552,11 @@ mod tests {
         assert!(
             gate_flag(stored).contains("store: true"),
             "Postgres must not drop an injected dispatcher's store"
+        );
+        assert_eq!(
+            stored.base_url(),
+            Some("https://example.com"),
+            "configured base URL must win over a caller-set one"
         );
     }
 }

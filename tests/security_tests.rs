@@ -3248,3 +3248,38 @@ async fn test_invalidate_all_user_sessions_waits_on_user_row() {
         "ISSUE48: live session survived committed revoke-all"
     );
 }
+
+/// An injected dispatcher without a base URL must still produce absolute
+/// verification links: the state wiring is the single place that supplies it.
+#[tokio::test]
+async fn injected_dispatcher_emits_absolute_verification_url() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(ctx) = setup_live_db().await else {
+        return;
+    };
+
+    let sender = Arc::new(metal_auth::email::test_utils::CapturingEmailSender::new());
+    let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+        Some(Arc::clone(&sender) as metal_auth::SharedEmailSender),
+        std::time::Duration::from_secs(10),
+    ));
+    let state = AppState::with_dispatcher(ctx.pool.clone(), ctx.state.config.clone(), dispatcher)
+        .expect("state with injected dispatcher");
+
+    let email = format!("absolute_url_{}@example.com", Uuid::new_v4());
+    state
+        .auth_service
+        .signup(&email, &dynamic_test_password())
+        .await
+        .expect("signup");
+
+    let calls = sender.verification_calls();
+    assert_eq!(calls.len(), 1, "one verification email dispatched");
+    assert!(
+        calls[0]
+            .url
+            .starts_with("https://example.com/auth/verify/email?token="),
+        "verification URL must be absolute, got: {}",
+        calls[0].url
+    );
+}

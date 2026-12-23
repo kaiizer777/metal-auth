@@ -152,8 +152,8 @@ pub use ratelimit::{RateLimiter, rate_limit_key};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use session::SessionService;
 pub use session::{
-    SessionCookieSource, clear_session_cookie, has_bearer_token, read_bearer_token,
-    read_session_cookie, set_csrf_cookie, set_session_cookie,
+    CookieResolution, SessionCookieSource, clear_session_cookie, has_bearer_token,
+    read_bearer_token, read_session_cookie, resolve_cookie, set_csrf_cookie, set_session_cookie,
 };
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use state::AppState;

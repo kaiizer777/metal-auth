@@ -352,18 +352,24 @@ pub(crate) fn joined_cookie_header(headers: &HeaderMap) -> Option<String> {
     joined
 }
 
-/// Outcome of resolving one cookie name from the joined `Cookie` header.
+/// Outcome of resolving one cookie name from the joined `Cookie` header fields.
 ///
-/// `Ambiguous` is deliberately distinct from `Absent`: a consumer that treats
-/// both as "no cookie" can become fail-open, so security-sensitive callers
-/// must match on it explicitly instead of collapsing to `Option`.
+/// [`resolve_cookie`] returns this instead of an `Option` because `Ambiguous`
+/// is deliberately distinct from `Absent`: a consumer that treats both as "no
+/// cookie" can become fail-open, so security-sensitive callers must match on
+/// `Ambiguous` explicitly instead of collapsing to `Option`.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CookieResolution {
-    /// No non-empty value was presented.
+pub enum CookieResolution {
+    /// No non-empty value for the requested cookie name was presented.
     Absent,
     /// Exactly one distinct non-empty value was presented.
+    ///
+    /// Identical duplicates collapse into this single value.
     Unique(String),
     /// Two or more distinct non-empty values were presented.
+    ///
+    /// No value can be chosen safely. Fail closed by rejecting or ignoring the
+    /// request; never treat this as "no cookie was presented".
     Ambiguous,
 }
 
@@ -403,10 +409,47 @@ fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
 
 /// Resolve one cookie by name from every `Cookie` header field, tri-state.
 ///
-/// Fields are joined in order, then resolved under the fail-closed duplicate
-/// contract of [`resolve_cookie_value`]. This is the single parsing authority
-/// for session, CSRF and OAuth state cookies alike.
-pub(crate) fn resolve_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolution {
+/// Fields are joined in order with `"; "` (RFC 7540 §8.1.2.5 lets a client or
+/// proxy split one cookie jar across several `Cookie` fields), then parsed as
+/// one header. This is the single parsing authority for session, CSRF and
+/// OAuth state cookies alike.
+///
+/// # Fail-closed duplicate contract
+///
+/// - Empty values are ignored: `sid=` never shadows a real value.
+/// - Identical duplicates count once and resolve to [`CookieResolution::Unique`].
+/// - Two or more distinct non-empty values resolve to
+///   [`CookieResolution::Ambiguous`], never to one of them, so a planted
+///   duplicate can never shadow the real cookie.
+///
+/// A conflict is reported with a warning that names the cookie only, never a
+/// value. Callers that must fail closed on conflicts have to match on
+/// [`CookieResolution::Ambiguous`] themselves; [`read_session_cookie`] is the
+/// lossy wrapper that collapses it to `None`.
+///
+/// # Examples
+///
+/// ```
+/// use http::{HeaderMap, HeaderValue};
+/// use metal_auth::{CookieResolution, resolve_cookie};
+///
+/// let mut headers = HeaderMap::new();
+/// headers.insert("cookie", HeaderValue::from_static("theme=dark; sid=abc123"));
+/// assert_eq!(
+///     resolve_cookie(&headers, "sid"),
+///     CookieResolution::Unique("abc123".to_string())
+/// );
+/// assert_eq!(resolve_cookie(&headers, "missing"), CookieResolution::Absent);
+///
+/// let mut conflicting = HeaderMap::new();
+/// conflicting.append("cookie", HeaderValue::from_static("sid=first"));
+/// conflicting.append("cookie", HeaderValue::from_static("sid=second"));
+/// assert_eq!(
+///     resolve_cookie(&conflicting, "sid"),
+///     CookieResolution::Ambiguous
+/// );
+/// ```
+pub fn resolve_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolution {
     let Some(joined) = joined_cookie_header(headers) else {
         return CookieResolution::Absent;
     };
@@ -428,7 +471,13 @@ pub(crate) fn read_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<Stri
 /// Extract a session cookie value from every `Cookie` header field.
 ///
 /// Fields are joined in order, then resolved under the fail-closed duplicate
-/// contract of [`resolve_cookie_value`].
+/// contract of [`resolve_cookie`].
+///
+/// This is the lossy `Option` wrapper: `None` collapses both
+/// [`CookieResolution::Absent`] and [`CookieResolution::Ambiguous`]. Callers
+/// whose decision must fail closed on conflicting duplicates (authentication,
+/// revocation) must call [`resolve_cookie`] and handle
+/// [`CookieResolution::Ambiguous`] explicitly.
 pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
     read_cookie(headers, cookie_name)
 }

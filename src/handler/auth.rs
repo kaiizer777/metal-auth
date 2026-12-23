@@ -2465,18 +2465,27 @@ mod tests {
             Arc::clone(state.service.store()),
             Arc::new(Config::default()),
         );
-        let (_session, raw_id) = sessions
+        // Two real sessions with distinct raw ids, so a revocation derived
+        // from the ambiguous cookie cannot coincidentally hit the bearer's row.
+        let (_cookie_session, cookie_raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("cookie session");
+        let (_bearer_session, bearer_raw_id) = sessions
             .create_session(user_id, "bearer", None, None)
             .await
-            .expect("session");
-        let token_hash = SessionService::hash_raw_id(&raw_id);
+            .expect("bearer session");
+        let bearer_token_hash = SessionService::hash_raw_id(&bearer_raw_id);
 
         let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/logout")
-            .header(header::COOKIE, format!("sid=planted; sid={raw_id}"))
-            .header(header::AUTHORIZATION, format!("Bearer {raw_id}"))
+            .header(
+                header::COOKIE,
+                format!("sid={cookie_raw_id}; sid=conflicting"),
+            )
+            .header(header::AUTHORIZATION, format!("Bearer {bearer_raw_id}"))
             .body(axum::body::Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -2490,15 +2499,18 @@ mod tests {
             "a logout that revokes an identified session must clear cookies"
         );
 
-        let remaining: i64 =
+        let bearer_remaining: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
-                .bind(&token_hash)
+                .bind(&bearer_token_hash)
                 .fetch_one(&pool)
                 .await
-                .expect("count sessions");
+                .expect("count bearer sessions");
         assert_eq!(
-            remaining, 0,
+            bearer_remaining, 0,
             "the bearer session is identifiable and must be revoked"
+        );
+        sessions.get_session(&cookie_raw_id).await.expect(
+            "the cookie-backed session must survive: nothing derived from the ambiguous cookie is revocable",
         );
     }
 

@@ -1334,6 +1334,14 @@ fn parse_env_bool(
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct SessionConfig {
+    /// Session cookie name (default `sid`).
+    ///
+    /// An unprefixed name carries no `__Host-`/`__Secure-` prefix, so the
+    /// browser prefix protections — notably against subdomain cookie
+    /// tossing — do not apply; `validate` logs a warning for such names.
+    /// Prefer a `__Host-` name where the deployment satisfies its rules
+    /// (`Secure`, `Path=/`, no `Domain`). Renaming this cookie signs
+    /// existing sessions out.
     #[serde(default = "default_cookie_name")]
     pub cookie_name: String,
     /// Cookie domain for session and CSRF cookies.
@@ -1530,6 +1538,15 @@ impl SessionConfig {
                 "cookie_secure is false: session, CSRF, TOTP-challenge and OAuth \
                  state cookies are sent without the Secure attribute; use this \
                  only for local http development"
+            );
+        }
+        if !self.cookie_name.starts_with("__Host-") && !self.cookie_name.starts_with("__Secure-") {
+            tracing::warn!(
+                event = "unprefixed_session_cookie_name",
+                "session cookie name has no __Host- or __Secure- prefix: browser \
+                 prefix protections against subdomain cookie tossing do not apply; \
+                 prefer a __Host- name where the deployment satisfies its rules \
+                 (Secure attribute, Path=/, no Domain attribute)"
             );
         }
         let same_site_lower = self.cookie_same_site.trim().to_ascii_lowercase();

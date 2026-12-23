@@ -128,6 +128,14 @@ struct LinkResult {
     is_created: bool,
 }
 
+/// Facebook publishes no email-verification assertion: its identity is
+/// trusted, its email never is.
+const FACEBOOK_PROVIDER_ID: &str = "facebook";
+
+fn is_facebook(provider_id: &str) -> bool {
+    provider_id == FACEBOOK_PROVIDER_ID
+}
+
 /// Service managing OAuth identity delegation, account linking, and pre-hijacking defense.
 #[derive(Clone)]
 pub struct OAuthService {
@@ -454,7 +462,9 @@ impl OAuthService {
 
     /// PRE-HIJACKING GUARD 1 (OWASP ASVS 5.0 L1): the provider must have
     /// verified the email before any database read, and the normalized address
-    /// must be non-empty.
+    /// must be non-empty. Facebook is the exception: it publishes no
+    /// verification assertion, so its identity alone passes this gate and no
+    /// email-based trust step may follow from it.
     fn verified_email_gate(
         &self,
         ctx: &CallbackContext<'_>,
@@ -471,7 +481,7 @@ impl OAuthService {
             return Err(AppError::OAuthEmailRequired);
         }
 
-        if !user_info.email_verified {
+        if !user_info.email_verified && !is_facebook(ctx.provider_id) {
             self.log_callback_failure(ctx.provider_id, "email_unverified");
             return Err(AppError::OAuthEmailUnverified);
         }
@@ -910,13 +920,15 @@ impl OAuthService {
         }
 
         // Case B: a local account with the normalized email already exists.
+        // Facebook never attaches here; `attach_link` rejects the collision.
         if let Some(user) = self.store.users().get_user_by_email(&email).await? {
             return self
                 .attach_link(user, provider_id, &email, provider_user_id)
                 .await;
         }
 
-        // Case C: provision a verified user and its first link atomically.
+        // Case C: provision a new user and its first link atomically. The
+        // user is marked verified unless the provider is Facebook.
         self.provision_user_with_link(provider_id, &email, provider_user_id)
             .await
     }
@@ -929,6 +941,18 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
+        // Facebook's email is never trusted, so an email collision alone
+        // never attaches its identity — to a verified or unverified account.
+        if is_facebook(provider_id) {
+            tracing::warn!(
+                event = "oauth_facebook_email_collision_rejected",
+                email = %email,
+                provider = provider_id,
+                "rejected linking Facebook identity by email collision"
+            );
+            return Err(AppError::OAuthAccountLinkConflict);
+        }
+
         // PRE-HIJACKING COLLISION GUARD 2 (OWASP ASVS 5.0 L1):
         // Never link a federated identity onto an unverified local account.
         if !user.email_verified {
@@ -1012,7 +1036,8 @@ impl OAuthService {
         })
     }
 
-    /// Provisions a verified OAuth user and its first identity in one transaction.
+    /// Provisions a new OAuth user and its first identity in one transaction,
+    /// marking the local user verified unless the provider's email is untrusted.
     async fn provision_user_with_link(
         &self,
         provider_id: &str,
@@ -1039,11 +1064,13 @@ impl OAuthService {
             }
         };
 
-        if let Err(e) = tx.users().set_email_verified(user.id, true).await {
-            let _ = tx.rollback().await;
-            return Err(e);
+        if !is_facebook(provider_id) {
+            if let Err(e) = tx.users().set_email_verified(user.id, true).await {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+            user.email_verified = true;
         }
-        user.email_verified = true;
 
         let account = match tx
             .oauth()
@@ -1104,7 +1131,7 @@ impl OAuthService {
             return Err(AppError::OAuthEmailRequired);
         }
 
-        if !user_info.email_verified {
+        if !user_info.email_verified && !is_facebook(provider_id) {
             return Err(AppError::OAuthEmailUnverified);
         }
 

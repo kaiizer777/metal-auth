@@ -31,7 +31,7 @@ use uuid::Uuid;
 // Serializes the two helpers that prune the whole shared-state table.
 static SHARED_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
+async fn assert_users_lifecycle(store: &dyn DatabaseStore, expect_transaction_not_supported: bool) {
     let email = format!("store_user_{}@example.com", Uuid::new_v4());
     let password_hash = "$argon2id$v=19$m=19456,t=2,p=1$fake_hash_value";
 
@@ -90,26 +90,78 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
         .expect("user exists");
     assert_eq!(updated.password_hash, new_hash);
 
-    // 5. Delete user
-    let deleted = store
-        .users()
-        .delete_user(user.id)
+    // 5. Delete user. Standalone Mongo without the explicit opt-in rejects
+    // the cascade; the guard must leave the user intact. A child row is seeded
+    // first so a regression that deletes children before hitting the guard is
+    // visible in both arms.
+    let session_token_hash = hex::encode(sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &session_token_hash,
+            "cookie",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
         .await
-        .expect("delete user");
-    assert!(deleted);
-    let after_delete = store
-        .users()
-        .get_user_by_id(user.id)
-        .await
-        .expect("fetch deleted user");
-    assert!(after_delete.is_none());
+        .expect("create session for cascade guard");
+    match store.users().delete_user(user.id).await {
+        Ok(deleted) => {
+            assert!(
+                !expect_transaction_not_supported,
+                "backend ran the cascade but the caller expected a TransactionNotSupported rejection"
+            );
+            assert!(deleted);
+            let after_delete = store
+                .users()
+                .get_user_by_id(user.id)
+                .await
+                .expect("fetch deleted user");
+            assert!(after_delete.is_none());
+            assert!(
+                store
+                    .sessions()
+                    .get_session_by_token_hash(&session_token_hash)
+                    .await
+                    .expect("fetch session after cascade")
+                    .is_none(),
+                "the cascade must remove the seeded child row"
+            );
 
-    let deleted_again = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("delete non-existent user");
-    assert!(!deleted_again);
+            let deleted_again = store
+                .users()
+                .delete_user(user.id)
+                .await
+                .expect("delete non-existent user");
+            assert!(!deleted_again);
+        }
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                expect_transaction_not_supported,
+                "backend rejected the cascade with TransactionNotSupported but the caller expected it to run"
+            );
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user.id)
+                    .await
+                    .expect("fetch user after rejected delete")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            assert!(
+                store
+                    .sessions()
+                    .get_session_by_token_hash(&session_token_hash)
+                    .await
+                    .expect("fetch session after rejected delete")
+                    .is_some(),
+                "the guard must leave child rows intact"
+            );
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 }
 
 async fn assert_sessions_lifecycle(store: &dyn DatabaseStore) {
@@ -560,14 +612,25 @@ async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
         .expect("get after unlink");
     assert!(after_unlink.is_none());
 
-    // Cascade delete: 0 linked accounts
-    assert!(
-        store
-            .users()
-            .delete_user(zero_link_user.id)
-            .await
-            .expect("delete user with 0 linked accounts")
-    );
+    // Cascade delete: 0 linked accounts. Standalone Mongo without the explicit
+    // opt-in rejects the cascade; the guard must leave the user intact.
+    match store.users().delete_user(zero_link_user.id).await {
+        Ok(deleted) => assert!(deleted),
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(zero_link_user.id)
+                    .await
+                    .expect("fetch user after rejected cascade")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            let _ = store.users().delete_user(other_user.id).await;
+            return;
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 
     // Cascade delete: N linked accounts
     let p_uid_1 = format!("uid1_{}", Uuid::new_v4());
@@ -1661,7 +1724,7 @@ async fn test_store_backend_and_ping() {
 #[tokio::test]
 async fn test_store_users_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
-    assert_users_lifecycle(app.state.store().as_ref()).await;
+    assert_users_lifecycle(app.state.store().as_ref(), false).await;
 }
 
 #[cfg(all(feature = "postgres", feature = "axum"))]
@@ -1899,7 +1962,7 @@ mod mysql_contract_tests {
             eprintln!("skipping test_mysql_users_lifecycle: MYSQL_DATABASE_URL not set");
             return;
         };
-        assert_users_lifecycle(&store).await;
+        assert_users_lifecycle(&store, false).await;
     }
 
     #[tokio::test]
@@ -2127,7 +2190,11 @@ mod mongo_contract_tests {
             eprintln!("skipping test_mongo_users_lifecycle: MONGODB_URI not set");
             return;
         };
-        assert_users_lifecycle(&fixture.store).await;
+        assert_users_lifecycle(
+            &fixture.store,
+            !fixture.store.is_replica_set() && !fixture.store.allow_non_transactional_standalone(),
+        )
+        .await;
         fixture.teardown().await;
     }
 

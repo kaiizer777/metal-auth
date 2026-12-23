@@ -364,6 +364,14 @@ impl Config {
             })?;
         }
         self.session.validate()?;
+        // Secure cookies are mandatory over TLS; plaintext http is the only
+        // case where dropping the attribute is a legitimate local-dev choice.
+        if !self.session.cookie_secure && uri.scheme_str() == Some("https") {
+            return Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                reason: "must be true when BASE_URL is https; insecure cookies are for local http development only",
+            });
+        }
         self.rate_limit.validate()?;
         self.oauth.validate()?;
         self.totp.validate()?;
@@ -374,6 +382,20 @@ impl Config {
             return Err(ConfigError::InvalidValue {
                 field: "oauth.state_cookie_name",
                 reason: "must not match the session cookie name",
+            });
+        }
+        if self.oauth.state_cookie_name == crate::session::cookie::CSRF_COOKIE_NAME {
+            return Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                reason: "must not match the CSRF cookie name",
+            });
+        }
+        // The 2FA callback sets the TOTP challenge cookie and clears the state
+        // cookie in the same response; a shared name deletes the fresh challenge.
+        if self.oauth.state_cookie_name == TOTP_CHALLENGE_COOKIE {
+            return Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                reason: "must not match the TOTP challenge cookie name",
             });
         }
         Ok(())
@@ -1331,6 +1353,13 @@ pub struct SessionConfig {
     pub cookie_path: String,
     #[serde(default = "default_cookie_same_site")]
     pub cookie_same_site: String,
+    /// Emit the `Secure` attribute on session, CSRF, TOTP-challenge and OAuth
+    /// state cookies.
+    ///
+    /// Disabling it sends these bearer-equivalent tokens over plaintext HTTP,
+    /// where a network attacker can read or plant them. It is meant only for
+    /// local http development: `Config::validate` rejects `false` when
+    /// `BASE_URL` is https, and production must keep it `true`.
     #[serde(default = "default_cookie_secure")]
     pub cookie_secure: bool,
     #[serde(default = "default_idle_timeout_secs")]
@@ -1430,10 +1459,10 @@ impl SessionConfig {
                 reason: "must not be empty",
             });
         }
-        if !is_valid_cookie_ascii(&self.cookie_name) {
+        if !crate::session::cookie::valid_cookie_name(&self.cookie_name) {
             return Err(ConfigError::InvalidValue {
                 field: "cookie_name",
-                reason: "must contain only valid non-control ASCII characters without semicolons",
+                reason: "must be a valid cookie name (RFC 6265 token characters)",
             });
         }
         // Same name and path as the session cookie lets the challenge overwrite it.
@@ -1441,6 +1470,14 @@ impl SessionConfig {
             return Err(ConfigError::InvalidValue {
                 field: "cookie_name",
                 reason: "is reserved for the TOTP challenge cookie",
+            });
+        }
+        // The CSRF cookie is not HttpOnly and shares the session path: a
+        // colliding name lets it overwrite the session cookie.
+        if self.cookie_name == crate::session::cookie::CSRF_COOKIE_NAME {
+            return Err(ConfigError::InvalidValue {
+                field: "cookie_name",
+                reason: "is reserved for the CSRF cookie",
             });
         }
         if self.cookie_path.trim().is_empty() {
@@ -1486,6 +1523,14 @@ impl SessionConfig {
                 field: "absolute_lifetime_secs",
                 reason: "must not exceed 2592000 seconds (30 days)",
             });
+        }
+        if !self.cookie_secure {
+            tracing::warn!(
+                event = "insecure_cookie_configured",
+                "cookie_secure is false: session, CSRF, TOTP-challenge and OAuth \
+                 state cookies are sent without the Secure attribute; use this \
+                 only for local http development"
+            );
         }
         let same_site_lower = self.cookie_same_site.trim().to_ascii_lowercase();
         if !matches!(same_site_lower.as_str(), "lax" | "strict" | "none") {
@@ -1741,34 +1786,6 @@ impl Default for OAuthConfig {
     }
 }
 
-// RFC 6265 cookie-name token characters; spaces/separators break Set-Cookie.
-fn is_valid_cookie_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            matches!(
-                b,
-                b'0'..=b'9'
-                    | b'A'..=b'Z'
-                    | b'a'..=b'z'
-                    | b'!'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-            )
-        })
-}
-
 // RFC 6265 path-value minus whitespace: browsers trim it, breaking lookup.
 fn is_valid_cookie_path(path: &str) -> bool {
     !path.is_empty() && path.bytes().all(|b| b >= 0x21 && b != 0x7f && b != b';')
@@ -1786,7 +1803,7 @@ impl OAuthConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !is_valid_cookie_name(&self.state_cookie_name) {
+        if !crate::session::cookie::valid_cookie_name(&self.state_cookie_name) {
             return Err(ConfigError::InvalidValue {
                 field: "oauth.state_cookie_name",
                 reason: "must be a valid cookie name (RFC 6265 token characters)",
@@ -3239,8 +3256,42 @@ mod tests {
     }
 
     #[test]
-    fn config_validate_rejects_samesite_none_without_secure() {
+    fn config_validate_rejects_insecure_cookie_on_https_base_url() {
         let cfg = Config {
+            session: SessionConfig {
+                cookie_secure: false,
+                ..SessionConfig::default()
+            },
+            ..test_infra_config()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_validate_accepts_insecure_cookie_on_http_base_url() {
+        let cfg = Config {
+            base_url: "http://localhost:3000".into(),
+            session: SessionConfig {
+                cookie_secure: false,
+                ..SessionConfig::default()
+            },
+            ..test_infra_config()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn config_validate_rejects_samesite_none_without_secure() {
+        // http keeps the https+insecure rule out of the way, so only the
+        // SameSite=None rule can reject this config.
+        let cfg = Config {
+            base_url: "http://localhost:3000".into(),
             session: SessionConfig {
                 cookie_same_site: "None".into(),
                 cookie_secure: false,
@@ -3248,7 +3299,13 @@ mod tests {
             },
             ..test_infra_config()
         };
-        assert!(cfg.validate().is_err());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                reason,
+            }) if reason.contains("SameSite=None requires cookie_secure=true")
+        ));
     }
 
     #[test]
@@ -3398,6 +3455,96 @@ mod tests {
             })
         ));
         assert!(SessionConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn session_cookie_name_must_be_rfc6265_token() {
+        for name in ["my sid", "sid=1", "a,b", "a/b"] {
+            let sc = SessionConfig {
+                cookie_name: name.into(),
+                ..SessionConfig::default()
+            };
+            assert!(
+                matches!(
+                    sc.validate(),
+                    Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        ..
+                    })
+                ),
+                "{name} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn session_cookie_name_must_not_collide_with_reserved_cookies() {
+        for reserved in [
+            TOTP_CHALLENGE_COOKIE,
+            crate::session::cookie::CSRF_COOKIE_NAME,
+        ] {
+            let sc = SessionConfig {
+                cookie_name: reserved.into(),
+                ..SessionConfig::default()
+            };
+            assert!(
+                matches!(
+                    sc.validate(),
+                    Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        ..
+                    })
+                ),
+                "{reserved} must be reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn session_cookie_name_accepts_valid_custom_and_default() {
+        // Exact reserved-name matches collide; prefixed variants do not.
+        for name in [
+            "sid",
+            "my_session",
+            "__Host-sid",
+            "__Host-csrf_token",
+            "a.b-c_d",
+        ] {
+            let sc = SessionConfig {
+                cookie_name: name.into(),
+                ..SessionConfig::default()
+            };
+            assert!(sc.validate().is_ok(), "{name} must be accepted");
+        }
+    }
+
+    #[test]
+    fn oauth_state_cookie_name_must_not_collide_with_csrf_cookie() {
+        let mut cfg = test_infra_config();
+        cfg.oauth.state_cookie_name = crate::session::cookie::CSRF_COOKIE_NAME.into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn oauth_state_cookie_name_must_not_collide_with_totp_challenge_cookie() {
+        let mut cfg = test_infra_config();
+        cfg.oauth.state_cookie_name = TOTP_CHALLENGE_COOKIE.into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                ..
+            })
+        ));
+
+        cfg.oauth.state_cookie_name = format!("__Host-{TOTP_CHALLENGE_COOKIE}");
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

@@ -27,7 +27,9 @@ use crate::{
     middleware::AuthUser,
     oauth::{OAuthCallbackOutcome, SUPPORTED_PROVIDERS},
     ratelimit::rate_limit_key,
-    session::cookie::{read_session_cookie, set_csrf_cookie, set_session_cookie},
+    session::cookie::{
+        CookieResolution, read_cookie, resolve_cookie, set_csrf_cookie, set_session_cookie,
+    },
     state::AppState,
 };
 
@@ -156,6 +158,17 @@ fn clear_state_cookie(
             .oauth_service
             .clear_state_cookie_for_provider(provider),
     );
+}
+
+/// The OAuth state cookie resolved under the shared fail-closed contract.
+///
+/// Returns exactly one `name=value` pair when the cookie is unambiguous, and
+/// `None` when it is absent, empty-only or carries two distinct values: the
+/// service then rejects the flow as `OAuthStateInvalid` instead of consuming a
+/// planted or empty first match.
+fn resolved_state_cookie_header(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    let value = read_cookie(headers, cookie_name)?;
+    Some(format!("{cookie_name}={value}"))
 }
 
 /// Builds the HttpOnly cookie that hands a pending 2FA challenge to the app on the
@@ -512,12 +525,21 @@ fn classify_presented_session(
     }
 }
 
-/// Resolve the session cookie presented to a callback, if it carries live authority.
+/// Resolve the session cookie presented to a callback exactly once.
+///
+/// Two distinct values mean the browser will send an unpredictable session
+/// later, so the callback cannot guarantee it is not overwriting one: the
+/// caller rejects `Ambiguous` instead of reading the conflict as "no cookie".
+fn presented_session_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolution {
+    resolve_cookie(headers, cookie_name)
+}
+
+/// Look up the presented session, if the callback carried one.
 async fn resolve_presented_session(
     state: &AppState,
-    headers: &HeaderMap,
+    raw_cookie: Option<String>,
 ) -> Result<Option<Session>, AppError> {
-    let Some(raw) = read_session_cookie(headers, &state.config.session.cookie_name) else {
+    let Some(raw) = raw_cookie else {
         return Ok(None);
     };
     classify_presented_session(state.session_service.get_session(&raw).await)
@@ -590,7 +612,32 @@ async fn handle_callback_internal(
     let wants_json = wants_oauth_json(headers, params.session_type);
     let session_type = if wants_bearer { "bearer" } else { "cookie" };
 
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let cookie_header =
+        resolved_state_cookie_header(headers, &state.oauth_service.state_mgr().cookie_name);
+
+    // Resolve the presented session cookie once, before the exchange: the
+    // exchange claims the state, so an ambiguity rejected afterwards could
+    // never be retried. The lookup itself stays after the exchange, where a
+    // failure still discards the minted session.
+    //
+    // The ambiguity rejection is the one callback error that keeps the state
+    // cookie: nothing was claimed, so the browser must be able to retry after
+    // dropping the conflicting session cookie. Every other error path still
+    // clears it through `oauth_error`.
+    let presented_cookie = if wants_bearer {
+        None
+    } else {
+        match presented_session_cookie(headers, &state.config.session.cookie_name) {
+            CookieResolution::Absent => None,
+            CookieResolution::Unique(cookie) => Some(cookie),
+            CookieResolution::Ambiguous => {
+                tracing::warn!(event = "oauth_callback_session_cookie_ambiguous");
+                // Nothing was claimed, so the state cookie must survive for a
+                // retry after the browser drops the conflicting session cookie.
+                return Err(OpError::from(AppError::SessionInvalid));
+            }
+        }
+    };
 
     let result = state
         .oauth_service
@@ -598,7 +645,7 @@ async fn handle_callback_internal(
             provider,
             code,
             state_param,
-            cookie_header,
+            cookie_header.as_deref(),
             session_type,
             logged_ip,
             user_agent,
@@ -625,13 +672,14 @@ async fn handle_callback_internal(
 
             // Never overwrite a different user's live session with the OAuth user's:
             // that is login CSRF. Only a resolvable session for another user conflicts;
-            // an absent or expired cookie carries no live authority.
+            // an absent or expired cookie carries no live authority, and an ambiguous
+            // cookie was already rejected before the exchange.
             // Residual (accepted): Apple's cross-site `form_post` POST does not carry
             // the `SameSite=Lax` session cookie, so a victim with a live session looks
             // cookie-less here and the guard cannot see what it protects. Closing that
             // needs an anonymous intent token bound to the callback, which is out of
             // scope; the signed state still binds the request to the initiating browser.
-            let presented_session = match resolve_presented_session(state, headers).await {
+            let presented_session = match resolve_presented_session(state, presented_cookie).await {
                 Ok(session) => session,
                 Err(error) => {
                     // A failed lookup is not evidence of no authority: reject rather
@@ -781,10 +829,8 @@ pub async fn link_account_op(
     if let Some(error) = enforce_oauth_rate_limit(state, &rate_ip, &provider, "link").await {
         return Err(error);
     }
-    let cookie_header = ctx
-        .headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok());
+    let cookie_header =
+        resolved_state_cookie_header(&ctx.headers, &state.oauth_service.state_mgr().cookie_name);
     let account = state
         .oauth_service
         .link_account_identity(
@@ -792,7 +838,7 @@ pub async fn link_account_op(
             &provider,
             &req.code,
             &req.state,
-            cookie_header,
+            cookie_header.as_deref(),
         )
         .await
         .map_err(|error| oauth_error(state, &provider, error))?;
@@ -1170,6 +1216,579 @@ mod tests {
         assert!(wants_oauth_json(&bearer_headers, None));
     }
 
+    #[cfg(feature = "postgres")]
+    fn state_without_providers() -> AppState {
+        use crate::config::Config;
+        use crate::oauth::OAuthService;
+        use crate::session::SessionService;
+        use sqlx::PgPool;
+        use std::collections::HashMap;
+
+        // Lazy pool: the cookie-resolution tests never reach the database.
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let mut cfg = Config::default();
+        cfg.oauth.state_secret = "01234567890123456789012345678901".to_string();
+        let mut state = AppState::with_configs_and_dispatcher(pool, cfg, None).unwrap();
+        state.rate_limiter = Arc::new(
+            crate::ratelimit::RateLimiter::with_config(
+                state.config.rate_limit.clone(),
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
+        let cfg = Arc::new(state.config.clone());
+        let session_service = Arc::new(SessionService::new(
+            Arc::clone(&state.store),
+            Arc::clone(&cfg),
+        ));
+        // No providers: reaching the provider lookup means state validation
+        // already passed, which is the only thing these tests need to prove.
+        state.oauth_service = Arc::new(OAuthService::with_providers(
+            Arc::clone(&state.store),
+            cfg,
+            session_service,
+            Arc::clone(&state.totp_service),
+            HashMap::new(),
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        ));
+        state
+    }
+
+    #[cfg(feature = "postgres")]
+    fn fresh_state_cookie(state: &AppState) -> (String, String) {
+        let (state_token, set_cookie) = state
+            .oauth_service
+            .state_mgr()
+            .create_state("google", "verifier", None)
+            .expect("create state");
+        let state_cookie = set_cookie
+            .split(';')
+            .next()
+            .expect("state cookie pair")
+            .to_string();
+        (state_token, state_cookie)
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn callback_reads_state_cookie_from_second_cookie_field() {
+        let state = state_without_providers();
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+
+        let callback = |headers: HeaderMap| {
+            let state = state.clone();
+            let state_token = state_token.clone();
+            async move {
+                handle_callback_internal(
+                    &state,
+                    &headers,
+                    None,
+                    CallbackParams {
+                        provider: "google",
+                        code: Some("code"),
+                        state: Some(&state_token),
+                        error: None,
+                        session_type: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // The state cookie is absent from the first field: it must not be seen.
+        let mut first_only = HeaderMap::new();
+        first_only.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        let error = callback(first_only)
+            .await
+            .expect_err("state cookie is in a field the handler must not read alone");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The state cookie in a second Cookie field must be joined and validated.
+        let mut split = HeaderMap::new();
+        split.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        split.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(split)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "state from the second Cookie field must validate before the provider lookup: {:?}",
+            error.error
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn callback_state_cookie_skips_empty_and_rejects_ambiguous_duplicates() {
+        let state = state_without_providers();
+
+        let callback = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            async move {
+                handle_callback_internal(
+                    &state,
+                    &headers,
+                    None,
+                    CallbackParams {
+                        provider: "google",
+                        code: Some("code"),
+                        state: Some(&state_token),
+                        error: None,
+                        session_type: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // An empty planted value must not shadow the real later one.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut empty_first = HeaderMap::new();
+        empty_first.append(header::COOKIE, HeaderValue::from_static("oauth_state="));
+        empty_first.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(empty_first, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "an empty planted value must not shadow the real one: {:?}",
+            error.error
+        );
+
+        // Identical duplicates are unambiguous.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut identical = HeaderMap::new();
+        identical.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        identical.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(identical, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "identical duplicates must resolve to the shared value: {:?}",
+            error.error
+        );
+
+        // Distinct duplicates are ambiguous: reject even when the first is real.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut ambiguous = HeaderMap::new();
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_static("oauth_state=planted"),
+        );
+        let error = callback(ambiguous, state_token)
+            .await
+            .expect_err("distinct duplicate state cookies must be rejected");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn callback_reads_state_cookie_under_the_service_manager_name() {
+        use crate::oauth::{OAuthService, OAuthStateManager};
+        use std::collections::HashMap;
+
+        let mut state = state_without_providers();
+        let config_name = state.config.oauth.state_cookie_name.clone();
+        let manager_name = format!("{config_name}_injected");
+
+        // An embedder-injected service whose manager issues a different name
+        // than the app config: the handler must follow the service that
+        // validates the cookie, not the config.
+        let mut manager = OAuthStateManager::new(
+            &state.config.oauth,
+            state.config.session.cookie_secure,
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        );
+        manager.cookie_name = manager_name.clone();
+        let service = OAuthService::new_with_manager(
+            Arc::clone(&state.store),
+            HashMap::new(),
+            manager,
+            Arc::clone(&state.session_service),
+            Arc::clone(&state.totp_service),
+            Arc::new(state.config.clone()),
+        );
+        state = state.with_oauth_service(Arc::new(service));
+
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        assert!(
+            state_cookie.starts_with(&format!("{manager_name}=")),
+            "the injected manager must issue its own cookie name"
+        );
+        let state_value = state_cookie
+            .split_once('=')
+            .expect("cookie pair")
+            .1
+            .to_string();
+
+        let callback = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            async move {
+                handle_callback_internal(
+                    &state,
+                    &headers,
+                    None,
+                    CallbackParams {
+                        provider: "google",
+                        code: Some("code"),
+                        state: Some(&state_token),
+                        error: None,
+                        session_type: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // The config-named cookie is not what the service reads: fail closed
+        // without claiming the state.
+        let mut config_named = HeaderMap::new();
+        config_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{config_name}={state_value}"))
+                .expect("valid header value"),
+        );
+        let error = callback(config_named, state_token.clone())
+            .await
+            .expect_err("the config-named cookie must not satisfy the injected manager");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The manager-named cookie validates: the callback reaches the
+        // provider lookup instead of OAuthStateInvalid.
+        let mut manager_named = HeaderMap::new();
+        manager_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(manager_named, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "the service-named state cookie must validate: {:?}",
+            error.error
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn callback_rejects_ambiguous_session_cookie_before_claiming_state() {
+        let state = state_without_providers();
+        let cookie_name = state.config.session.cookie_name.clone();
+
+        let callback = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            async move {
+                handle_callback_internal(
+                    &state,
+                    &headers,
+                    None,
+                    CallbackParams {
+                        provider: "google",
+                        code: Some("code"),
+                        state: Some(&state_token),
+                        error: None,
+                        session_type: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // Two distinct session values: reject even with a valid state cookie.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut ambiguous = HeaderMap::new();
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{cookie_name}=first")).expect("valid header value"),
+        );
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{cookie_name}=second")).expect("valid header value"),
+        );
+        let error = callback(ambiguous, state_token.clone())
+            .await
+            .expect_err("an ambiguous session cookie must be rejected");
+        assert!(
+            matches!(error.error, AppError::SessionInvalid),
+            "ambiguity is a session conflict, not an OAuth state failure: {:?}",
+            error.error
+        );
+        // Nothing was claimed, so the rejection must not expire the state
+        // cookie: a browser that removes the conflicting cookie can retry.
+        assert!(
+            header_values(&error.headers, header::SET_COOKIE).is_empty(),
+            "the pre-exchange rejection must preserve the state cookie"
+        );
+
+        // Rejected before the exchange: the very same state still validates,
+        // retried with the state cookie the rejection left untouched.
+        let mut clean = HeaderMap::new();
+        clean.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = callback(clean, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "the rejected callback must not have claimed the state: {:?}",
+            error.error
+        );
+
+        // Bearer callbacks skip the presented-session precheck entirely.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut bearer = HeaderMap::new();
+        bearer.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        for value in ["first", "second"] {
+            bearer.append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{cookie_name}={value}"))
+                    .expect("valid header value"),
+            );
+        }
+        let error = handle_callback_internal(
+            &state,
+            &bearer,
+            None,
+            CallbackParams {
+                provider: "google",
+                code: Some("code"),
+                state: Some(&state_token),
+                error: None,
+                session_type: Some("bearer"),
+            },
+        )
+        .await
+        .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "bearer callbacks skip the presented-session precheck: {:?}",
+            error.error
+        );
+
+        // Identical duplicates are unambiguous: proceed like a single cookie.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut identical = HeaderMap::new();
+        identical.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        for _ in 0..2 {
+            identical.append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{cookie_name}=same")).expect("valid header value"),
+            );
+        }
+        let error = callback(identical, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(matches!(error.error, AppError::OAuthProviderNotFound));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn link_reads_state_cookie_from_second_cookie_field_and_fails_closed() {
+        let state = state_without_providers();
+
+        let link = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            let auth_user = AuthUser {
+                user_id: Uuid::new_v4(),
+                session_hash: String::new(),
+                session_type: "cookie".to_string(),
+            };
+            async move {
+                link_account_op(
+                    &state,
+                    auth_user,
+                    "google".to_string(),
+                    &RequestContext::new(headers, None),
+                    Ok(LinkRequest {
+                        code: "code".to_string(),
+                        state: state_token,
+                    }),
+                )
+                .await
+            }
+        };
+
+        // The state cookie is absent from the first field: it must not be seen.
+        let (state_token, _) = fresh_state_cookie(&state);
+        let mut first_only = HeaderMap::new();
+        first_only.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        let error = link(first_only, state_token)
+            .await
+            .expect_err("state cookie is in a field the handler must not read alone");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The state cookie in a second Cookie field must be joined and validated.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut split = HeaderMap::new();
+        split.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        split.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = link(split, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "state from the second Cookie field must validate before the provider lookup: {:?}",
+            error.error
+        );
+
+        // An empty planted value must not shadow the real later one.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut empty_first = HeaderMap::new();
+        empty_first.append(header::COOKIE, HeaderValue::from_static("oauth_state="));
+        empty_first.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = link(empty_first, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "an empty planted value must not shadow the real one: {:?}",
+            error.error
+        );
+
+        // Distinct duplicates are ambiguous: reject even when the first is real.
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        let mut ambiguous = HeaderMap::new();
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        ambiguous.append(
+            header::COOKIE,
+            HeaderValue::from_static("oauth_state=planted"),
+        );
+        let error = link(ambiguous, state_token)
+            .await
+            .expect_err("distinct duplicate state cookies must be rejected");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn link_reads_state_cookie_under_the_service_manager_name() {
+        use crate::oauth::{OAuthService, OAuthStateManager};
+        use std::collections::HashMap;
+
+        let mut state = state_without_providers();
+        let config_name = state.config.oauth.state_cookie_name.clone();
+        let manager_name = format!("{config_name}_injected");
+
+        // An embedder-injected service whose manager issues a different name
+        // than the app config: the handler must follow the service that
+        // validates the cookie, not the config.
+        let mut manager = OAuthStateManager::new(
+            &state.config.oauth,
+            state.config.session.cookie_secure,
+            Arc::new(crate::db::InMemorySharedStateStore::new()),
+        );
+        manager.cookie_name = manager_name.clone();
+        let service = OAuthService::new_with_manager(
+            Arc::clone(&state.store),
+            HashMap::new(),
+            manager,
+            Arc::clone(&state.session_service),
+            Arc::clone(&state.totp_service),
+            Arc::new(state.config.clone()),
+        );
+        state = state.with_oauth_service(Arc::new(service));
+
+        let (state_token, state_cookie) = fresh_state_cookie(&state);
+        assert!(
+            state_cookie.starts_with(&format!("{manager_name}=")),
+            "the injected manager must issue its own cookie name"
+        );
+        let state_value = state_cookie
+            .split_once('=')
+            .expect("cookie pair")
+            .1
+            .to_string();
+
+        let link = |headers: HeaderMap, state_token: String| {
+            let state = state.clone();
+            let auth_user = AuthUser {
+                user_id: Uuid::new_v4(),
+                session_hash: String::new(),
+                session_type: "cookie".to_string(),
+            };
+            async move {
+                link_account_op(
+                    &state,
+                    auth_user,
+                    "google".to_string(),
+                    &RequestContext::new(headers, None),
+                    Ok(LinkRequest {
+                        code: "code".to_string(),
+                        state: state_token,
+                    }),
+                )
+                .await
+            }
+        };
+
+        // The config-named cookie is not what the service reads: fail closed.
+        let mut config_named = HeaderMap::new();
+        config_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{config_name}={state_value}"))
+                .expect("valid header value"),
+        );
+        let error = link(config_named, state_token.clone())
+            .await
+            .expect_err("the config-named cookie must not satisfy the injected manager");
+        assert!(matches!(error.error, AppError::OAuthStateInvalid));
+
+        // The manager-named cookie validates: the link path reaches the
+        // provider lookup instead of OAuthStateInvalid.
+        let mut manager_named = HeaderMap::new();
+        manager_named.append(
+            header::COOKIE,
+            HeaderValue::from_str(&state_cookie).expect("cookie pair is a valid header value"),
+        );
+        let error = link(manager_named, state_token)
+            .await
+            .expect_err("no provider is configured, so the exchange cannot start");
+        assert!(
+            matches!(error.error, AppError::OAuthProviderNotFound),
+            "the service-named state cookie must validate: {:?}",
+            error.error
+        );
+    }
+
     fn header_values(headers: &[(HeaderName, HeaderValue)], name: HeaderName) -> Vec<&str> {
         headers
             .iter()
@@ -1267,6 +1886,42 @@ mod tests {
         assert!(matches!(
             classify_presented_session(Err(AppError::Internal)),
             Err(AppError::Internal)
+        ));
+    }
+
+    #[test]
+    fn test_presented_session_cookie_is_tri_state() {
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            presented_session_cookie(&headers, "sid"),
+            CookieResolution::Absent
+        ));
+
+        headers.insert(header::COOKIE, HeaderValue::from_static("sid=one"));
+        assert!(matches!(
+            presented_session_cookie(&headers, "sid"),
+            CookieResolution::Unique(raw) if raw == "one"
+        ));
+
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("sid=same; sid=same"),
+        );
+        assert!(matches!(
+            presented_session_cookie(&headers, "sid"),
+            CookieResolution::Unique(raw) if raw == "same"
+        ));
+
+        headers.insert(header::COOKIE, HeaderValue::from_static("sid=; sid=real"));
+        assert!(matches!(
+            presented_session_cookie(&headers, "sid"),
+            CookieResolution::Unique(raw) if raw == "real"
+        ));
+
+        headers.insert(header::COOKIE, HeaderValue::from_static("sid=one; sid=two"));
+        assert!(matches!(
+            presented_session_cookie(&headers, "sid"),
+            CookieResolution::Ambiguous
         ));
     }
 

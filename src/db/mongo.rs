@@ -276,6 +276,7 @@ impl UserStore for MongoStore {
         let db = self.db.clone();
         let client = self.client.clone();
         let is_replica_set = self.is_replica_set;
+        let allow_non_transactional_standalone = self.allow_non_transactional_standalone;
         bounded_with(crate::db::DEFAULT_ACQUIRE_TIMEOUT, async move {
             if is_replica_set {
                 let mut session = client.start_session().await.map_err(AppError::from)?;
@@ -296,8 +297,12 @@ impl UserStore for MongoStore {
                         Err(e)
                     }
                 }
-            } else {
+            } else if allow_non_transactional_standalone {
                 auth::delete_user(&db, None, user_id).await
+            } else {
+                // A non-transactional cascade can half-commit (e.g. a silent
+                // 2FA downgrade), so standalone requires the explicit opt-in.
+                Err(AppError::TransactionNotSupported)
             }
         })
         .await

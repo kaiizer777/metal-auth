@@ -266,6 +266,48 @@ async fn test_get_session_response_session_id_is_64_chars() {
 }
 
 #[tokio::test]
+async fn test_get_session_resolves_cookie_from_second_header_field() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_and_verify_user(&app).await;
+    let login_resp = app
+        .post_json(
+            "/auth/login",
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    let sid =
+        extract_cookie_val(&login_resp.headers, &app.state.config.session.cookie_name).unwrap();
+    let csrf = extract_cookie_val(&login_resp.headers, "csrf_token").unwrap();
+
+    // HTTP/2 may split the jar: the session cookie lives in the second field.
+    let mut headers = HeaderMap::new();
+    headers.append(header::COOKIE, "theme=dark".parse().unwrap());
+    headers.append(
+        header::COOKIE,
+        format!(
+            "{}={}; csrf_token={}",
+            app.state.config.session.cookie_name, sid, csrf
+        )
+        .parse()
+        .unwrap(),
+    );
+    headers.insert("x-csrf-token", csrf.parse().unwrap());
+
+    let req = empty_request_with_headers(Method::GET, "/auth/session", headers);
+    let resp = app.dispatch(req).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.json["session_id"].is_string(),
+        "session from the second Cookie field must resolve"
+    );
+}
+
+#[tokio::test]
 async fn test_get_session_response_does_not_contain_csrf_token() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

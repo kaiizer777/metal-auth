@@ -6,6 +6,9 @@ use crate::{
 };
 use http::{HeaderMap, HeaderValue};
 
+/// Name of the CSRF double-submit cookie. Reserved: no other cookie may use it.
+pub(crate) const CSRF_COOKIE_NAME: &str = "csrf_token";
+
 /// Trait abstracting access to session cookie configuration.
 ///
 /// Implemented for both [`Config`] and [`SessionConfig`], enabling cookie helpers
@@ -80,10 +83,12 @@ fn valid_token_chars(token: &str) -> bool {
 }
 
 /// Cookie names follow RFC 6265 `token`: letters, digits, and
-/// `!#$%&'*+-.^_`|~` only. `Config::validate` enforces this too; builders
-/// re-check defensively so an unvalidated `SessionConfig` can never produce
-/// a splittable `Set-Cookie`.
-fn valid_cookie_name(name: &str) -> bool {
+/// `!#$%&'*+-.^_`|~` only.
+///
+/// `SessionConfig::validate` and `OAuthConfig::validate` use this same
+/// predicate; builders re-check defensively so an unvalidated config can
+/// never produce a splittable `Set-Cookie`.
+pub(crate) fn valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -225,7 +230,7 @@ pub fn build_csrf_cookie(
         return Err(AppError::Internal);
     }
     let mut parts = vec![
-        format!("csrf_token={}", csrf_token),
+        format!("{CSRF_COOKIE_NAME}={}", csrf_token),
         format!("Path={}", sc.cookie_path()),
         // SameSite=Strict (stricter than session cookie — CSRF token warrants tighter policy).
         "SameSite=Strict".to_string(),
@@ -294,7 +299,7 @@ pub fn set_csrf_cookie(
 /// Returns `AppError::Internal` when the header value cannot be encoded.
 pub fn build_clear_csrf_cookie(sc: &impl SessionCookieSource) -> Result<HeaderValue, AppError> {
     let mut parts = vec![
-        "csrf_token=".to_string(),
+        format!("{CSRF_COOKIE_NAME}="),
         "Max-Age=0".to_string(),
         "Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_string(),
         format!("Path={}", sc.cookie_path()),
@@ -324,21 +329,172 @@ pub fn clear_csrf_cookie(sc: &impl SessionCookieSource) -> Result<HeaderValue, A
     build_clear_csrf_cookie(sc)
 }
 
-/// Extract the session cookie value from the `Cookie` header.
-pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
-    let cookie_header = headers.get("cookie")?.to_str().ok()?;
-    for pair in cookie_header.split(';') {
-        let pair = pair.trim();
-        if let Some((k, v)) = pair.split_once('=')
-            && k.trim() == cookie_name
-        {
-            let value = v.trim().to_string();
-            if !value.is_empty() {
-                return Some(value);
+/// Every `Cookie` header field joined in order with `"; "`.
+///
+/// RFC 7540 §8.1.2.5 lets a client or proxy split one cookie jar across
+/// several `Cookie` fields; consumers must see their concatenation, not just
+/// the first field. A field that is not valid header text is skipped, never
+/// fatal.
+pub(crate) fn joined_cookie_header(headers: &HeaderMap) -> Option<String> {
+    let mut joined: Option<String> = None;
+    for field in headers.get_all(http::header::COOKIE) {
+        let Ok(field) = field.to_str() else {
+            continue;
+        };
+        match joined {
+            Some(ref mut buffer) => {
+                buffer.push_str("; ");
+                buffer.push_str(field);
+            }
+            None => joined = Some(field.to_owned()),
+        }
+    }
+    joined
+}
+
+/// Outcome of resolving one cookie name from the joined `Cookie` header fields.
+///
+/// [`resolve_cookie`] returns this instead of an `Option` because `Ambiguous`
+/// is deliberately distinct from `Absent`: a consumer that treats both as "no
+/// cookie" can become fail-open, so security-sensitive callers must match on
+/// `Ambiguous` explicitly instead of collapsing to `Option`.
+#[derive(PartialEq, Eq)]
+pub enum CookieResolution {
+    /// No non-empty value for the requested cookie name was presented.
+    Absent,
+    /// Exactly one distinct non-empty value was presented.
+    ///
+    /// Identical duplicates collapse into this single value.
+    Unique(String),
+    /// Two or more distinct non-empty values were presented.
+    ///
+    /// No value can be chosen safely. Fail closed by rejecting or ignoring the
+    /// request; never treat this as "no cookie was presented".
+    Ambiguous,
+}
+
+// Manual `Debug`: `Unique` carries a live cookie value, which must never
+// reach logs or traces.
+impl std::fmt::Debug for CookieResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::Unique(_) => f.write_str("Unique([redacted])"),
+            Self::Ambiguous => f.write_str("Ambiguous"),
+        }
+    }
+}
+
+/// Resolve one cookie name from a joined `Cookie` header.
+///
+/// Empty values are ignored and identical duplicates count once. Two or more
+/// distinct non-empty values resolve to [`CookieResolution::Ambiguous`], never
+/// to a value, so a planted duplicate can never shadow the real cookie. The
+/// warning names the cookie only, never a value.
+fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
+    let mut resolved: Option<&str> = None;
+    for pair in joined.split(';') {
+        let Some((key, value)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() != name {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match resolved {
+            None => resolved = Some(value),
+            Some(previous) if previous == value => {}
+            Some(_) => {
+                tracing::warn!(event = "duplicate_cookie_rejected", cookie = %name);
+                return CookieResolution::Ambiguous;
             }
         }
     }
-    None
+    match resolved {
+        Some(value) => CookieResolution::Unique(value.to_string()),
+        None => CookieResolution::Absent,
+    }
+}
+
+/// Resolve one cookie by name from every `Cookie` header field, tri-state.
+///
+/// Fields are joined in order with `"; "` (RFC 7540 §8.1.2.5 lets a client or
+/// proxy split one cookie jar across several `Cookie` fields), then parsed as
+/// one header. This is the single parsing authority for session and CSRF
+/// cookies. The OAuth state cookie helper (`extract_state_cookie` in
+/// `src/oauth/state.rs`) still parses the header itself with first-match
+/// semantics.
+///
+/// # Fail-closed duplicate contract
+///
+/// - Empty values are ignored: `sid=` never shadows a real value.
+/// - Identical duplicates count once and resolve to [`CookieResolution::Unique`].
+/// - Two or more distinct non-empty values resolve to
+///   [`CookieResolution::Ambiguous`], never to one of them, so a planted
+///   duplicate can never shadow the real cookie.
+///
+/// A conflict is reported with a warning that names the cookie only, never a
+/// value. Callers that must fail closed on conflicts have to match on
+/// [`CookieResolution::Ambiguous`] themselves; [`read_session_cookie`] is the
+/// lossy wrapper that collapses it to `None`.
+///
+/// # Examples
+///
+/// ```
+/// use http::{HeaderMap, HeaderValue};
+/// use metal_auth::{CookieResolution, resolve_cookie};
+///
+/// let mut headers = HeaderMap::new();
+/// headers.insert("cookie", HeaderValue::from_static("theme=dark; sid=abc123"));
+/// assert_eq!(
+///     resolve_cookie(&headers, "sid"),
+///     CookieResolution::Unique("abc123".to_string())
+/// );
+/// assert_eq!(resolve_cookie(&headers, "missing"), CookieResolution::Absent);
+///
+/// let mut conflicting = HeaderMap::new();
+/// conflicting.append("cookie", HeaderValue::from_static("sid=first"));
+/// conflicting.append("cookie", HeaderValue::from_static("sid=second"));
+/// assert_eq!(
+///     resolve_cookie(&conflicting, "sid"),
+///     CookieResolution::Ambiguous
+/// );
+/// ```
+#[must_use]
+pub fn resolve_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolution {
+    let Some(joined) = joined_cookie_header(headers) else {
+        return CookieResolution::Absent;
+    };
+    resolve_cookie_value(&joined, cookie_name)
+}
+
+/// Lossy `Option` collapse of [`resolve_cookie`]: `Absent` and `Ambiguous`
+/// both become `None`.
+///
+/// Kept for consumers whose only decision is "is there one usable value";
+/// anything that must distinguish a conflicting cookie uses `resolve_cookie`.
+pub(crate) fn read_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    match resolve_cookie(headers, cookie_name) {
+        CookieResolution::Unique(value) => Some(value),
+        CookieResolution::Absent | CookieResolution::Ambiguous => None,
+    }
+}
+
+/// Extract a session cookie value from every `Cookie` header field.
+///
+/// Fields are joined in order, then resolved under the fail-closed duplicate
+/// contract of [`resolve_cookie`].
+///
+/// This is the lossy `Option` wrapper: `None` collapses both
+/// [`CookieResolution::Absent`] and [`CookieResolution::Ambiguous`]. Callers
+/// whose decision must fail closed on conflicting duplicates (authentication,
+/// revocation) must call [`resolve_cookie`] and handle
+/// [`CookieResolution::Ambiguous`] explicitly.
+pub fn read_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> {
+    read_cookie(headers, cookie_name)
 }
 
 #[cfg(test)]
@@ -514,6 +670,16 @@ mod tests {
     }
 
     #[test]
+    fn csrf_builders_use_the_csrf_cookie_constant() {
+        let cfg = test_config();
+        let set = set_csrf_cookie(&cfg, "tok123").expect("hex token encodes");
+        let clear = clear_csrf_cookie(&cfg).expect("clear csrf cookie encodes");
+        let prefix = format!("{CSRF_COOKIE_NAME}=");
+        assert!(set.to_str().unwrap().starts_with(&prefix));
+        assert!(clear.to_str().unwrap().starts_with(&prefix));
+    }
+
+    #[test]
     fn test_clear_csrf_cookie() {
         let cfg = test_config();
         let cookie = clear_csrf_cookie(&cfg).expect("clear csrf cookie encodes");
@@ -580,13 +746,160 @@ mod tests {
         );
     }
 
+    fn append_cookie(headers: &mut HeaderMap, field: &'static str) {
+        headers.append(http::header::COOKIE, HeaderValue::from_static(field));
+    }
+
     #[test]
-    fn first_duplicate_cookie_wins() {
+    fn joins_cookie_fields_in_order() {
         let mut headers = HeaderMap::new();
-        headers.insert("cookie", HeaderValue::from_static("sid=first; sid=second"));
+        assert_eq!(joined_cookie_header(&headers), None);
+
+        append_cookie(&mut headers, "a=1");
+        append_cookie(&mut headers, "b=2; c=3");
+        assert_eq!(
+            joined_cookie_header(&headers).as_deref(),
+            Some("a=1; b=2; c=3")
+        );
+    }
+
+    #[test]
+    fn reads_cookie_from_later_header_field() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "theme=dark");
+        append_cookie(&mut headers, "sid=from_second");
         assert_eq!(
             read_session_cookie(&headers, "sid"),
-            Some("first".to_string())
+            Some("from_second".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_identical_values_resolve() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=same; theme=dark");
+        append_cookie(&mut headers, "sid=same");
+        assert_eq!(
+            read_session_cookie(&headers, "sid"),
+            Some("same".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_distinct_values_fail_closed_within_one_field() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_static("sid=first; sid=second"));
+        assert_eq!(read_session_cookie(&headers, "sid"), None);
+    }
+
+    #[test]
+    fn duplicate_distinct_values_fail_closed_across_fields() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=first");
+        append_cookie(&mut headers, "sid=second");
+        assert_eq!(read_session_cookie(&headers, "sid"), None);
+    }
+
+    #[test]
+    fn empty_values_never_shadow_a_real_one() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=; sid=real");
+        append_cookie(&mut headers, "sid=");
+        assert_eq!(
+            read_session_cookie(&headers, "sid"),
+            Some("real".to_string())
+        );
+
+        let mut only_empty = HeaderMap::new();
+        append_cookie(&mut only_empty, "sid=; sid=");
+        assert_eq!(read_session_cookie(&only_empty, "sid"), None);
+    }
+
+    #[test]
+    fn skips_non_utf8_cookie_field() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"sid=\x80\x81").expect("obs-text is a valid header value"),
+        );
+        append_cookie(&mut headers, "sid=good");
+        assert_eq!(
+            read_session_cookie(&headers, "sid"),
+            Some("good".to_string())
+        );
+    }
+
+    #[test]
+    fn tri_state_absent_without_a_matching_cookie() {
+        let headers = HeaderMap::new();
+        assert_eq!(resolve_cookie(&headers, "sid"), CookieResolution::Absent);
+
+        let mut other = HeaderMap::new();
+        other.insert("cookie", HeaderValue::from_static("theme=dark"));
+        assert_eq!(resolve_cookie(&other, "sid"), CookieResolution::Absent);
+    }
+
+    #[test]
+    fn tri_state_absent_for_empty_values_only() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=; sid=");
+        assert_eq!(resolve_cookie(&headers, "sid"), CookieResolution::Absent);
+    }
+
+    #[test]
+    fn tri_state_unique_for_one_value_and_identical_duplicates() {
+        let mut single = HeaderMap::new();
+        append_cookie(&mut single, "sid=only");
+        assert_eq!(
+            resolve_cookie(&single, "sid"),
+            CookieResolution::Unique("only".to_string())
+        );
+
+        let mut identical = HeaderMap::new();
+        append_cookie(&mut identical, "sid=same");
+        append_cookie(&mut identical, "sid=same");
+        assert_eq!(
+            resolve_cookie(&identical, "sid"),
+            CookieResolution::Unique("same".to_string())
+        );
+    }
+
+    #[test]
+    fn tri_state_ambiguous_for_distinct_values_within_one_field() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_static("sid=first; sid=second"));
+        assert_eq!(resolve_cookie(&headers, "sid"), CookieResolution::Ambiguous);
+    }
+
+    #[test]
+    fn tri_state_ambiguous_for_distinct_values_across_fields() {
+        let mut headers = HeaderMap::new();
+        append_cookie(&mut headers, "sid=first");
+        append_cookie(&mut headers, "sid=second");
+        assert_eq!(resolve_cookie(&headers, "sid"), CookieResolution::Ambiguous);
+    }
+
+    #[test]
+    fn debug_redacts_unique_cookie_value() {
+        let rendered = format!("{:?}", CookieResolution::Unique("secret-token".to_string()));
+        assert!(!rendered.contains("secret-token"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+
+        assert_eq!(format!("{:?}", CookieResolution::Absent), "Absent");
+        assert_eq!(format!("{:?}", CookieResolution::Ambiguous), "Ambiguous");
+    }
+
+    #[test]
+    fn tri_state_skips_non_utf8_cookie_field() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"sid=\x80\x81").expect("obs-text is a valid header value"),
+        );
+        append_cookie(&mut headers, "sid=good");
+        assert_eq!(
+            resolve_cookie(&headers, "sid"),
+            CookieResolution::Unique("good".to_string())
         );
     }
 }

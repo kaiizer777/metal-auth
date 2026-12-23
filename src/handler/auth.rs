@@ -36,8 +36,8 @@ use crate::{
         SessionService,
         bearer::read_bearer_token,
         cookie::{
-            clear_csrf_cookie, clear_session_cookie, read_session_cookie, set_csrf_cookie,
-            set_session_cookie,
+            CookieResolution, clear_csrf_cookie, clear_session_cookie, resolve_cookie,
+            set_csrf_cookie, set_session_cookie,
         },
     },
     totp::service::TotpService,
@@ -653,14 +653,21 @@ async fn issue_session_after_gate(
 /// POST /auth/logout
 ///
 /// Revokes the session server-side through the auth service. Both cookies
-/// are cleared only when CSRF middleware propagated the validated session
-/// matching the presented session cookie; dead-session, bearer-only, and
-/// bare-mount logouts revoke idempotently and stay 204 with no `Set-Cookie`.
+/// are cleared when CSRF middleware propagated the validated session
+/// matching the presented session cookie, or when a bearer token makes an
+/// ambiguous cookie's logout identifiable; otherwise the logout revokes
+/// idempotently and stays 204 with no `Set-Cookie`.
+/// Two distinct session cookie values are rejected with `SessionInvalid`
+/// unless a bearer token is also presented: no cookie value can be safely
+/// chosen for revocation, but the bearer session is identifiable and is
+/// revoked (with cookies cleared) instead.
 ///
 /// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
 /// no CSRF middleware, so a cross-site POST can force a logout (revocation
 /// only — it cannot clear cookies). The hardened mount wraps it in
-/// `csrf_middleware`; prefer that mount.
+/// `csrf_middleware`; prefer that mount. There, the bearer fallback above is
+/// unreachable: `csrf_middleware` rejects an ambiguous session cookie before
+/// this handler runs.
 /// Neutral logout operation.
 pub async fn logout_op(
     state: &AuthHandlerState,
@@ -686,15 +693,33 @@ pub async fn logout_op(
         .as_ref()
         .map_or("sid", |c| c.session.cookie_name.as_str());
 
-    let cookie_raw_id = read_session_cookie(&ctx.headers, cookie_name);
+    let cookie_resolution = resolve_cookie(&ctx.headers, cookie_name);
+    let bearer_raw_id = read_bearer_token(&ctx.headers);
+    let cookie_ambiguous = matches!(cookie_resolution, CookieResolution::Ambiguous);
+
+    let cookie_raw_id = match cookie_resolution {
+        CookieResolution::Absent => None,
+        CookieResolution::Unique(raw) => Some(raw),
+        CookieResolution::Ambiguous => {
+            tracing::warn!(event = "logout_session_cookie_ambiguous");
+            // An ambiguous cookie identifies nothing, but a bearer token is
+            // fully identifiable: revoke that instead of failing closed.
+            // Nothing is ever derived from the ambiguous cookie itself.
+            if bearer_raw_id.is_none() {
+                return Err(OpError::from(AppError::SessionInvalid));
+            }
+            None
+        }
+    };
     // Revocation below is unconditional on a presented credential; clearing
-    // additionally requires the middleware-propagated session to match it.
+    // additionally requires the middleware-propagated session to match it, or
+    // an identifiable bearer when the cookie cannot be resolved.
     let clears_cookies = bound_session.is_some_and(|session| {
         cookie_raw_id
             .as_deref()
             .is_some_and(|raw| session.token_hash == SessionService::hash_raw_id(raw))
-    });
-    let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&ctx.headers));
+    }) || (cookie_ambiguous && bearer_raw_id.is_some());
+    let raw_id_opt = cookie_raw_id.or(bearer_raw_id);
 
     let Some(ref raw_id) = raw_id_opt else {
         // Unauthenticated logout: return 204 without revoking credentials or clearing
@@ -2307,6 +2332,185 @@ mod tests {
         assert_eq!(
             remaining, 0,
             "bare-router logout must delete the session row"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_rejects_ambiguous_session_cookie() {
+        let state = create_test_state();
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(header::COOKIE, "sid=two".parse().unwrap());
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("an ambiguous session cookie must not be treated as absent");
+        assert!(matches!(error.error, AppError::SessionInvalid));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_with_ambiguous_cookie_and_bearer_attempts_revocation() {
+        // Unreachable store: reaching revocation must surface a store error,
+        // never the cookie rejection that would skip it.
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(header::COOKIE, "sid=two".parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-token"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("an unreachable store must surface as an error");
+        assert!(
+            !matches!(error.error, AppError::SessionInvalid),
+            "the bearer must reach revocation even when the cookie is ambiguous"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_rejects_ambiguous_session_cookie_without_revoking() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool.clone());
+        let email = format!("ambiguous_logout_{}@example.com", uuid::Uuid::new_v4());
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let token_hash = SessionService::hash_raw_id(&raw_id);
+
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={raw_id}; sid=conflicting"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "an ambiguous session cookie must never claim a successful logout"
+        );
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(
+            remaining, 1,
+            "no value can be safely chosen for revocation, so the session must survive"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_with_ambiguous_cookie_revokes_the_bearer_session() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        state.config = Some(Arc::new(Config::default()));
+        let email = format!(
+            "ambiguous_bearer_logout_{}@example.com",
+            uuid::Uuid::new_v4()
+        );
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        // Two real sessions with distinct raw ids, so a revocation derived
+        // from the ambiguous cookie cannot coincidentally hit the bearer's row.
+        let (_cookie_session, cookie_raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("cookie session");
+        let (_bearer_session, bearer_raw_id) = sessions
+            .create_session(user_id, "bearer", None, None)
+            .await
+            .expect("bearer session");
+        let bearer_token_hash = SessionService::hash_raw_id(&bearer_raw_id);
+
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(
+                header::COOKIE,
+                format!("sid={cookie_raw_id}; sid=conflicting"),
+            )
+            .header(header::AUTHORIZATION, format!("Bearer {bearer_raw_id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "an identifiable bearer must not be suppressed by an ambiguous cookie"
+        );
+        assert!(
+            resp.headers().contains_key(header::SET_COOKIE),
+            "a logout that revokes an identified session must clear cookies"
+        );
+
+        let bearer_remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&bearer_token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("count bearer sessions");
+        assert_eq!(
+            bearer_remaining, 0,
+            "the bearer session is identifiable and must be revoked"
+        );
+        sessions.get_session(&cookie_raw_id).await.expect(
+            "the cookie-backed session must survive: nothing derived from the ambiguous cookie is revocable",
         );
     }
 

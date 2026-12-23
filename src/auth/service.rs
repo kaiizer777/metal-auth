@@ -812,6 +812,7 @@ impl AuthServiceImpl {
     /// Performance & Security:
     /// Atomically consumes token via DELETE RETURNING before computing Argon2id hash
     /// with zero open DB connection, eliminating pool starvation and CPU exhaustion DoS.
+    /// Marks the email verified on success: the reset link proves mailbox possession.
     /// Revokes ALL remaining reset tokens and pending 2FA challenges for the user on success.
     pub async fn reset_password(&self, token: &str, new_password: &str) -> AppResult<()> {
         validate_password(new_password, &self.config)?;

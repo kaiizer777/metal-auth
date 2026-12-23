@@ -847,6 +847,19 @@ pub async fn resend_verification_op(
         return Err(rate_limit_error(rejection).into());
     }
 
+    let user_agent = ctx
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+
+    tracing::info!(
+        target: "security_event",
+        event = "verification_resend_requested",
+        ip = %ip,
+        user_agent = %user_agent,
+    );
+
     state.service.resend_verification(&req.email).await?;
     Ok(HttpReply::json(
         StatusCode::OK,

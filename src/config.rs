@@ -390,6 +390,14 @@ impl Config {
                 reason: "must not match the CSRF cookie name",
             });
         }
+        // The 2FA callback sets the TOTP challenge cookie and clears the state
+        // cookie in the same response; a shared name deletes the fresh challenge.
+        if self.oauth.state_cookie_name == TOTP_CHALLENGE_COOKIE {
+            return Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                reason: "must not match the TOTP challenge cookie name",
+            });
+        }
         Ok(())
     }
 
@@ -3521,6 +3529,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn oauth_state_cookie_name_must_not_collide_with_totp_challenge_cookie() {
+        let mut cfg = test_infra_config();
+        cfg.oauth.state_cookie_name = TOTP_CHALLENGE_COOKIE.into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "oauth.state_cookie_name",
+                ..
+            })
+        ));
+
+        cfg.oauth.state_cookie_name = format!("__Host-{TOTP_CHALLENGE_COOKIE}");
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

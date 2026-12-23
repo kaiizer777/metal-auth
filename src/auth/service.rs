@@ -39,7 +39,7 @@ use crate::{
     auth::models::{validate_email, validate_password},
     config::AppConfig,
     crypto::{
-        argon2::{generate_dummy_hash, hash_password, verify_password},
+        argon2::{generate_dummy_hash, hash_password, needs_rehash, verify_password},
         token::{generate_token, hash_token},
     },
     db::{DatabaseStore, models::is_unusable_password_hash},
@@ -82,8 +82,11 @@ pub struct AuthServiceImpl {
     store: Arc<dyn DatabaseStore>,
     pub config: Arc<AppConfig>,
     /// Pre-computed dummy PHC string used on login when no user row is found.
-    /// Hashed at construction with the SAME Argon2 params as `config` — a param
-    /// mismatch would still leak existence via timing delta.
+    /// Hashed at construction with the SAME Argon2 params as `config`, which is
+    /// exact parity for stored hashes at the current parameters. A stored hash
+    /// from an older generation verifies at its own cost until it is rehashed
+    /// on its next successful login; that migration window is a documented
+    /// residual, not closed by this field.
     dummy_hash: String,
     dispatcher: Arc<EmailDispatcher>,
     // Test-only proof of dummy reset-work invocation; never in Debug/logs/responses.
@@ -250,6 +253,68 @@ impl AuthServiceImpl {
         }
     }
 
+    /// Rehash a verified credential whose PHC parameters predate the configured
+    /// Argon2 parameters; returns the live hash to use as the credential proof.
+    ///
+    /// Argon2 runs off-lock. The write is a compare-and-swap in a short
+    /// transaction that locks the user row and updates only when the stored hash
+    /// still equals the one that was verified: a concurrent password change loses
+    /// the swap, and the login fails rather than minting a session for a
+    /// superseded password.
+    async fn rehash_if_stale(
+        &self,
+        user_id: Uuid,
+        verified_hash: &str,
+        password: &str,
+    ) -> AppResult<String> {
+        if !needs_rehash(verified_hash, &self.config)? {
+            return Ok(verified_hash.to_string());
+        }
+
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                event = "argon2_parameters_stale",
+                "a stored password hash uses non-current Argon2 parameters; rehashing on \
+                 successful login. Until every account has logged in, login timing can \
+                 differ between unknown accounts and not-yet-rehashed ones."
+            );
+        });
+
+        let config = Arc::clone(&self.config);
+        let pw = password.to_string();
+        let new_hash = tokio::task::spawn_blocking(move || hash_password(&pw, &config))
+            .await
+            .map_err(|_| AppError::Internal)??;
+
+        let store = self.store.clone();
+        let verified_hash = verified_hash.to_string();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let new_hash = new_hash.clone();
+            let verified_hash = verified_hash.clone();
+            async move {
+                let mut tx = store.begin().await?;
+
+                let current = tx.users().get_password_hash_locked(user_id).await?;
+                if current.as_deref() != Some(verified_hash.as_str()) {
+                    let _ = tx.rollback().await;
+                    // Same shape as a wrong password: no oracle for "existed, then changed".
+                    return Err(AppError::InvalidCredentials);
+                }
+
+                if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
+                tx.commit().await?;
+                Ok(new_hash)
+            }
+        })
+        .await
+    }
+
     /// Best-effort dummy reset work for an unregistered email: mirrors the
     /// registered transaction's lock-select, prior-token delete, and outbox
     /// insert against a fresh random user id, then rolls back. The token
@@ -348,7 +413,9 @@ impl AuthServiceImpl {
     /// The snapshot lets session creation re-check credential freshness inside
     /// the user-row lock (cheap string compare, no Argon2 under the lock), so a
     /// password reset committing between verification and session insert cannot
-    /// be bypassed. Argon2 work stays outside any lock, as before.
+    /// be bypassed. Argon2 work stays outside any lock, as before. A stored hash
+    /// at non-current Argon2 parameters is rehashed after a successful verify,
+    /// and the returned snapshot is the live post-update hash.
     pub async fn login_with_proof(
         &self,
         email: &str,
@@ -397,6 +464,12 @@ impl AuthServiceImpl {
                 if self.config.require_email_verification && !email_verified {
                     return Err(AppError::InvalidCredentials);
                 }
+
+                // Converge the stored hash to the configured cost: the returned
+                // hash is the live post-update credential, never the stale one.
+                let credential_hash = self
+                    .rehash_if_stale(user_id, &credential_hash, password)
+                    .await?;
 
                 Ok(AuthenticatedLogin {
                     user_id,
@@ -1691,6 +1764,126 @@ mod tests {
             outbox_row.get::<i64, _>("cnt"),
             0,
             "dummy outbox row must be rolled back"
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn seed_verified_user(ctx: &DbTestContext, email: &str, hash: &str) -> Uuid {
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",
+        )
+        .bind(email)
+        .bind(hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("seed user");
+        row.get("id")
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn stored_hash(ctx: &DbTestContext, user_id: Uuid) -> String {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("read stored hash")
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_rehashes_a_hash_from_older_argon2_params() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("rehash_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        // Cheaper than the service's configured parameters.
+        let old_hash =
+            crate::crypto::argon2::hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        let user_id = seed_verified_user(&ctx, &email, &old_hash).await;
+
+        let proof = ctx
+            .service
+            .login_with_proof(&email, &password)
+            .await
+            .expect("login succeeds");
+
+        let stored = stored_hash(&ctx, user_id).await;
+        let config = &ctx.service.config;
+        assert!(
+            stored.starts_with(&format!(
+                "$argon2id$v=19$m={},t={},p={}$",
+                config.argon2_m_cost, config.argon2_t_cost, config.argon2_p_cost
+            )),
+            "stored hash must converge to the configured params: {stored}"
+        );
+        assert_eq!(
+            proof.credential_hash, stored,
+            "the credential proof must be the live post-update hash"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn wrong_password_never_rehashes() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("norehash_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let old_hash =
+            crate::crypto::argon2::hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        let user_id = seed_verified_user(&ctx, &email, &old_hash).await;
+
+        let result = ctx
+            .service
+            .login_with_proof(&email, &fixture_password())
+            .await;
+
+        assert!(matches!(result, Err(AppError::InvalidCredentials)));
+        assert_eq!(
+            stored_hash(&ctx, user_id).await,
+            old_hash,
+            "a failed verify must not touch the stored hash"
+        );
+    }
+
+    /// A password reset committing after the verify but before the rehash write must win:
+    /// the CAS fails, no credential proof is returned, and the reset's hash survives.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn rehash_losing_the_cas_issues_no_credential() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("cas_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let verified_hash =
+            crate::crypto::argon2::hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        let user_id = seed_verified_user(&ctx, &email, &verified_hash).await;
+
+        // The concurrent reset commits a new hash after verification.
+        let reset_hash = hash_password(&password, &ctx.service.config).unwrap();
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(&reset_hash)
+            .bind(user_id)
+            .execute(&ctx.pool)
+            .await
+            .expect("simulate concurrent reset");
+
+        let result = ctx
+            .service
+            .rehash_if_stale(user_id, &verified_hash, &password)
+            .await;
+
+        assert!(
+            matches!(result, Err(AppError::InvalidCredentials)),
+            "a stale proof must not yield a credential: {result:?}"
+        );
+        assert_eq!(
+            stored_hash(&ctx, user_id).await,
+            reset_hash,
+            "the concurrent reset's hash must survive the lost CAS"
         );
     }
 

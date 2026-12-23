@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use metal_auth::{
-    AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
+    AppConfig, AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
     crypto::{argon2::hash_password, token::generate_token},
     handler::create_router,
 };
@@ -2711,6 +2711,11 @@ async fn test_rate_limit_reset_confirm() {
 ///
 /// Asserts that dummy Argon2 verification is invoked on unknown email, preventing timing-based enumeration.
 /// Uses interleaved multi-sample median comparison to eliminate single-sample scheduler-pause flakiness.
+///
+/// The stored hash is seeded from an older parameter generation and converged with one
+/// successful login first, so this measures the post-rehash steady state. Residual it does
+/// NOT cover: the migration window itself (a stale hash before its first successful login),
+/// where the stored row verifies cheaper than the current-parameter dummy.
 #[tokio::test]
 async fn test_login_timing_parity_unknown_vs_wrong() {
     let _guard = DB_LOCK.lock().await;
@@ -2721,7 +2726,13 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
     let email = format!("timing_{}@example.com", Uuid::new_v4());
     let password = dynamic_test_password();
     let config = ctx.state.auth_service.config.clone();
-    let password_hash = hash_password(&password, &config).unwrap();
+    let stale_config = AppConfig {
+        argon2_m_cost: 8192,
+        argon2_t_cost: 1,
+        argon2_p_cost: 1,
+        ..config.as_ref().clone()
+    };
+    let password_hash = hash_password(&password, &stale_config).unwrap();
 
     sqlx::query("INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true)")
         .bind(&email)
@@ -2729,6 +2740,27 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
         .execute(&ctx.pool)
         .await
         .unwrap();
+
+    // Converge the stored hash: rehash-on-login must bring it to the current parameters.
+    let req = json_request(
+        Method::POST,
+        "/auth/login",
+        json!({"email": email, "password": password}),
+    );
+    let resp = ctx.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stored: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(
+        stored.starts_with(&format!(
+            "$argon2id$v=19$m={},t={},p={}$",
+            config.argon2_m_cost, config.argon2_t_cost, config.argon2_p_cost
+        )),
+        "a successful login must rehash a stale stored hash: {stored}"
+    );
 
     let wrong_password = dynamic_test_password();
     let unknown_email = format!("unknown_timing_{}@example.com", Uuid::new_v4());

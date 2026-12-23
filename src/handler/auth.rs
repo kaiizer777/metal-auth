@@ -131,11 +131,13 @@ pub(crate) async fn method_not_allowed() -> impl IntoResponse {
 /// this bare router enforces the same limits as the hardened mount; an
 /// invalid (zero-window) enabled config is rejected at build.
 ///
-/// Fails at startup when `config` has no usable TOTP key. This router has no session
-/// service and mounts no `/totp/verify` or `/totp/backup` route, so it cannot redeem a
-/// challenge: a TOTP-enabled login is refused here instead of answered with a token that
-/// nothing on this router can consume. Serve 2FA through [`routes_with_app_state`] (or
-/// [`crate::handler::create_router`]), which mount the TOTP routes alongside.
+/// Fails at startup when `config` has no usable TOTP key. The router carries a
+/// session service built from the same store and config, so a password login
+/// completes and delivers its credential (session cookie or bearer token). It
+/// mounts no `/totp/verify` or `/totp/backup` route, so a TOTP-enabled login
+/// answers with a challenge this router cannot redeem: serve 2FA through
+/// [`routes_with_app_state`] (or [`crate::handler::create_router`]), which mount
+/// the TOTP routes alongside.
 #[cfg(feature = "axum")]
 pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Router, AppError> {
     config.validate().map_err(AppError::Config)?;
@@ -149,9 +151,13 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         Arc::clone(&service.config),
     ));
     let rate_limiter = build_rate_limiter(&config, &service)?;
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(service.store()),
+        Arc::clone(&config),
+    ));
     routes_with_state(AuthHandlerState {
         service,
-        session_service: None,
+        session_service: Some(session_service),
         rate_limiter: Some(rate_limiter),
         config: Some(config),
         totp_service,
@@ -386,10 +392,11 @@ pub async fn signup(
 /// Returns 200 with `user_id` (and token if bearer) on success.
 /// Sets HttpOnly session cookie and SameSite=Strict CSRF cookie for cookie sessions.
 /// Returns 401 for wrong password OR unknown email (identical response — anti-enum).
-/// Returns 403 when `require_email_verification = true` and email unverified.
+/// Returns 401 when `require_email_verification = true` and email unverified.
 /// Returns 429 when login rate limit is exceeded.
-/// Returns 500 when the account has 2FA enabled but this router carries no session
-/// service, and therefore no route that could redeem the challenge.
+/// Returns 500 when no credential can be delivered: no session service, or a cookie
+/// session without cookie config. A 200 always carries a session cookie, a bearer
+/// token, or a 2FA challenge.
 /// Neutral login operation.
 pub async fn login_op(
     state: &AuthHandlerState,
@@ -460,24 +467,14 @@ pub async fn login_op(
     // Second factor gate: password verified, no session until the code is accepted.
     // Fail closed: an unavailable service or lookup error aborts login, never bypasses it.
     let Some(session_service) = &state.session_service else {
-        // Without a session service this router also has no way to redeem a challenge,
-        // so it must not hand one out at all.
-        return match state.totp_service.is_totp_enabled(user_id).await {
-            Ok(false) => Ok(HttpReply::json(
-                StatusCode::OK,
-                &LoginResponse::new(user_id),
-            )?),
-            Ok(true) => {
-                tracing::error!(
-                    event = "two_factor_unavailable",
-                    reason = "router_without_session_service",
-                    user_id = %user_id,
-                    "login refused: this router cannot redeem a totp challenge"
-                );
-                Err(AppError::Internal.into())
-            }
-            Err(e) => Err(e.into()),
-        };
+        // No session service means no route to a credential: never report success,
+        // and never hand out a challenge nothing here could redeem.
+        tracing::error!(
+            event = "login_refused",
+            reason = "router_without_session_service",
+            user_id = %user_id,
+        );
+        return Err(AppError::Internal.into());
     };
 
     let is_bearer = ctx
@@ -487,6 +484,17 @@ pub async fn login_op(
         .is_some_and(|s| s.eq_ignore_ascii_case("bearer"));
 
     let session_type = if is_bearer { "bearer" } else { "cookie" };
+
+    // A cookie-mode credential is only delivered as a Set-Cookie, which needs the cookie
+    // config: refuse before minting a session that could never reach the client.
+    if !is_bearer && state.config.is_none() {
+        tracing::error!(
+            event = "login_refused",
+            reason = "cookie_mode_without_config",
+            user_id = %user_id,
+        );
+        return Err(AppError::Internal.into());
+    }
 
     let outcome = issue_session_after_gate(
         session_service,
@@ -553,14 +561,21 @@ pub async fn login_op(
     let mut reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
     // Cookie attachment fails closed: an encoding failure is a server-side bug (tokens are
     // hex) and becomes a 500, never an empty Set-Cookie.
-    if let Some(cfg) = &state.config {
-        reply = reply.with_header(
-            header::SET_COOKIE,
-            set_session_cookie(cfg.as_ref(), raw_id.as_str())?,
+    let Some(cfg) = &state.config else {
+        // Unreachable after the pre-check above; kept as a fail-closed backstop.
+        tracing::error!(
+            event = "login_refused",
+            reason = "cookie_mode_without_config",
+            user_id = %user_id,
         );
-        if let Some(csrf) = session.csrf_token.as_deref() {
-            reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(cfg.as_ref(), csrf)?);
-        }
+        return Err(AppError::Internal.into());
+    };
+    reply = reply.with_header(
+        header::SET_COOKIE,
+        set_session_cookie(cfg.as_ref(), raw_id.as_str())?,
+    );
+    if let Some(csrf) = session.csrf_token.as_deref() {
+        reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(cfg.as_ref(), csrf)?);
     }
     Ok(reply)
 }
@@ -2061,6 +2076,162 @@ mod tests {
             .await
             .expect("DATABASE_URL is set, so the DB-backed test must connect"),
         )
+    }
+
+    /// Inserts a verified user whose hash matches `config`'s Argon2 parameters.
+    #[cfg(feature = "postgres")]
+    async fn seed_verified_user(pool: &PgPool, config: &AppConfig) -> (Uuid, String, String) {
+        use sqlx::Row;
+
+        let email = format!("login_{}@example.com", Uuid::new_v4());
+        let password = "SecurePassword123!".to_string();
+        let hash = crate::crypto::argon2::hash_password(&password, config).unwrap();
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&hash)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (row.get("id"), email, password)
+    }
+
+    #[cfg(feature = "postgres")]
+    fn login_context() -> RequestContext {
+        RequestContext::new(HeaderMap::new(), None)
+    }
+
+    /// The bare mount used to answer a correct password with 200 and no credential.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_login_mount_delivers_a_session_cookie() {
+        use tower::ServiceExt;
+
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool.clone());
+        let (_user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+
+        let config = Config {
+            totp: crate::config::TotpConfig {
+                encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
+                ..crate::config::TotpConfig::default()
+            },
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: false,
+                ..crate::config::RateLimitConfig::default()
+            },
+            ..Config::default()
+        };
+        let cookie_name = config.session.cookie_name.clone();
+        let app = routes(state.service.clone(), Arc::new(config)).expect("bare routes");
+
+        let resp = app
+            .oneshot(post_json(
+                "/login",
+                &unique_peer_ip(),
+                serde_json::json!({ "email": email, "password": password }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            set_cookies
+                .iter()
+                .any(|cookie| cookie.starts_with(&format!("{cookie_name}="))),
+            "a 200 login must deliver its session cookie: {set_cookies:?}"
+        );
+    }
+
+    /// Direct callers of `login_op` get the same guarantee: a login that cannot
+    /// route a credential is an error, never a 200.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_op_never_succeeds_without_a_session_service() {
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        let (_user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+        state.session_service = None;
+
+        let result = login_op(&state, &login_context(), LoginRequest { email, password }).await;
+
+        assert!(
+            result.is_err(),
+            "a login that cannot issue a credential must not report success"
+        );
+    }
+
+    /// Cookie mode without cookie config used to return 200 with no Set-Cookie
+    /// (and a live session row nobody could use).
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_op_cookie_mode_requires_config_and_mints_nothing() {
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        let (user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+        state.session_service = Some(Arc::new(SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        )));
+        state.config = None;
+
+        let result = login_op(&state, &login_context(), LoginRequest { email, password }).await;
+
+        assert!(result.is_err(), "cookie mode without config must fail");
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions, 0,
+            "no session may be minted without a deliverable"
+        );
+    }
+
+    /// Bearer mode delivers the token in the body, so it needs no cookie config.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_op_bearer_mode_returns_the_token_without_config() {
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        let (_user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+        state.session_service = Some(Arc::new(SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        )));
+        state.config = None;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-auth-type", "bearer".parse().unwrap());
+        let ctx = RequestContext::new(headers, None);
+
+        let reply = login_op(&state, &ctx, LoginRequest { email, password })
+            .await
+            .expect("bearer login delivers its token");
+
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(
+            body["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty()),
+            "bearer login must return the token in the body: {body}"
+        );
     }
 
     /// A rate-limit config with one trusted proxy hop so each test can isolate its IP key.

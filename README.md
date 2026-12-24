@@ -46,9 +46,11 @@ cannot sign in.
 
 **Session cookie:** the default session cookie name is `sid` and is unchanged. It carries no
 `__Host-`/`__Secure-` prefix, so the browser prefix protections (notably against subdomain
-cookie tossing) do not apply; startup logs a warning for any unprefixed name. Prefer a
-`__Host-` name where the deployment satisfies its rules (Secure attribute, `Path=/`, no Domain
-attribute). Renaming the cookie signs existing sessions out.
+cookie tossing) do not apply; startup logs a warning for any unprefixed name. Prefix
+recognition is case-insensitive (RFC 6265bis), so any name matching `__Host-`/`__Secure-`
+in non-canonical casing is rejected at startup. Prefer a canonical `__Host-` name where the
+deployment satisfies its rules (Secure attribute, `Path=/`, no Domain attribute). Renaming
+the cookie signs existing sessions out.
 
 ---
 

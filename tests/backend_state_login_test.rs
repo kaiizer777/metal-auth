@@ -1365,6 +1365,155 @@ async fn unregistered_resend_skips_outbox_without_rollback() {
     );
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[tokio::test]
+async fn verify_email_fails_closed_without_transactions() {
+    let backend = active_fake_backend();
+    let fake = Arc::new(FakeStore::new_non_transactional(backend));
+    let store: Arc<dyn DatabaseStore> = fake.clone();
+    let state = metal_auth::AppState::new_with_store(store.clone(), fake_config(backend))
+        .expect("fake AppState builds");
+    let email = format!("verify_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "$argon2id$unused")
+        .await
+        .expect("seed user");
+    store
+        .oauth()
+        .link_account(user.id, "facebook", "fb-verify-sub", &email)
+        .await
+        .expect("seed oauth link");
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            "session-hash",
+            "cookie",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("seed session");
+    let (raw_token, token_hash) = metal_auth::crypto::generate_token();
+    store
+        .tokens()
+        .create_verification_token(
+            user.id,
+            &token_hash,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("seed verification token");
+
+    let result = state.auth_service.verify_email(&raw_token).await;
+    assert!(
+        matches!(result, Err(AppError::TransactionNotSupported)),
+        "non-transactional verify must fail closed"
+    );
+    let data = lock(&fake.root).expect("lock fake store");
+    let stored_user = data
+        .users
+        .iter()
+        .find(|candidate| candidate.id == user.id)
+        .expect("seeded user");
+    assert!(
+        !stored_user.email_verified,
+        "failed verify must not mark the email verified"
+    );
+    assert_eq!(
+        data.verification_tokens.len(),
+        1,
+        "failed verify must leave the token usable"
+    );
+    assert_eq!(
+        data.oauth_accounts.len(),
+        1,
+        "failed verify must keep the oauth link intact"
+    );
+    assert_eq!(
+        data.sessions.len(),
+        1,
+        "failed verify must not revoke sessions"
+    );
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[tokio::test]
+async fn reset_password_fails_closed_without_transactions() {
+    let backend = active_fake_backend();
+    let fake = Arc::new(FakeStore::new_non_transactional(backend));
+    let store: Arc<dyn DatabaseStore> = fake.clone();
+    let state = metal_auth::AppState::new_with_store(store.clone(), fake_config(backend))
+        .expect("fake AppState builds");
+    let email = format!("reset_{}@example.com", Uuid::new_v4());
+    let old_hash = "$argon2id$old$sentinel";
+    let user = store
+        .users()
+        .create_user(&email, old_hash)
+        .await
+        .expect("seed user");
+    store
+        .oauth()
+        .link_account(user.id, "facebook", "fb-reset-sub", &email)
+        .await
+        .expect("seed oauth link");
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            "session-hash",
+            "cookie",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("seed session");
+    let (raw_token, token_hash) = metal_auth::crypto::generate_token();
+    store
+        .tokens()
+        .create_password_reset_token(
+            user.id,
+            &token_hash,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("seed reset token");
+
+    let result = state
+        .auth_service
+        .reset_password(&raw_token, &common::dynamic_password())
+        .await;
+    assert!(
+        matches!(result, Err(AppError::TransactionNotSupported)),
+        "non-transactional reset must fail closed"
+    );
+    let data = lock(&fake.root).expect("lock fake store");
+    let stored_user = data
+        .users
+        .iter()
+        .find(|candidate| candidate.id == user.id)
+        .expect("seeded user");
+    assert_eq!(
+        stored_user.password_hash, old_hash,
+        "failed reset must not change the password"
+    );
+    assert!(
+        !stored_user.email_verified,
+        "failed reset must not mark the email verified"
+    );
+    assert_eq!(
+        data.oauth_accounts.len(),
+        1,
+        "failed reset must keep the oauth link intact"
+    );
+    assert_eq!(
+        data.sessions.len(),
+        1,
+        "failed reset must not revoke sessions"
+    );
+}
+
 // ─── Live journeys (CI services only; env-gated like existing suites) ───────
 
 #[cfg(all(
@@ -1490,7 +1639,13 @@ async fn mongo_race_app() -> Option<common::TestApp> {
     // Fences are inert on standalone pseudo-transactions: skip there.
     match app.state.store().begin().await {
         Ok(tx) => {
+            let transactional = tx.is_transactional();
             let _ = tx.rollback().await;
+            if !transactional {
+                eprintln!("SKIP mongo race test: transactions unavailable (standalone)");
+                app.teardown_mongo().await;
+                return None;
+            }
         }
         Err(_) => {
             eprintln!("SKIP mongo race test: transactions unavailable (standalone)");

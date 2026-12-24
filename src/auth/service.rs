@@ -550,6 +550,10 @@ impl AuthServiceImpl {
             let store = store.clone();
             async move {
                 let mut tx = store.begin().await?;
+                if !tx.is_transactional() {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::TransactionNotSupported);
+                }
 
                 let consumed = tx.tokens().consume_verification_token(&token_hash).await?;
 
@@ -898,6 +902,10 @@ impl AuthServiceImpl {
             let new_hash = new_hash.clone();
             async move {
                 let mut tx = store.begin().await?;
+                if !tx.is_transactional() {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::TransactionNotSupported);
+                }
 
                 // Before the `users` lock: redemption takes the challenge row first and the
                 // `users` row second, so this order keeps reset and an in-flight verify from

@@ -8,6 +8,7 @@ use serde_json::json;
 const ENDPOINT_SIGNUP: &str = "/auth/signup";
 const ENDPOINT_LOGIN: &str = "/auth/login";
 const ENDPOINT_VERIFY: &str = "/auth/verify";
+const ENDPOINT_RESEND: &str = "/auth/verify/resend";
 const ENDPOINT_LOGOUT: &str = "/auth/logout";
 
 #[tokio::test]
@@ -487,6 +488,160 @@ async fn test_journey_verify_email_expired_token() {
         .await;
     assert_eq!(login_res.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(login_res.error_code(), Some(ErrorCode::InvalidCredentials));
+}
+
+#[tokio::test]
+async fn test_journey_resend_verification_recovers_a_lost_link() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let password = dynamic_password();
+
+    // 1. Register, then lose the link: it expires before it is used.
+    let signup_res = app
+        .post_json(
+            ENDPOINT_SIGNUP,
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    assert_eq!(signup_res.status(), StatusCode::OK);
+    let user_id = app.email_sender.verification_calls()[0].user_id;
+    expire_verification_tokens_for_user(app.pool(), user_id)
+        .await
+        .expect("expire verification tokens in DB");
+
+    let expired_token = app
+        .email_sender
+        .verification_token_for(&email)
+        .expect("first link dispatched");
+    let verify_res = app
+        .post_json(ENDPOINT_VERIFY, json!({ "token": expired_token }))
+        .await;
+    assert_eq!(verify_res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(verify_res.error_code(), Some(ErrorCode::TokenExpired));
+
+    // 2. Resend issues a fresh link.
+    app.email_sender.clear();
+    let resend_res = app
+        .post_json(ENDPOINT_RESEND, json!({ "email": email }))
+        .await;
+    assert_eq!(resend_res.status(), StatusCode::OK);
+    let fresh_token = app
+        .email_sender
+        .verification_token_for(&email)
+        .expect("fresh link dispatched");
+
+    // 3. The fresh link verifies and unblocks login.
+    let verify_res = app
+        .post_json(ENDPOINT_VERIFY, json!({ "token": fresh_token }))
+        .await;
+    assert_eq!(verify_res.status(), StatusCode::OK);
+
+    let login_res = app
+        .post_json(
+            ENDPOINT_LOGIN,
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    assert_eq!(login_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_journey_resend_keeps_one_live_token() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let password = dynamic_password();
+
+    let signup_res = app
+        .post_json(
+            ENDPOINT_SIGNUP,
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    assert_eq!(signup_res.status(), StatusCode::OK);
+    let user_id = app.email_sender.verification_calls()[0].user_id;
+
+    // Two resends: exactly one live token row survives.
+    app.email_sender.clear();
+    for _ in 0..2 {
+        let resend_res = app
+            .post_json(ENDPOINT_RESEND, json!({ "email": email }))
+            .await;
+        assert_eq!(resend_res.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        count_verification_tokens_for_user(app.pool(), user_id)
+            .await
+            .expect("fetch token count"),
+        1,
+        "resend must revoke the prior token"
+    );
+
+    let sent = app.email_sender.verification_calls();
+    assert_eq!(sent.len(), 2, "each resend dispatches one link");
+    let oldest = sent[0].token.clone();
+    let newest = sent[1].token.clone();
+    assert_ne!(oldest, newest, "each resend mints a new token");
+
+    // Only the newest token is redeemable.
+    let stale_res = app
+        .post_json(ENDPOINT_VERIFY, json!({ "token": oldest }))
+        .await;
+    assert_eq!(stale_res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stale_res.error_code(), Some(ErrorCode::InvalidToken));
+
+    let newest_res = app
+        .post_json(ENDPOINT_VERIFY, json!({ "token": newest }))
+        .await;
+    assert_eq!(newest_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_journey_resend_verification_anti_enumeration() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let password = dynamic_password();
+
+    let signup_res = app
+        .post_json(
+            ENDPOINT_SIGNUP,
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    assert_eq!(signup_res.status(), StatusCode::OK);
+    let user_id = app.email_sender.verification_calls()[0].user_id;
+
+    // Registered and unregistered addresses must be indistinguishable.
+    let known_res = app
+        .post_json(ENDPOINT_RESEND, json!({ "email": email }))
+        .await;
+    let unknown_res = app
+        .post_json(ENDPOINT_RESEND, json!({ "email": dynamic_email() }))
+        .await;
+
+    assert_eq!(known_res.status(), StatusCode::OK);
+    assert_eq!(unknown_res.status(), StatusCode::OK);
+    assert_eq!(unknown_res.json(), known_res.json());
+    assert_eq!(
+        known_res.json()["message"],
+        "if an account with that email exists, a verification link has been sent"
+    );
+
+    let token_count = count_verification_tokens_for_user(app.pool(), user_id)
+        .await
+        .expect("fetch verification token count");
+    assert_eq!(token_count, 1, "one live token per account");
 }
 
 #[tokio::test]

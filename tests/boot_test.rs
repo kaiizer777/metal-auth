@@ -57,7 +57,11 @@ fn test_config() -> Config {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // Boot/routing fixtures build state without an email sender.
+            require_email_verification: false,
+            ..metal_auth::AppConfig::default()
+        },
         trust_proxy_hops: 0,
     }
 }
@@ -279,6 +283,57 @@ async fn test_auth_new_fails_gracefully_on_invalid_db() {
 
     let result = Auth::new(cfg).await;
     assert!(matches!(result, Err(AppError::DatabaseUnavailable(_))));
+}
+
+/// Needs a reachable database: the pool is built before the construction guard runs.
+#[tokio::test]
+#[cfg(feature = "postgres")]
+async fn auth_new_rejects_verification_without_a_sender() {
+    dotenvy::dotenv().ok();
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set: DB-backed tests require a live database");
+    let cfg = Config {
+        database_url: url,
+        // The secure default: verification required, dispatcher without a sender.
+        auth: AppConfig::default(),
+        ..test_config()
+    };
+
+    let result = Auth::new(cfg).await;
+    assert!(
+        matches!(
+            result,
+            Err(AppError::Config(ConfigError::InvalidValue {
+                field: "require_email_verification",
+                ..
+            }))
+        ),
+        "the secure default without a mailer must not boot"
+    );
+}
+
+/// Needs a reachable database: the pool is built before the construction guard runs.
+#[tokio::test]
+#[cfg(feature = "postgres")]
+async fn auth_with_dispatcher_accepts_a_sender_when_verification_is_on() {
+    dotenvy::dotenv().ok();
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set: DB-backed tests require a live database");
+    let cfg = Config {
+        database_url: url,
+        auth: AppConfig::default(),
+        ..test_config()
+    };
+    // Blocking mode: no outbox worker against the shared database.
+    let dispatcher = std::sync::Arc::new(EmailDispatcher::new_blocking(
+        Some(std::sync::Arc::new(metal_auth::NoopEmailSender)),
+        std::time::Duration::from_secs(1),
+    ));
+
+    let auth = Auth::with_dispatcher(cfg, dispatcher)
+        .await
+        .expect("a sender-bearing dispatcher satisfies the verification requirement");
+    let _ = auth.into_router();
 }
 
 #[test]
@@ -940,7 +995,7 @@ async fn state_auth_config_is_derived_from_config() {
         argon2_m_cost: 19456,
         argon2_t_cost: 2,
         argon2_p_cost: 1,
-        ..AppConfig::default()
+        ..test_config().auth
     };
     let cfg = Config {
         auth: auth.clone(),

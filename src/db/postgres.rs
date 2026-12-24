@@ -80,6 +80,10 @@ impl UserStore for PostgresStore {
     async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError> {
         auth::get_password_hash_locked(&self.pool, user_id).await
     }
+
+    async fn get_email_verified_locked(&self, user_id: Uuid) -> Result<Option<bool>, AppError> {
+        auth::get_email_verified_locked(&self.pool, user_id).await
+    }
 }
 
 #[async_trait]
@@ -610,6 +614,12 @@ impl UserStore for PostgresTx {
         let mut guard = self.tx.lock().await;
         let tx = guard.as_mut().ok_or(AppError::Internal)?;
         auth::get_password_hash_locked(&mut **tx, user_id).await
+    }
+
+    async fn get_email_verified_locked(&self, user_id: Uuid) -> Result<Option<bool>, AppError> {
+        let mut guard = self.tx.lock().await;
+        let tx = guard.as_mut().ok_or(AppError::Internal)?;
+        auth::get_email_verified_locked(&mut **tx, user_id).await
     }
 }
 

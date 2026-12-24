@@ -1,15 +1,17 @@
 //! Core auth service business logic.
 //!
-//! All six operations: signup, login, logout, verify_email,
+//! All seven operations: signup, login, logout, verify_email, resend_verification,
 //! request_password_reset, reset_password.
 //!
 //! Security invariants enforced here (non-exhaustive):
 //! - `password.chars().count()` for all length checks (not `.len()`)
 //! - Argon2 dummy verify on login miss (anti-enumeration timing)
 //! - signup returns Ok(()) on duplicate email (anti-enumeration)
-//! - request_password_reset always queries DB; always returns Ok(())
+//! - request_password_reset and resend_verification always query the DB and always
+//!   return Ok(()) (anti-enumeration)
 //! - token tables are DELETE-on-consume within a transaction (no TOCTOU)
 //! - reset_password deletes ALL reset tokens and pending 2FA challenges for the user
+//! - reset_password marks the email verified: the reset link proves mailbox possession
 //! - email dispatch is detached from the response path (mailer latency is never observable)
 
 use std::sync::{
@@ -33,16 +35,35 @@ pub(crate) fn normalize_email(email: &str) -> String {
         .collect()
 }
 
+/// Unlinks OAuth identities for providers that never assert `email_verified`.
+///
+/// Called only while proving mailbox ownership on a previously unverified
+/// account: any such identity was provisioned from an unverified email claim.
+async fn unlink_untrusted_oauth_accounts(
+    tx: &mut dyn crate::db::StoreTx,
+    user_id: Uuid,
+) -> AppResult<()> {
+    let accounts = tx.oauth().list_accounts_for_user(user_id).await?;
+    for account in accounts {
+        if crate::oauth::service::is_untrusted_email_provider(&account.provider_id) {
+            tx.oauth()
+                .unlink_account(user_id, &account.provider_id)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 use crate::{
     auth::models::{validate_email, validate_password},
     config::AppConfig,
     crypto::{
-        argon2::{generate_dummy_hash, hash_password, verify_password},
+        argon2::{generate_dummy_hash, hash_password, needs_rehash, verify_password},
         token::{generate_token, hash_token},
     },
     db::{DatabaseStore, models::is_unusable_password_hash},
     email::{EmailDispatcher, PasswordResetEmailPayload, VerificationEmailPayload},
-    error::{AppError, AppResult},
+    error::{AppError, AppResult, ConfigError},
 };
 
 #[allow(async_fn_in_trait)]
@@ -51,6 +72,7 @@ pub trait AuthService: Send + Sync {
     async fn login(&self, email: &str, password: &str) -> AppResult<Uuid>;
     async fn logout(&self, session_id: &str) -> AppResult<()>;
     async fn verify_email(&self, token: &str) -> AppResult<()>;
+    async fn resend_verification(&self, email: &str) -> AppResult<()>;
     async fn request_password_reset(&self, email: &str) -> AppResult<()>;
     async fn reset_password(&self, token: &str, new_password: &str) -> AppResult<()>;
 }
@@ -79,14 +101,21 @@ pub struct AuthServiceImpl {
     store: Arc<dyn DatabaseStore>,
     pub config: Arc<AppConfig>,
     /// Pre-computed dummy PHC string used on login when no user row is found.
-    /// Hashed at construction with the SAME Argon2 params as `config` — a param
-    /// mismatch would still leak existence via timing delta.
+    /// Hashed at construction with the SAME Argon2 params as `config`, which is
+    /// exact parity for stored hashes at the current parameters. A stored hash
+    /// from an older generation verifies at its own cost until it is rehashed
+    /// on its next successful login; that migration window is a documented
+    /// residual, not closed by this field.
     dummy_hash: String,
     dispatcher: Arc<EmailDispatcher>,
     // Test-only proof of dummy reset-work invocation; never in Debug/logs/responses.
     dummy_reset_count: AtomicUsize,
     // Test-only proof of dummy reset-work rollback completion; never in Debug/logs/responses.
     dummy_reset_completed_count: AtomicUsize,
+    // Test-only proof of dummy resend-work invocation; never in Debug/logs/responses.
+    dummy_resend_count: AtomicUsize,
+    // Test-only proof of dummy resend-work rollback completion; never in Debug/logs/responses.
+    dummy_resend_completed_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -107,6 +136,16 @@ impl AuthServiceImpl {
         dispatcher: Arc<EmailDispatcher>,
     ) -> Result<Self, AppError> {
         config.validate().map_err(AppError::Config)?;
+        // Fail closed: verification required without a mailer strands every
+        // account at signup (the outbox never claims without a sender).
+        // Auto-disabling verification here would silently weaken the default.
+        if config.require_email_verification && dispatcher.sender().is_none() {
+            return Err(AppError::Config(ConfigError::InvalidValue {
+                field: "require_email_verification",
+                reason: "email verification is required but no email sender is configured; provide an EmailSender or explicitly disable require_email_verification",
+            }));
+        }
+        // After the guard so a doomed boot pays no Argon2 cost.
         let dummy_hash = generate_dummy_hash(&config)?;
         dispatcher.ensure_worker_started();
         Ok(Self {
@@ -116,6 +155,8 @@ impl AuthServiceImpl {
             dispatcher,
             dummy_reset_count: AtomicUsize::new(0),
             dummy_reset_completed_count: AtomicUsize::new(0),
+            dummy_resend_count: AtomicUsize::new(0),
+            dummy_resend_completed_count: AtomicUsize::new(0),
         })
     }
 
@@ -231,6 +272,73 @@ impl AuthServiceImpl {
         }
     }
 
+    /// Rehash a verified credential whose PHC parameters predate the configured
+    /// Argon2 parameters; returns the live hash to use as the credential proof.
+    ///
+    /// Argon2 runs off-lock. The write is a compare-and-swap in a short
+    /// transaction that locks the user row and updates only when the stored hash
+    /// still equals the one that was verified: a concurrent password change or
+    /// rehash loses the swap, and the login fails closed with
+    /// `InvalidCredentials` rather than minting a session for a superseded
+    /// password; the client may retry the login.
+    async fn rehash_if_stale(
+        &self,
+        user_id: Uuid,
+        verified_hash: &str,
+        password: &str,
+    ) -> AppResult<String> {
+        if !needs_rehash(verified_hash, &self.config)? {
+            return Ok(verified_hash.to_string());
+        }
+
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                event = "argon2_parameters_stale",
+                "a stored password hash uses non-current Argon2 parameters; rehashing on \
+                 successful login. Until every account has logged in, login timing can \
+                 differ between unknown accounts and not-yet-rehashed ones."
+            );
+        });
+
+        let config = Arc::clone(&self.config);
+        let pw = password.to_string();
+        let new_hash = tokio::task::spawn_blocking(move || hash_password(&pw, &config))
+            .await
+            .map_err(|_| AppError::Internal)??;
+
+        let store = self.store.clone();
+        let verified_hash = verified_hash.to_string();
+        crate::db::with_write_conflict_retry(|| {
+            let store = store.clone();
+            let new_hash = new_hash.clone();
+            let verified_hash = verified_hash.clone();
+            async move {
+                let mut tx = store.begin().await?;
+                if !tx.is_transactional() {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::TransactionNotSupported);
+                }
+
+                let current = tx.users().get_password_hash_locked(user_id).await?;
+                if current.as_deref() != Some(verified_hash.as_str()) {
+                    let _ = tx.rollback().await;
+                    // Same shape as a wrong password: no oracle for "existed, then changed".
+                    return Err(AppError::InvalidCredentials);
+                }
+
+                if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
+                tx.commit().await?;
+                Ok(new_hash)
+            }
+        })
+        .await
+    }
+
     /// Best-effort dummy reset work for an unregistered email: mirrors the
     /// registered transaction's lock-select, prior-token delete, and outbox
     /// insert against a fresh random user id, then rolls back. The token
@@ -273,6 +381,53 @@ impl AuthServiceImpl {
         }
     }
 
+    /// Best-effort dummy work for an unregistered resend request: mirrors the
+    /// registered transaction's lock-select, prior-token delete and outbox
+    /// insert against a fresh random user id, then rolls back. The token
+    /// INSERT cannot mirror (FK to a nonexistent user) — the one accepted
+    /// residual delta, same as [`Self::run_dummy_reset_work`]. Failures are
+    /// logged at debug and never change `Ok(())`.
+    async fn run_dummy_verification_resend_work(
+        &self,
+        normalized_email: &str,
+        dummy_user_id: Uuid,
+        payload_json: serde_json::Value,
+    ) {
+        self.dummy_resend_count.fetch_add(1, Ordering::SeqCst);
+
+        let work = async {
+            let mut tx = self.store.begin().await?;
+
+            tx.users().get_password_hash_locked(dummy_user_id).await?;
+
+            tx.tokens()
+                .delete_verification_tokens_for_user(dummy_user_id)
+                .await?;
+
+            // Without rollback support the outbox row would persist and could be
+            // delivered as a real verification mail for a nonexistent account.
+            if tx.is_transactional() {
+                tx.outbox()
+                    .insert_outbox(
+                        normalized_email,
+                        crate::db::models::EMAIL_TYPE_VERIFICATION,
+                        payload_json,
+                    )
+                    .await?;
+            }
+
+            tx.rollback().await?;
+            self.dummy_resend_completed_count
+                .fetch_add(1, Ordering::SeqCst);
+            Ok::<(), AppError>(())
+        }
+        .await;
+
+        if let Err(err) = work {
+            tracing::debug!(err = %err, "dummy verification resend work failed");
+        }
+    }
+
     /// Authenticate and return the user's `Uuid` on success.
     ///
     /// Anti-enumeration: always runs Argon2 verify even when email not found.
@@ -286,7 +441,9 @@ impl AuthServiceImpl {
     /// The snapshot lets session creation re-check credential freshness inside
     /// the user-row lock (cheap string compare, no Argon2 under the lock), so a
     /// password reset committing between verification and session insert cannot
-    /// be bypassed. Argon2 work stays outside any lock, as before.
+    /// be bypassed. Argon2 work stays outside any lock, as before. A stored hash
+    /// at non-current Argon2 parameters is rehashed after a successful verify,
+    /// and the returned snapshot is the live post-update hash.
     pub async fn login_with_proof(
         &self,
         email: &str,
@@ -336,6 +493,12 @@ impl AuthServiceImpl {
                     return Err(AppError::InvalidCredentials);
                 }
 
+                // Converge the stored hash to the configured cost: the returned
+                // hash is the live post-update credential, never the stale one.
+                let credential_hash = self
+                    .rehash_if_stale(user_id, &credential_hash, password)
+                    .await?;
+
                 Ok(AuthenticatedLogin {
                     user_id,
                     credential_hash,
@@ -379,6 +542,8 @@ impl AuthServiceImpl {
     /// If missing, returns `InvalidToken`.
     /// If expired, returns `TokenExpired`.
     /// On success, updates user's `email_verified = true` and `updated_at = NOW()`.
+    /// Mailbox proof on a previously unverified account also unlinks untrusted
+    /// OAuth identities and revokes that user's sessions in the same transaction.
     pub async fn verify_email(&self, token: &str) -> AppResult<()> {
         let token_hash = hash_token(token)?;
         let store = self.store.clone();
@@ -389,6 +554,10 @@ impl AuthServiceImpl {
             let store = store.clone();
             async move {
                 let mut tx = store.begin().await?;
+                if !tx.is_transactional() {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::TransactionNotSupported);
+                }
 
                 let consumed = tx.tokens().consume_verification_token(&token_hash).await?;
 
@@ -407,21 +576,38 @@ impl AuthServiceImpl {
                     return Err(AppError::TokenExpired);
                 }
 
-                // Existence-check under the user lock; a missing user rolls back,
+                // Lock the user row and read whether this proof transitions an
+                // unverified account to verified. Missing user rolls back,
                 // which restores the just-consumed token.
-                if tx
-                    .users()
-                    .get_password_hash_locked(user_id)
-                    .await?
-                    .is_none()
-                {
-                    let _ = tx.rollback().await;
-                    return Err(AppError::InvalidToken);
-                }
+                let was_verified = match tx.users().get_email_verified_locked(user_id).await {
+                    Ok(Some(verified)) => verified,
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::InvalidToken);
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
 
                 if let Err(e) = tx.users().set_email_verified(user_id, true).await {
                     let _ = tx.rollback().await;
                     return Err(e);
+                }
+
+                if !was_verified {
+                    // Mailbox proof invalidates trust derived from the unverified
+                    // email claim: unlink untrusted OAuth identities and revoke
+                    // sessions minted while the account was still unverified.
+                    if let Err(e) = unlink_untrusted_oauth_accounts(&mut *tx, user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                    if let Err(e) = tx.sessions().delete_user_sessions(user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
                 }
 
                 tx.commit().await?;
@@ -431,6 +617,138 @@ impl AuthServiceImpl {
         .await
     }
 
+    // ─── Resend verification ─────────────────────────────────────────────────
+
+    /// Reissue the email verification link.
+    ///
+    /// Anti-enumeration: always queries the DB, always prepares the same token
+    /// and payload, and always returns `Ok(())`. Single-live-token: prior
+    /// verification tokens for the user are deleted in the same locked
+    /// transaction that inserts the fresh one. Unregistered requests run
+    /// rolled-back dummy work instead.
+    pub async fn resend_verification(&self, email: &str) -> AppResult<()> {
+        validate_email(email)?;
+        let normalized_email = normalize_email(email);
+
+        // Always run the same SELECT — round-trip cost is structurally identical.
+        let maybe_user = self
+            .store
+            .users()
+            .get_user_by_email(&normalized_email)
+            .await?;
+
+        // Shared preparation for both populations; unregistered artefacts discarded.
+        let payload_user_id = maybe_user
+            .as_ref()
+            .map(|user| user.id)
+            .unwrap_or_else(Uuid::new_v4);
+        let (raw_token, token_hash) = generate_token();
+        let ttl = self.config.verification_token_ttl_secs as i64;
+        let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+
+        let url = EmailDispatcher::build_verification_url(
+            self.dispatcher.base_url().unwrap_or(""),
+            &raw_token,
+        );
+        let payload = VerificationEmailPayload {
+            user_id: payload_user_id,
+            to: normalized_email.clone(),
+            token: raw_token,
+            url,
+            expires_at,
+        };
+        let payload_json = serde_json::to_value(&payload).map_err(|e| {
+            tracing::error!(err = %e, "failed to serialize verification payload");
+            AppError::Internal
+        })?;
+
+        if let Some(user) = maybe_user {
+            let user_id = user.id;
+            let store = self.store.clone();
+
+            // Tx section only (token/payload precomputed above stay outside):
+            // a conflict retry re-runs delete-then-insert, preserving the
+            // single-live-token policy.
+            let resend_result = crate::db::with_write_conflict_retry(|| {
+                let store = store.clone();
+                let normalized_email = normalized_email.clone();
+                let payload_json = payload_json.clone();
+                async move {
+                    let mut tx = store.begin().await?;
+                    if !tx.is_transactional() {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::TransactionNotSupported);
+                    }
+
+                    // Serialize concurrent issuance for this user: the row lock orders
+                    // racing requests so the second DELETE observes the first INSERT.
+                    if tx
+                        .users()
+                        .get_password_hash_locked(user_id)
+                        .await?
+                        .is_none()
+                    {
+                        let _ = tx.rollback().await;
+                        return Ok(());
+                    }
+
+                    if let Err(e) = tx
+                        .tokens()
+                        .delete_verification_tokens_for_user(user_id)
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+
+                    let insert_res = tx
+                        .tokens()
+                        .create_verification_token(user_id, &token_hash, expires_at)
+                        .await;
+
+                    if let Err(e) = insert_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+
+                    let outbox_res = tx
+                        .outbox()
+                        .insert_outbox(
+                            &normalized_email,
+                            crate::db::models::EMAIL_TYPE_VERIFICATION,
+                            payload_json,
+                        )
+                        .await;
+
+                    if let Err(e) = outbox_res {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+
+                    tx.commit().await?;
+
+                    Ok(())
+                }
+            })
+            .await;
+
+            match resend_result {
+                Ok(()) => self.dispatcher.on_outbox_committed().await,
+                Err(err) => {
+                    tracing::error!(err = %err, "registered resend verification failed");
+                }
+            }
+        } else {
+            self.run_dummy_verification_resend_work(
+                &normalized_email,
+                payload_user_id,
+                payload_json,
+            )
+            .await;
+        }
+
+        Ok(())
+    }
     // ─── Request password reset ───────────────────────────────────────────────
 
     /// Initiate a password reset flow.
@@ -554,7 +872,10 @@ impl AuthServiceImpl {
     /// Performance & Security:
     /// Atomically consumes token via DELETE RETURNING before computing Argon2id hash
     /// with zero open DB connection, eliminating pool starvation and CPU exhaustion DoS.
-    /// Revokes ALL remaining reset tokens and pending 2FA challenges for the user on success.
+    /// Marks the email verified on success: the reset link proves mailbox possession.
+    /// On a previously unverified account, untrusted OAuth identities are unlinked
+    /// in the same locked transaction. Revokes ALL remaining reset tokens, pending
+    /// 2FA challenges, and sessions for the user on success.
     pub async fn reset_password(&self, token: &str, new_password: &str) -> AppResult<()> {
         validate_password(new_password, &self.config)?;
         let token_hash = hash_token(token)?;
@@ -589,6 +910,10 @@ impl AuthServiceImpl {
             let new_hash = new_hash.clone();
             async move {
                 let mut tx = store.begin().await?;
+                if !tx.is_transactional() {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::TransactionNotSupported);
+                }
 
                 // Before the `users` lock: redemption takes the challenge row first and the
                 // `users` row second, so this order keeps reset and an in-flight verify from
@@ -598,23 +923,46 @@ impl AuthServiceImpl {
                     return Err(e);
                 }
 
-                // Serialize concurrent resets for this user: the lock orders two
-                // simultaneously consumed tokens deterministically instead of racing
-                // the final `UPDATE users` (last-writer-wins on identical cost).
-                // The locked read also proves the user still exists.
-                if tx
-                    .users()
-                    .get_password_hash_locked(user_id)
-                    .await?
-                    .is_none()
-                {
-                    let _ = tx.rollback().await;
-                    return Err(AppError::InvalidToken);
-                }
+                // Serialize concurrent resets for this user: the locked read
+                // orders two simultaneously consumed tokens deterministically
+                // instead of racing the final `UPDATE users` (last-writer-wins on
+                // identical cost), proves the user still exists, and records
+                // whether the account was already verified.
+                let was_verified = match tx.users().get_email_verified_locked(user_id).await {
+                    Ok(Some(verified)) => verified,
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::InvalidToken);
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
 
                 if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
                     let _ = tx.rollback().await;
                     return Err(e);
+                }
+
+                // The reset link was delivered to the mailbox, so redeeming it proves
+                // possession: clear the verification requirement in the same locked
+                // transaction. This is the unblock for accounts whose verification
+                // link expired or was lost.
+                if let Err(e) = tx.users().set_email_verified(user_id, true).await {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+
+                if !was_verified {
+                    // Previously unverified account: an OAuth identity could only
+                    // have been provisioned from an unverified email claim, so unlink
+                    // it once the mailbox is proven. Sessions are revoked below on
+                    // every password reset.
+                    if let Err(e) = unlink_untrusted_oauth_accounts(&mut *tx, user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
                 }
 
                 // Invalidate ALL remaining reset tokens for this user
@@ -660,6 +1008,10 @@ impl AuthService for AuthServiceImpl {
         self.verify_email(token).await
     }
 
+    async fn resend_verification(&self, email: &str) -> AppResult<()> {
+        self.resend_verification(email).await
+    }
+
     async fn request_password_reset(&self, email: &str) -> AppResult<()> {
         self.request_password_reset(email).await
     }
@@ -687,6 +1039,9 @@ mod tests {
             argon2_m_cost: 19456,
             argon2_t_cost: 2,
             argon2_p_cost: 1,
+            // No sender in this fixture: the verification requirement is
+            // what the construction guard rejects, and these tests need a service.
+            require_email_verification: false,
             ..Default::default()
         });
         // Worker-free: these tests never deliver, and a detached dispatcher would spawn the
@@ -714,6 +1069,52 @@ mod tests {
         ));
         let res = AuthServiceImpl::new(store, invalid_config, dispatcher);
         assert!(matches!(res, Err(AppError::Config(_))));
+    }
+
+    /// The only rejected cell of the verification × sender matrix is
+    /// (required, absent): the secure default must fail loudly instead of
+    /// auto-disabling verification.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn construction_requires_a_sender_only_when_verification_is_on() {
+        let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let sender: crate::email::hook::SharedEmailSender = Arc::new(ArcCapturingSender::default());
+
+        for (verification, sender_on, builds) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let config = Arc::new(AppConfig {
+                argon2_m_cost: 19456,
+                argon2_t_cost: 2,
+                argon2_p_cost: 1,
+                require_email_verification: verification,
+                ..Default::default()
+            });
+            let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+                sender_on.then(|| Arc::clone(&sender)),
+                std::time::Duration::from_secs(10),
+            ));
+            let result = AuthServiceImpl::new(Arc::clone(&store), config, dispatcher);
+            assert_eq!(
+                result.is_ok(),
+                builds,
+                "verification={verification} sender={sender_on}"
+            );
+            if let Err(err) = result {
+                assert!(matches!(
+                    err,
+                    AppError::Config(ConfigError::InvalidValue {
+                        field: "require_email_verification",
+                        ..
+                    })
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1066,6 +1467,7 @@ mod tests {
                 argon2_m_cost: 19456,
                 argon2_t_cost: 2,
                 argon2_p_cost: 1,
+                require_email_verification: false,
                 ..Default::default()
             }),
             Arc::new(EmailDispatcher::new_blocking(
@@ -1164,6 +1566,75 @@ mod tests {
                     "loser must see InvalidToken, got: {e:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn concurrent_verify_and_resend_never_surface_database_errors() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let config = Arc::clone(&ctx.service.config);
+
+        for attempt in 0..20 {
+            let email = format!("verify_resend_{attempt}_{}@example.com", Uuid::new_v4());
+            let password_hash = hash_password(&fixture_password(), &config).unwrap();
+            let row = sqlx::query(
+                "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, false) RETURNING id",
+            )
+            .bind(&email)
+            .bind(&password_hash)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            let user_id: Uuid = row.get("id");
+            let (raw_token, token_hash) = generate_token();
+            let future_time = Utc::now() + chrono::Duration::hours(1);
+            sqlx::query(
+                "INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
+            )
+            .bind(&token_hash[..])
+            .bind(user_id)
+            .bind(future_time)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+
+            let (verified, resent) = tokio::join!(
+                ctx.service.verify_email(&raw_token),
+                ctx.service.resend_verification(&email)
+            );
+            assert!(
+                resent.is_ok(),
+                "resend must never surface a database error: {resent:?}"
+            );
+            assert!(
+                matches!(verified, Ok(()) | Err(AppError::InvalidToken)),
+                "verify must report only success or InvalidToken, got: {verified:?}"
+            );
+
+            let is_verified: bool =
+                sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_one(&ctx.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                is_verified,
+                verified.is_ok(),
+                "verification state must match the verify outcome"
+            );
+            let live_tokens: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM verification_tokens WHERE user_id = $1")
+                    .bind(user_id)
+                    .fetch_one(&ctx.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                live_tokens, 1,
+                "resend must leave exactly one live verification token"
+            );
         }
     }
 
@@ -1399,6 +1870,171 @@ mod tests {
         // Now login succeeds
         let res = ctx.service.login(&email, password).await;
         assert_eq!(res.unwrap(), user_id);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn unregistered_resend_equalises_work_without_side_effects() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+
+        let ghost_email = format!("ghost_{}@example.com", Uuid::new_v4());
+        let counter_before = ctx.service.dummy_resend_count.load(Ordering::SeqCst);
+        let completed_before = ctx
+            .service
+            .dummy_resend_completed_count
+            .load(Ordering::SeqCst);
+        ctx.service.resend_verification(&ghost_email).await.unwrap();
+        assert_eq!(
+            ctx.service.dummy_resend_count.load(Ordering::SeqCst) - counter_before,
+            1,
+            "unregistered resend must run the equalising work once"
+        );
+        assert_eq!(
+            ctx.service
+                .dummy_resend_completed_count
+                .load(Ordering::SeqCst)
+                - completed_before,
+            1,
+            "unregistered resend must complete the equalising work once"
+        );
+        assert_eq!(
+            ctx.sender.verification_calls.lock().unwrap().len(),
+            0,
+            "unregistered resend must send no mail"
+        );
+        let outbox_row =
+            sqlx::query("SELECT COUNT(*) AS cnt FROM email_outbox WHERE recipient = $1")
+                .bind(&ghost_email)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            outbox_row.get::<i64, _>("cnt"),
+            0,
+            "dummy outbox row must be rolled back"
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn seed_verified_user(ctx: &DbTestContext, email: &str, hash: &str) -> Uuid {
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",
+        )
+        .bind(email)
+        .bind(hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("seed user");
+        row.get("id")
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn stored_hash(ctx: &DbTestContext, user_id: Uuid) -> String {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("read stored hash")
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_rehashes_a_hash_from_older_argon2_params() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("rehash_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        // Cheaper than the service's configured parameters.
+        let old_hash =
+            crate::crypto::argon2::hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        let user_id = seed_verified_user(&ctx, &email, &old_hash).await;
+
+        let proof = ctx
+            .service
+            .login_with_proof(&email, &password)
+            .await
+            .expect("login succeeds");
+
+        let stored = stored_hash(&ctx, user_id).await;
+        let config = &ctx.service.config;
+        assert!(
+            stored.starts_with(&format!(
+                "$argon2id$v=19$m={},t={},p={}$",
+                config.argon2_m_cost, config.argon2_t_cost, config.argon2_p_cost
+            )),
+            "stored hash must converge to the configured params: {stored}"
+        );
+        assert_eq!(
+            proof.credential_hash, stored,
+            "the credential proof must be the live post-update hash"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn wrong_password_never_rehashes() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("norehash_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let old_hash =
+            crate::crypto::argon2::hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        let user_id = seed_verified_user(&ctx, &email, &old_hash).await;
+
+        let result = ctx
+            .service
+            .login_with_proof(&email, &fixture_password())
+            .await;
+
+        assert!(matches!(result, Err(AppError::InvalidCredentials)));
+        assert_eq!(
+            stored_hash(&ctx, user_id).await,
+            old_hash,
+            "a failed verify must not touch the stored hash"
+        );
+    }
+
+    /// A password reset committing after the verify but before the rehash write must win:
+    /// the CAS fails, no credential proof is returned, and the reset's hash survives.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn rehash_losing_the_cas_issues_no_credential() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let email = format!("cas_{}@example.com", Uuid::new_v4());
+        let password = fixture_password();
+        let verified_hash =
+            crate::crypto::argon2::hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        let user_id = seed_verified_user(&ctx, &email, &verified_hash).await;
+
+        // The concurrent reset commits a new hash after verification.
+        let reset_hash = hash_password(&password, &ctx.service.config).unwrap();
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(&reset_hash)
+            .bind(user_id)
+            .execute(&ctx.pool)
+            .await
+            .expect("simulate concurrent reset");
+
+        let result = ctx
+            .service
+            .rehash_if_stale(user_id, &verified_hash, &password)
+            .await;
+
+        assert!(
+            matches!(result, Err(AppError::InvalidCredentials)),
+            "a stale proof must not yield a credential: {result:?}"
+        );
+        assert_eq!(
+            stored_hash(&ctx, user_id).await,
+            reset_hash,
+            "the concurrent reset's hash must survive the lost CAS"
+        );
     }
 
     #[tokio::test]

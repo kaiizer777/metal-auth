@@ -401,11 +401,11 @@ pub async fn delete_verification_tokens_for_user(
     Ok(res.deleted_count)
 }
 
-pub async fn get_password_hash_locked(
+async fn read_user_doc_locked(
     db: &Database,
     mut session: Option<&mut ClientSession>,
     user_id: Uuid,
-) -> Result<Option<String>, AppError> {
+) -> Result<Option<UserDoc>, AppError> {
     let filter = doc! { "_id": bson::Uuid::from(user_id) };
     let coll = db.collection::<UserDoc>(USERS_COLLECTION);
     // Fence: inside a real transaction, bump `version` so a concurrent
@@ -415,7 +415,7 @@ pub async fn get_password_hash_locked(
     let options = FindOneAndUpdateOptions::builder()
         .return_document(ReturnDocument::After)
         .build();
-    let res = match session.as_deref_mut() {
+    match session.as_deref_mut() {
         Some(s) => {
             coll.find_one_and_update(filter, doc! { "$inc": { "version": 1 } })
                 .with_options(options)
@@ -424,7 +424,25 @@ pub async fn get_password_hash_locked(
         }
         None => coll.find_one(filter).await,
     }
-    .map_err(AppError::from)?;
+    .map_err(AppError::from)
+}
 
-    Ok(res.map(|user| user.password_hash))
+pub async fn get_password_hash_locked(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+    user_id: Uuid,
+) -> Result<Option<String>, AppError> {
+    Ok(read_user_doc_locked(db, session, user_id)
+        .await?
+        .map(|user| user.password_hash))
+}
+
+pub async fn get_email_verified_locked(
+    db: &Database,
+    session: Option<&mut ClientSession>,
+    user_id: Uuid,
+) -> Result<Option<bool>, AppError> {
+    Ok(read_user_doc_locked(db, session, user_id)
+        .await?
+        .map(|user| user.email_verified))
 }

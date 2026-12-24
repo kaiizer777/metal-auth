@@ -10,7 +10,11 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::{db::SharedStateStore, error::AppError};
+use crate::{
+    db::SharedStateStore,
+    error::AppError,
+    session::cookie::{unique_cookie_value, unique_cookie_value_in_str},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -279,22 +283,14 @@ pub fn build_clear_state_cookie_header_for_provider(
     ))
 }
 
-/// Finds `name` in a raw `Cookie:` header value.
-fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
-    cookie_header.split(';').find_map(|pair| {
-        let (key, val) = pair.trim().split_once('=')?;
-        (key == name).then_some(val)
-    })
-}
-
 /// Extracts an OAuth state cookie value from HTTP request headers.
+///
+/// Resolves under the shared fail-closed contract: empty values never
+/// shadow a real one, identical duplicates count once, and two or more
+/// distinct values resolve to `None`, never to the first.
 #[must_use]
 pub fn extract_state_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    headers
-        .get_all(http::header::COOKIE)
-        .iter()
-        .filter_map(|cookie_header| cookie_header.to_str().ok())
-        .find_map(|cookie_str| cookie_value(cookie_str, cookie_name))
+    unique_cookie_value(headers, cookie_name)
 }
 
 /// State manager bundling OAuth state configuration and helper methods.
@@ -396,9 +392,8 @@ impl OAuthStateManager {
         state_param: &str,
         provider_id: &str,
     ) -> Result<OAuthStatePayload, AppError> {
-        let Some(cookie_val) = cookie_value(cookie_header, &self.cookie_name) else {
-            return Err(AppError::OAuthStateInvalid);
-        };
+        let cookie_val = unique_cookie_value_in_str(cookie_header, &self.cookie_name)
+            .ok_or(AppError::OAuthStateInvalid)?;
 
         let payload = validate_state(
             cookie_val,
@@ -688,6 +683,97 @@ mod tests {
         );
     }
 
+    #[test]
+    fn extract_state_cookie_fail_closed_on_distinct_duplicates() {
+        let mut within = HeaderMap::new();
+        within.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=one; oauth_state=two"),
+        );
+        assert_eq!(extract_state_cookie(&within, "oauth_state"), None);
+
+        let mut across = HeaderMap::new();
+        across.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=one"),
+        );
+        across.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=two"),
+        );
+        assert_eq!(extract_state_cookie(&across, "oauth_state"), None);
+    }
+
+    #[test]
+    fn extract_state_cookie_collapses_identical_duplicates() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=same; oauth_state=same"),
+        );
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=same"),
+        );
+        assert_eq!(extract_state_cookie(&headers, "oauth_state"), Some("same"));
+    }
+
+    #[test]
+    fn extract_state_cookie_empty_never_shadows_a_real_value() {
+        let mut empty_first = HeaderMap::new();
+        empty_first.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=; oauth_state=real"),
+        );
+        empty_first.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state="),
+        );
+        assert_eq!(
+            extract_state_cookie(&empty_first, "oauth_state"),
+            Some("real")
+        );
+
+        let mut trailing = HeaderMap::new();
+        trailing.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("bare; oauth_state = spaced "),
+        );
+        assert_eq!(
+            extract_state_cookie(&trailing, "oauth_state"),
+            Some("spaced")
+        );
+
+        let mut equals = HeaderMap::new();
+        equals.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=a=b"),
+        );
+        assert_eq!(extract_state_cookie(&equals, "oauth_state"), Some("a=b"));
+
+        let mut only_empty = HeaderMap::new();
+        only_empty.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=; oauth_state=  "),
+        );
+        assert_eq!(extract_state_cookie(&only_empty, "oauth_state"), None);
+        assert_eq!(extract_state_cookie(&only_empty, "missing"), None);
+    }
+
+    #[test]
+    fn extract_state_cookie_skips_non_utf8_field() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_bytes(b"oauth_state=\x80\x81").expect("obs-text is valid"),
+        );
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("oauth_state=good"),
+        );
+        assert_eq!(extract_state_cookie(&headers, "oauth_state"), Some("good"));
+    }
+
     #[tokio::test]
     async fn test_oauth_state_manager_lifecycle() {
         let cfg = crate::config::OAuthConfig {
@@ -788,6 +874,71 @@ mod tests {
             .expect("create");
         assert!(matches!(
             mgr.validate("unrelated=1; other=2", &token2, "google")
+                .await,
+            Err(AppError::OAuthStateInvalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn validate_fail_closed_on_distinct_duplicates() {
+        fn fresh_value(mgr: &OAuthStateManager) -> (String, String) {
+            let (token, set_cookie) = mgr
+                .create_state("google", "verifier", None)
+                .expect("create");
+            let value = set_cookie
+                .split(';')
+                .next()
+                .expect("cookie pair")
+                .split_once('=')
+                .expect("cookie value")
+                .1
+                .to_string();
+            (token, value)
+        }
+
+        let cfg = crate::config::OAuthConfig {
+            state_secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            ..Default::default()
+        };
+        let mgr = test_manager(&cfg, false);
+
+        // Attacker-planted value first must not shadow the real signed value.
+        let (token, value) = fresh_value(&mgr);
+        let planted_first = format!("oauth_state=attacker; oauth_state={value}");
+        assert!(matches!(
+            mgr.validate(&planted_first, &token, "google").await,
+            Err(AppError::OAuthStateInvalid)
+        ));
+
+        let (token, value) = fresh_value(&mgr);
+        let real_first = format!("oauth_state={value}; oauth_state=attacker");
+        assert!(matches!(
+            mgr.validate(&real_first, &token, "google").await,
+            Err(AppError::OAuthStateInvalid)
+        ));
+
+        // Identical duplicates count once.
+        let (token, value) = fresh_value(&mgr);
+        let identical = format!("oauth_state={value}; oauth_state={value}");
+        let payload = mgr
+            .validate(&identical, &token, "google")
+            .await
+            .expect("identical duplicates resolve once");
+        assert_eq!(payload.provider_id, "google");
+
+        // Empty never shadows, in either position.
+        let (token, value) = fresh_value(&mgr);
+        let empty_first = format!("oauth_state=; oauth_state={value}");
+        assert!(mgr.validate(&empty_first, &token, "google").await.is_ok());
+
+        let (token, value) = fresh_value(&mgr);
+        let empty_after = format!("oauth_state={value}; oauth_state=");
+        assert!(mgr.validate(&empty_after, &token, "google").await.is_ok());
+
+        // Empty-only resolves to no value.
+        let (token, _) = fresh_value(&mgr);
+        assert!(matches!(
+            mgr.validate("oauth_state=; oauth_state=", &token, "google")
                 .await,
             Err(AppError::OAuthStateInvalid)
         ));

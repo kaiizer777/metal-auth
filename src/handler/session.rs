@@ -12,7 +12,11 @@ use crate::{
     middleware::auth::AuthUser,
     session::{
         bearer::read_bearer_token,
-        cookie::{clear_session_cookie, read_session_cookie, set_csrf_cookie, set_session_cookie},
+        cookie::{
+            CookieResolution, clear_session_cookie, read_session_cookie, resolve_cookie,
+            set_csrf_cookie, set_session_cookie,
+        },
+        hash_session_id,
     },
     state::AppState,
 };
@@ -68,7 +72,8 @@ pub async fn get_session(session: Session) -> Response {
 
 /// DELETE /auth/session (and POST /auth/session/revoke)
 ///
-/// Revokes the current session and clears the session cookie.
+/// Revokes the current session. The session cookie is cleared only when
+/// the revoked session was read from that cookie.
 ///
 /// # Errors
 ///
@@ -79,7 +84,12 @@ pub async fn delete_session_op(
     auth_user: &AuthUser,
     ctx: &RequestContext,
 ) -> Result<HttpReply, OpError> {
-    let raw_id = read_session_cookie(&ctx.headers, &state.config.session.cookie_name)
+    let cookie_resolution = resolve_cookie(&ctx.headers, &state.config.session.cookie_name);
+    let cookie_raw_id = match &cookie_resolution {
+        CookieResolution::Unique(raw) => Some(raw.clone()),
+        CookieResolution::Absent | CookieResolution::Ambiguous => None,
+    };
+    let raw_id = cookie_raw_id
         .or_else(|| read_bearer_token(&ctx.headers))
         .ok_or(AppError::SessionNotFound)?;
 
@@ -90,8 +100,16 @@ pub async fn delete_session_op(
         user_id = %auth_user.user_id,
     );
 
-    Ok(HttpReply::empty(StatusCode::OK)
-        .with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?))
+    let clears_cookie = matches!(
+        &cookie_resolution,
+        CookieResolution::Unique(raw)
+            if raw == &raw_id && hash_session_id(raw) == auth_user.session_hash
+    );
+    let mut reply = HttpReply::empty(StatusCode::OK);
+    if clears_cookie {
+        reply = reply.with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?);
+    }
+    Ok(reply)
 }
 
 #[cfg(feature = "axum")]
@@ -137,7 +155,9 @@ pub async fn list_sessions(State(state): State<AppState>, auth_user: AuthUser) -
 
 /// DELETE /auth/sessions (and POST /auth/session/revoke-all)
 ///
-/// Revokes all active sessions for the authenticated user and clears the session cookie.
+/// Revokes all active sessions for the authenticated user. The session
+/// cookie is cleared only when the authenticated session was read from
+/// that cookie.
 ///
 /// # Errors
 ///
@@ -145,6 +165,7 @@ pub async fn list_sessions(State(state): State<AppState>, auth_user: AuthUser) -
 pub async fn delete_all_sessions_op(
     state: &AppState,
     auth_user: &AuthUser,
+    ctx: &RequestContext,
 ) -> Result<HttpReply, OpError> {
     state
         .session_service
@@ -157,13 +178,25 @@ pub async fn delete_all_sessions_op(
         triggered_by = "user_request",
     );
 
-    Ok(HttpReply::empty(StatusCode::OK)
-        .with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?))
+    let clears_cookie = matches!(
+        resolve_cookie(&ctx.headers, &state.config.session.cookie_name),
+        CookieResolution::Unique(raw) if hash_session_id(&raw) == auth_user.session_hash
+    );
+    let mut reply = HttpReply::empty(StatusCode::OK);
+    if clears_cookie {
+        reply = reply.with_header(header::SET_COOKIE, clear_session_cookie(&state.config)?);
+    }
+    Ok(reply)
 }
 
 #[cfg(feature = "axum")]
-pub async fn delete_all_sessions(State(state): State<AppState>, auth_user: AuthUser) -> Response {
-    op_response(delete_all_sessions_op(&state, &auth_user).await)
+pub async fn delete_all_sessions(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = RequestContext::new(headers, None);
+    op_response(delete_all_sessions_op(&state, &auth_user, &ctx).await)
 }
 
 /// POST /auth/session/refresh

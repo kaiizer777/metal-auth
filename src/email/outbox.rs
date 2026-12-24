@@ -757,6 +757,12 @@ mod tests {
         ) -> Result<Option<String>, AppError> {
             Ok(None)
         }
+        async fn get_email_verified_locked(
+            &self,
+            _user_id: uuid::Uuid,
+        ) -> Result<Option<bool>, AppError> {
+            Ok(None)
+        }
     }
 
     #[derive(Debug, Default)]

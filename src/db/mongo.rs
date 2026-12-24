@@ -312,6 +312,11 @@ impl UserStore for MongoStore {
         let db = self.db.clone();
         bounded(async move { auth::get_password_hash_locked(&db, None, user_id).await }).await
     }
+
+    async fn get_email_verified_locked(&self, user_id: Uuid) -> Result<Option<bool>, AppError> {
+        let db = self.db.clone();
+        bounded(async move { auth::get_email_verified_locked(&db, None, user_id).await }).await
+    }
 }
 
 #[async_trait]
@@ -1164,6 +1169,24 @@ impl UserStore for MongoTx {
                     auth::get_password_hash_locked(&db, Some(&mut *guard), user_id).await
                 }
                 None => auth::get_password_hash_locked(&db, None, user_id).await,
+            }
+        })
+        .await
+    }
+
+    async fn get_email_verified_locked(&self, user_id: Uuid) -> Result<Option<bool>, AppError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(AppError::Internal);
+        }
+        let db = self.db.clone();
+        let session = self.session.clone();
+        bounded_with(self.operation_budget, async move {
+            match session.as_ref() {
+                Some(s) => {
+                    let mut guard = s.lock().await;
+                    auth::get_email_verified_locked(&db, Some(&mut *guard), user_id).await
+                }
+                None => auth::get_email_verified_locked(&db, None, user_id).await,
             }
         })
         .await

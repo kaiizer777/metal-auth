@@ -1491,6 +1491,75 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn concurrent_verify_and_resend_never_surface_database_errors() {
+        let Some(ctx) = setup_db_context().await else {
+            return;
+        };
+        let config = Arc::clone(&ctx.service.config);
+
+        for attempt in 0..20 {
+            let email = format!("verify_resend_{attempt}_{}@example.com", Uuid::new_v4());
+            let password_hash = hash_password(&fixture_password(), &config).unwrap();
+            let row = sqlx::query(
+                "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, false) RETURNING id",
+            )
+            .bind(&email)
+            .bind(&password_hash)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            let user_id: Uuid = row.get("id");
+            let (raw_token, token_hash) = generate_token();
+            let future_time = Utc::now() + chrono::Duration::hours(1);
+            sqlx::query(
+                "INSERT INTO verification_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)",
+            )
+            .bind(&token_hash[..])
+            .bind(user_id)
+            .bind(future_time)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+
+            let (verified, resent) = tokio::join!(
+                ctx.service.verify_email(&raw_token),
+                ctx.service.resend_verification(&email)
+            );
+            assert!(
+                resent.is_ok(),
+                "resend must never surface a database error: {resent:?}"
+            );
+            assert!(
+                matches!(verified, Ok(()) | Err(AppError::InvalidToken)),
+                "verify must report only success or InvalidToken, got: {verified:?}"
+            );
+
+            let is_verified: bool =
+                sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_one(&ctx.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                is_verified,
+                verified.is_ok(),
+                "verification state must match the verify outcome"
+            );
+            let live_tokens: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM verification_tokens WHERE user_id = $1")
+                    .bind(user_id)
+                    .fetch_one(&ctx.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                live_tokens, 1,
+                "resend must leave exactly one live verification token"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn concurrent_double_consume_reset_token() {
         let Some(ctx) = setup_db_context().await else {
             return;

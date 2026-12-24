@@ -1,5 +1,6 @@
 //! Session and CSRF cookie builders and parsers.
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 use std::collections::HashSet;
 
 use crate::{
@@ -393,6 +394,7 @@ impl std::fmt::Debug for CookieResolution {
 /// values and pairs without `=` are skipped, and keys and values are trimmed.
 /// Deduplication is a hash-set lookup so attacker-sized headers stay linear.
 /// Returns `false` once more than `limit` distinct values are seen.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 fn collect_distinct_cookie_values<'a>(
     header: &'a str,
     name: &str,
@@ -420,7 +422,10 @@ fn collect_distinct_cookie_values<'a>(
 }
 
 /// Distinct non-empty values for `name` in a joined cookie header, in order.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "postgres", feature = "mysql", feature = "mongodb")
+))]
 fn distinct_cookie_values_in_str<'a>(joined: &'a str, name: &str) -> Vec<&'a str> {
     let mut values = Vec::new();
     let mut seen = HashSet::new();
@@ -433,6 +438,7 @@ fn distinct_cookie_values_in_str<'a>(joined: &'a str, name: &str) -> Vec<&'a str
 /// Fields that are not valid header text are skipped individually. Returns
 /// `None` once more than `limit` distinct values are presented, before any
 /// caller work fans out per value.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) fn distinct_cookie_values_bounded<'a>(
     headers: &'a HeaderMap,
     name: &str,
@@ -489,6 +495,7 @@ fn scan_cookie_str<'a>(joined: &'a str, name: &str) -> CookieValueScan<'a> {
     first.map_or(CookieValueScan::Absent, CookieValueScan::Unique)
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 fn scan_cookie_headers<'a>(headers: &'a HeaderMap, name: &str) -> CookieValueScan<'a> {
     let mut first = None;
     for field in headers.get_all(http::header::COOKIE) {
@@ -504,6 +511,7 @@ fn scan_cookie_headers<'a>(headers: &'a HeaderMap, name: &str) -> CookieValueSca
 
 /// Single non-empty value for `name` in a joined cookie header; `None` when
 /// absent or when two distinct values conflict.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) fn unique_cookie_value_in_str<'a>(joined: &'a str, name: &str) -> Option<&'a str> {
     match scan_cookie_str(joined, name) {
         CookieValueScan::Unique(value) => Some(value),
@@ -513,6 +521,7 @@ pub(crate) fn unique_cookie_value_in_str<'a>(joined: &'a str, name: &str) -> Opt
 
 /// Single non-empty value for `name` across every `Cookie` header field;
 /// `None` when absent or when two distinct values conflict.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) fn unique_cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     match scan_cookie_headers(headers, name) {
         CookieValueScan::Unique(value) => Some(value),
@@ -1014,6 +1023,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
     #[test]
     fn distinct_values_in_str_keeps_order_and_collapses_duplicates() {
         assert_eq!(
@@ -1033,6 +1043,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
     #[test]
     fn bounded_distinct_values_accepts_limit_and_rejects_one_over() {
         let values = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];

@@ -698,7 +698,8 @@ impl OAuthService {
                 // untrusted-provider identities under this same user fence.
                 // Re-check after taking the fence so an in-flight login that
                 // read the link before that commit cannot mint a session or
-                // challenge after the identity was unlinked.
+                // challenge after the identity was unlinked or re-owned by
+                // another account.
                 if is_facebook(ctx.provider_id) {
                     match transaction
                         .users()
@@ -720,7 +721,8 @@ impl OAuthService {
                         .get_account(ctx.provider_id, &user_info.provider_user_id)
                         .await
                     {
-                        Ok(link) => link.is_some(),
+                        Ok(Some(account)) => account.user_id == gate_user_id,
+                        Ok(None) => false,
                         Err(error) => {
                             let _ = transaction.rollback().await;
                             return Err(error);

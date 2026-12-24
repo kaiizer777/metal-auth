@@ -802,6 +802,139 @@ async fn concurrent_facebook_login_cannot_mint_session_after_verification_unlink
 }
 
 #[tokio::test]
+async fn concurrent_facebook_login_rejects_identity_relinked_to_other_user() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+    truncate_tables(app.pool()).await.expect("truncate");
+
+    let email = dynamic_email();
+    let sub = format!("fb-reowned-{}", Uuid::new_v4().simple());
+    let mock = facebook_mock(sub.clone(), Some(email.clone()));
+    let svc = facebook_service(&app, Arc::clone(&mock));
+
+    let first = match run_oauth_callback(&svc, "facebook")
+        .await
+        .expect("facebook first login")
+    {
+        OAuthCallbackOutcome::Login(r) => r,
+        _ => panic!("expected login outcome"),
+    };
+    let user_id = first.user.id;
+
+    sqlx::query(
+        "INSERT INTO totp_secrets (user_id, encrypted_secret, enabled) VALUES ($1, $2, false)",
+    )
+    .bind(user_id)
+    .bind(vec![0u8; 40])
+    .execute(app.pool())
+    .await
+    .unwrap();
+
+    let mut blocker = app.pool().begin().await.expect("blocker tx");
+    sqlx::query("SELECT enabled FROM totp_secrets WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *blocker)
+        .await
+        .expect("lock totp row");
+
+    let (auth_url, set_cookie) = svc
+        .get_authorization_url("facebook", None)
+        .expect("auth url");
+    let state = extract_state_from_url(&auth_url).to_string();
+    let svc_for_login = svc.clone();
+    let login_task = tokio::spawn(async move {
+        svc_for_login
+            .handle_callback_extended(
+                "facebook",
+                "valid_code",
+                &state,
+                Some(&set_cookie),
+                "cookie",
+                None,
+                None,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND query ILIKE '%totp_secrets%'",
+            )
+            .fetch_one(app.pool())
+            .await
+            .expect("read pg_stat_activity");
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("callback must block on the TOTP row lock");
+
+    app.state
+        .auth_service
+        .resend_verification(&email)
+        .await
+        .expect("resend verification");
+    let token = app
+        .email_sender
+        .verification_token_for(&email)
+        .expect("verification token captured");
+    app.state
+        .auth_service
+        .verify_email(&token)
+        .await
+        .expect("verify email while login is in flight");
+
+    let other_email = dynamic_email();
+    let other_user_id = insert_local_user(&app, &other_email, true, "$argon2id$other-hash").await;
+    sqlx::query(
+        "INSERT INTO oauth_accounts (id, user_id, provider_id, provider_user_id, email) \
+         VALUES ($1, $2, 'facebook', $3, $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(other_user_id)
+    .bind(&sub)
+    .bind(&other_email)
+    .execute(app.pool())
+    .await
+    .expect("relink identity to another user");
+    blocker.rollback().await.expect("release totp lock");
+
+    let login_result = login_task.await.expect("join login task");
+    assert!(
+        matches!(login_result, Err(AppError::OAuthStateInvalid)),
+        "in-flight Facebook login must reject an identity re-owned by another user"
+    );
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1), \
+                (SELECT COUNT(*) FROM sessions WHERE user_id = $1), \
+                (SELECT COUNT(*) FROM users WHERE id = $1 AND email_verified)",
+    )
+    .bind(user_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 1));
+    let other_counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1), \
+                (SELECT COUNT(*) FROM sessions WHERE user_id = $1)",
+    )
+    .bind(other_user_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(other_counts, (1, 0));
+}
+
+#[tokio::test]
 async fn facebook_first_login_provisions_unverified_and_relogin_by_identity() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

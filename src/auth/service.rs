@@ -258,9 +258,10 @@ impl AuthServiceImpl {
     ///
     /// Argon2 runs off-lock. The write is a compare-and-swap in a short
     /// transaction that locks the user row and updates only when the stored hash
-    /// still equals the one that was verified: a concurrent password change loses
-    /// the swap, and the login fails rather than minting a session for a
-    /// superseded password.
+    /// still equals the one that was verified: a concurrent password change or
+    /// rehash loses the swap, and the login fails closed with
+    /// `InvalidCredentials` rather than minting a session for a superseded
+    /// password; the client may retry the login.
     async fn rehash_if_stale(
         &self,
         user_id: Uuid,

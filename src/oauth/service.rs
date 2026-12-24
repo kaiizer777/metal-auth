@@ -463,8 +463,9 @@ impl OAuthService {
     /// PRE-HIJACKING GUARD 1 (OWASP ASVS 5.0 L1): the provider must have
     /// verified the email before any database read, and the normalized address
     /// must be non-empty. Facebook is the exception: it publishes no
-    /// verification assertion, so its identity alone passes this gate and no
-    /// email-based trust step may follow from it.
+    /// `email_verified` assertion, so only that assertion is waived for
+    /// Facebook; a missing or blank email is still rejected, and no email-based
+    /// trust step may follow.
     fn verified_email_gate(
         &self,
         ctx: &CallbackContext<'_>,

@@ -1514,6 +1514,34 @@ impl SessionConfig {
                 });
             }
         }
+        // Browser prefix rules are case-sensitive: __Host- requires Secure, exact
+        // Path=/ and no Domain; __Secure- requires Secure. Reject invalid combos
+        // fail-closed instead of emitting a cookie browsers silently drop.
+        if self.cookie_name.starts_with("__Host-") {
+            if !self.cookie_secure {
+                return Err(ConfigError::InvalidValue {
+                    field: "cookie_secure",
+                    reason: "__Host- session cookie names require cookie_secure=true",
+                });
+            }
+            if self.cookie_path != "/" {
+                return Err(ConfigError::InvalidValue {
+                    field: "cookie_path",
+                    reason: "__Host- session cookie names require cookie_path \"/\"",
+                });
+            }
+            if self.cookie_domain.is_some() {
+                return Err(ConfigError::InvalidValue {
+                    field: "cookie_domain",
+                    reason: "__Host- session cookie names must not set cookie_domain",
+                });
+            }
+        } else if self.cookie_name.starts_with("__Secure-") && !self.cookie_secure {
+            return Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                reason: "__Secure- session cookie names require cookie_secure=true",
+            });
+        }
         if self.idle_timeout_secs < 60 {
             return Err(ConfigError::InvalidValue {
                 field: "idle_timeout_secs",
@@ -3525,6 +3553,7 @@ mod tests {
             "my_session",
             "__Host-sid",
             "__Host-csrf_token",
+            "__Secure-sid",
             "a.b-c_d",
         ] {
             let sc = SessionConfig {
@@ -3533,6 +3562,97 @@ mod tests {
             };
             assert!(sc.validate().is_ok(), "{name} must be accepted");
         }
+    }
+
+    #[test]
+    fn session_host_prefixed_cookie_enforces_browser_requirements() {
+        let insecure = SessionConfig {
+            cookie_name: "__Host-sid".into(),
+            cookie_secure: false,
+            ..SessionConfig::default()
+        };
+        assert!(matches!(
+            insecure.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                ..
+            })
+        ));
+
+        let custom_path = SessionConfig {
+            cookie_name: "__Host-sid".into(),
+            cookie_path: "/auth".into(),
+            ..SessionConfig::default()
+        };
+        assert!(matches!(
+            custom_path.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_path",
+                ..
+            })
+        ));
+
+        let with_domain = SessionConfig {
+            cookie_name: "__Host-sid".into(),
+            cookie_domain: Some("example.com".into()),
+            ..SessionConfig::default()
+        };
+        assert!(matches!(
+            with_domain.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_domain",
+                ..
+            })
+        ));
+
+        let valid = SessionConfig {
+            cookie_name: "__Host-sid".into(),
+            cookie_secure: true,
+            cookie_path: "/".into(),
+            cookie_domain: None,
+            ..SessionConfig::default()
+        };
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn session_secure_prefixed_cookie_requires_secure_flag_only() {
+        let insecure = SessionConfig {
+            cookie_name: "__Secure-sid".into(),
+            cookie_secure: false,
+            ..SessionConfig::default()
+        };
+        assert!(matches!(
+            insecure.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "cookie_secure",
+                ..
+            })
+        ));
+
+        for (path, domain) in [("/", None), ("/auth", Some("example.com".into()))] {
+            let valid = SessionConfig {
+                cookie_name: "__Secure-sid".into(),
+                cookie_secure: true,
+                cookie_path: path.into(),
+                cookie_domain: domain,
+                ..SessionConfig::default()
+            };
+            assert!(valid.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn session_cookie_prefix_rules_are_case_sensitive() {
+        let lowercase = SessionConfig {
+            cookie_name: "__host-sid".into(),
+            cookie_secure: false,
+            ..SessionConfig::default()
+        };
+        assert!(
+            lowercase.validate().is_ok(),
+            "lowercase names are unprefixed, not browser-prefixed"
+        );
     }
 
     #[test]

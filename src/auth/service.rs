@@ -400,13 +400,17 @@ impl AuthServiceImpl {
                 .delete_verification_tokens_for_user(dummy_user_id)
                 .await?;
 
-            tx.outbox()
-                .insert_outbox(
-                    normalized_email,
-                    crate::db::models::EMAIL_TYPE_VERIFICATION,
-                    payload_json,
-                )
-                .await?;
+            // Without rollback support the outbox row would persist and could be
+            // delivered as a real verification mail for a nonexistent account.
+            if tx.is_transactional() {
+                tx.outbox()
+                    .insert_outbox(
+                        normalized_email,
+                        crate::db::models::EMAIL_TYPE_VERIFICATION,
+                        payload_json,
+                    )
+                    .await?;
+            }
 
             tx.rollback().await?;
             self.dummy_resend_completed_count

@@ -97,6 +97,7 @@ fn substores(shared: &Shared) -> SubStores {
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub struct FakeStore {
     backend: DatabaseBackend,
+    transactional: bool,
     root: Shared,
     subs: SubStores,
 }
@@ -113,9 +114,18 @@ impl std::fmt::Debug for FakeStore {
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 impl FakeStore {
     fn new(backend: DatabaseBackend) -> Self {
+        Self::with_transactional(backend, true)
+    }
+
+    fn new_non_transactional(backend: DatabaseBackend) -> Self {
+        Self::with_transactional(backend, false)
+    }
+
+    fn with_transactional(backend: DatabaseBackend, transactional: bool) -> Self {
         let root: Shared = Arc::new(Mutex::new(FakeData::default()));
         Self {
             backend,
+            transactional,
             subs: substores(&root),
             root,
         }
@@ -143,6 +153,7 @@ struct FakeTx {
     root: Shared,
     snap: Shared,
     subs: SubStores,
+    transactional: bool,
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
@@ -170,13 +181,24 @@ impl DatabaseStore for FakeStore {
         &self.subs.totp
     }
     async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {
-        let snapshot = lock(&self.root)?.clone();
-        let snap: Shared = Arc::new(Mutex::new(snapshot));
-        Ok(Box::new(FakeTx {
-            root: Arc::clone(&self.root),
-            subs: substores(&snap),
-            snap,
-        }))
+        if self.transactional {
+            let snapshot = lock(&self.root)?.clone();
+            let snap: Shared = Arc::new(Mutex::new(snapshot));
+            Ok(Box::new(FakeTx {
+                root: Arc::clone(&self.root),
+                subs: substores(&snap),
+                snap,
+                transactional: true,
+            }))
+        } else {
+            let shared = Arc::clone(&self.root);
+            Ok(Box::new(FakeTx {
+                root: Arc::clone(&self.root),
+                subs: substores(&shared),
+                snap: shared,
+                transactional: false,
+            }))
+        }
     }
     async fn ping(&self) -> Result<(), AppError> {
         Ok(())
@@ -208,7 +230,7 @@ impl StoreTx for FakeTx {
         &mut self.subs.totp
     }
     fn is_transactional(&self) -> bool {
-        true
+        self.transactional
     }
     async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
         Ok(())
@@ -217,8 +239,10 @@ impl StoreTx for FakeTx {
         Ok(Utc::now())
     }
     async fn commit(self: Box<Self>) -> Result<(), AppError> {
-        let snapshot = lock(&self.snap)?.clone();
-        *lock(&self.root)? = snapshot;
+        if self.transactional {
+            let snapshot = lock(&self.snap)?.clone();
+            *lock(&self.root)? = snapshot;
+        }
         Ok(())
     }
     async fn rollback(self: Box<Self>) -> Result<(), AppError> {
@@ -1307,6 +1331,37 @@ async fn registered_resend_storage_failure_is_neutral() {
         data.verification_tokens.len(),
         0,
         "failed resend must leave no verification token"
+    );
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[tokio::test]
+async fn unregistered_resend_skips_outbox_without_rollback() {
+    let backend = active_fake_backend();
+    let fake = Arc::new(FakeStore::new_non_transactional(backend));
+    let store: Arc<dyn DatabaseStore> = fake.clone();
+    let state = metal_auth::AppState::new_with_store(store, fake_config(backend))
+        .expect("fake AppState builds");
+    let email = format!("ghost_{}@example.com", Uuid::new_v4());
+
+    for _ in 0..2 {
+        state
+            .auth_service
+            .resend_verification(&email)
+            .await
+            .expect("unregistered resend stays neutral");
+    }
+
+    let data = lock(&fake.root).expect("lock fake store");
+    assert_eq!(
+        data.outbox.len(),
+        0,
+        "non-transactional dummy work must not persist an outbox row"
+    );
+    assert_eq!(
+        data.verification_tokens.len(),
+        0,
+        "non-transactional dummy work must persist no token rows"
     );
 }
 

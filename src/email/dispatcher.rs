@@ -723,8 +723,10 @@ mod tests {
 
     /// Permissive global sink so a callsite first hit on a subscriber-less thread is not
     /// cached as `never` for the whole process (mirrors `src/crypto/argon2.rs`).
+    #[cfg(feature = "postgres")]
     struct DiscardSubscriber;
 
+    #[cfg(feature = "postgres")]
     impl tracing::Subscriber for DiscardSubscriber {
         fn register_callsite(
             &self,
@@ -760,6 +762,7 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    #[cfg(feature = "postgres")]
     fn install_global_log_sink() {
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {
@@ -769,6 +772,7 @@ mod tests {
     }
 
     /// Runs `body` under a fmt subscriber writing into a buffer; returns the captured text.
+    #[cfg(feature = "postgres")]
     fn capture_logs(body: impl FnOnce()) -> String {
         use std::io;
 

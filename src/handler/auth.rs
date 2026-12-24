@@ -2841,6 +2841,32 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn logout_op_rejects_over_cap_cookie_values_with_matching_bearer_before_store_work() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let cookies = (0..=MAX_LOGOUT_SESSION_VALUES)
+            .map(|i| format!("sid=session-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookies.parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer session-0"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("over-cap cookie values must be rejected even with a matching bearer");
+        assert!(
+            matches!(error.error, AppError::SessionInvalid),
+            "collector cap must fail before touching the unreachable store"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_op_accepts_cap_presented_session_values() {
         let state =
             create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));

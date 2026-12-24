@@ -1034,6 +1034,40 @@ mod tests {
     }
 
     #[test]
+    fn bounded_distinct_values_accepts_limit_and_rejects_one_over() {
+        let values = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];
+        let at_limit = format!(
+            "sid=; {}; sid=; sid=v0; sid=v0",
+            values
+                .iter()
+                .map(|value| format!("sid={value}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_str(&at_limit).expect("cookie header"),
+        );
+        assert_eq!(
+            distinct_cookie_values_bounded(&headers, "sid", values.len()),
+            Some(values.to_vec()),
+            "empty and identical duplicate values must not count toward the limit"
+        );
+
+        let mut over_limit = HeaderMap::new();
+        over_limit.append(
+            http::header::COOKIE,
+            HeaderValue::from_str(&format!("{at_limit}; sid=v8")).expect("cookie header"),
+        );
+        assert_eq!(
+            distinct_cookie_values_bounded(&over_limit, "sid", values.len()),
+            None,
+            "one distinct value over the limit must be rejected"
+        );
+    }
+
+    #[test]
     fn tri_state_ambiguous_on_large_header_with_many_distinct_values() {
         let mut headers = HeaderMap::new();
         let many = (0..10_000)

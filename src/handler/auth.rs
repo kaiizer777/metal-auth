@@ -36,8 +36,8 @@ use crate::{
         SessionService,
         bearer::read_bearer_token,
         cookie::{
-            CookieResolution, clear_csrf_cookie, clear_session_cookie, distinct_cookie_values,
-            resolve_cookie, set_csrf_cookie, set_session_cookie,
+            CookieResolution, clear_csrf_cookie, clear_session_cookie,
+            distinct_cookie_values_bounded, resolve_cookie, set_csrf_cookie, set_session_cookie,
         },
     },
     totp::service::TotpService,
@@ -55,6 +55,13 @@ use crate::{
 use crate::{config::AppConfig, email::EmailDispatcher};
 #[cfg(all(test, feature = "postgres"))]
 use sqlx::{PgPool, postgres::PgPoolOptions};
+
+/// Maximum distinct session credentials one logout request may present.
+///
+/// Browsers present only a small number of same-name cookies across paths and
+/// domains plus at most one bearer token. Requests beyond the cap are rejected
+/// with `SessionInvalid` before any store call.
+const MAX_LOGOUT_SESSION_VALUES: usize = 8;
 
 // ─── Shared app state for handlers ───────────────────────────────────────────
 
@@ -688,8 +695,10 @@ async fn issue_session_after_gate(
 /// revokes idempotently and stays 204 with no `Set-Cookie`. Two distinct
 /// session cookie values without a bearer token are rejected with
 /// `SessionInvalid` and nothing is revoked: without an authenticating
-/// bearer the presented values are unauthenticated claims. A request with
-/// no session at all stays a 204 no-op with no `Set-Cookie`.
+/// bearer the presented values are unauthenticated claims. A request
+/// presenting more than eight distinct session values (cookie values plus
+/// bearer) is rejected with `SessionInvalid` before any revocation. A request
+/// with no session at all stays a 204 no-op with no `Set-Cookie`.
 ///
 /// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
 /// no CSRF middleware, so a cross-site POST can force a logout (revocation
@@ -748,15 +757,21 @@ pub async fn logout_op(
             .is_some_and(|raw| session.token_hash == SessionService::hash_raw_id(raw))
     }) || (cookie_ambiguous && bearer_raw_id.is_some());
 
-    // Every distinct presented session is revoked: each distinct cookie
-    // value, plus the bearer token when it is not already among them.
-    let mut presented_ids: Vec<String> = distinct_cookie_values(&ctx.headers, cookie_name)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    // Every distinct presented session within the cap is revoked: each
+    // distinct cookie value, plus the bearer token when it is not already
+    // among them. Over-cap requests fail closed before any store work.
+    let Some(cookie_values) =
+        distinct_cookie_values_bounded(&ctx.headers, cookie_name, MAX_LOGOUT_SESSION_VALUES)
+    else {
+        return Err(OpError::from(AppError::SessionInvalid));
+    };
+    let mut presented_ids: Vec<String> = cookie_values.into_iter().map(str::to_owned).collect();
     if let Some(bearer) = bearer_raw_id
         && !presented_ids.contains(&bearer)
     {
+        if presented_ids.len() >= MAX_LOGOUT_SESSION_VALUES {
+            return Err(OpError::from(AppError::SessionInvalid));
+        }
         presented_ids.push(bearer);
     }
 
@@ -2708,6 +2723,58 @@ mod tests {
         assert!(
             !matches!(error.error, AppError::SessionInvalid),
             "the bearer must reach revocation even when the cookie is ambiguous"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_rejects_over_cap_presented_session_values_before_store_work() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let cookies = (0..MAX_LOGOUT_SESSION_VALUES)
+            .map(|i| format!("sid=session-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookies.parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer extra-bearer"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("over-cap logout must be rejected");
+        assert!(
+            matches!(error.error, AppError::SessionInvalid),
+            "over-cap request must fail before touching the unreachable store"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_accepts_cap_presented_session_values() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let cookies = (0..MAX_LOGOUT_SESSION_VALUES - 1)
+            .map(|i| format!("sid=session-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookies.parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-token"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("unreachable store must surface as an error");
+        assert!(
+            !matches!(error.error, AppError::SessionInvalid),
+            "a request at the cap must reach revocation"
         );
     }
 

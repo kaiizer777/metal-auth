@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     db::SharedStateStore,
     error::AppError,
-    session::cookie::{distinct_cookie_values, distinct_cookie_values_in_str},
+    session::cookie::{unique_cookie_value, unique_cookie_value_in_str},
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -290,10 +290,7 @@ pub fn build_clear_state_cookie_header_for_provider(
 /// distinct values resolve to `None`, never to the first.
 #[must_use]
 pub fn extract_state_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
-    match distinct_cookie_values(headers, cookie_name).as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    }
+    unique_cookie_value(headers, cookie_name)
 }
 
 /// State manager bundling OAuth state configuration and helper methods.
@@ -395,11 +392,8 @@ impl OAuthStateManager {
         state_param: &str,
         provider_id: &str,
     ) -> Result<OAuthStatePayload, AppError> {
-        let cookie_val =
-            match distinct_cookie_values_in_str(cookie_header, &self.cookie_name).as_slice() {
-                [only] => *only,
-                _ => return Err(AppError::OAuthStateInvalid),
-            };
+        let cookie_val = unique_cookie_value_in_str(cookie_header, &self.cookie_name)
+            .ok_or(AppError::OAuthStateInvalid)?;
 
         let payload = validate_state(
             cookie_val,

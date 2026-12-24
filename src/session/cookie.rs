@@ -1,5 +1,7 @@
 //! Session and CSRF cookie builders and parsers.
 
+use std::collections::HashSet;
+
 use crate::{
     config::{Config, SessionConfig},
     error::AppError,
@@ -385,11 +387,19 @@ impl std::fmt::Debug for CookieResolution {
     }
 }
 
-/// Collects the distinct non-empty values for `name` in one cookie string.
+/// Collects distinct non-empty values for `name` in one cookie string.
 ///
 /// Values keep presentation order; identical duplicates collapse, empty
 /// values and pairs without `=` are skipped, and keys and values are trimmed.
-fn collect_distinct_cookie_values<'a>(header: &'a str, name: &str, values: &mut Vec<&'a str>) {
+/// Deduplication is a hash-set lookup so attacker-sized headers stay linear.
+/// Returns `false` once more than `limit` distinct values are seen.
+fn collect_distinct_cookie_values<'a>(
+    header: &'a str,
+    name: &str,
+    values: &mut Vec<&'a str>,
+    seen: &mut HashSet<&'a str>,
+    limit: usize,
+) -> bool {
     for pair in header.split(';') {
         let Some((key, value)) = pair.trim().split_once('=') else {
             continue;
@@ -398,53 +408,127 @@ fn collect_distinct_cookie_values<'a>(header: &'a str, name: &str, values: &mut 
             continue;
         }
         let value = value.trim();
-        if value.is_empty() || values.contains(&value) {
+        if value.is_empty() || !seen.insert(value) {
             continue;
+        }
+        if values.len() >= limit {
+            return false;
         }
         values.push(value);
     }
+    true
 }
 
 /// Distinct non-empty values for `name` in a joined cookie header, in order.
-pub(crate) fn distinct_cookie_values_in_str<'a>(joined: &'a str, name: &str) -> Vec<&'a str> {
+#[cfg(test)]
+fn distinct_cookie_values_in_str<'a>(joined: &'a str, name: &str) -> Vec<&'a str> {
     let mut values = Vec::new();
-    collect_distinct_cookie_values(joined, name, &mut values);
+    let mut seen = HashSet::new();
+    collect_distinct_cookie_values(joined, name, &mut values, &mut seen, usize::MAX);
     values
 }
 
 /// Distinct non-empty values for `name` across every `Cookie` header field.
 ///
-/// Fields that are not valid header text are skipped individually.
-pub(crate) fn distinct_cookie_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+/// Fields that are not valid header text are skipped individually. Returns
+/// `None` once more than `limit` distinct values are presented, before any
+/// caller work fans out per value.
+pub(crate) fn distinct_cookie_values_bounded<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+    limit: usize,
+) -> Option<Vec<&'a str>> {
     let mut values = Vec::new();
+    let mut seen = HashSet::new();
     for field in headers.get_all(http::header::COOKIE) {
         let Ok(field) = field.to_str() else {
             continue;
         };
-        collect_distinct_cookie_values(field, name, &mut values);
+        if !collect_distinct_cookie_values(field, name, &mut values, &mut seen, limit) {
+            return None;
+        }
     }
-    values
+    Some(values)
 }
 
-fn resolution_from_distinct_values(values: &[&str], name: &str) -> CookieResolution {
-    match values {
-        [] => CookieResolution::Absent,
-        [only] => CookieResolution::Unique((*only).to_string()),
-        _ => {
+#[derive(Clone, Copy)]
+enum CookieValueScan<'a> {
+    Absent,
+    Unique(&'a str),
+    Ambiguous,
+}
+
+/// Scans one cookie string into its first value, stopping at the second
+/// distinct non-empty value for `name`.
+fn scan_cookie_field<'a>(field: &'a str, name: &str, first: &mut Option<&'a str>) -> bool {
+    for pair in field.split(';') {
+        let Some((key, value)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() != name {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match *first {
+            None => *first = Some(value),
+            Some(existing) if existing == value => {}
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
+fn scan_cookie_str<'a>(joined: &'a str, name: &str) -> CookieValueScan<'a> {
+    let mut first = None;
+    if scan_cookie_field(joined, name, &mut first) {
+        return CookieValueScan::Ambiguous;
+    }
+    first.map_or(CookieValueScan::Absent, CookieValueScan::Unique)
+}
+
+fn scan_cookie_headers<'a>(headers: &'a HeaderMap, name: &str) -> CookieValueScan<'a> {
+    let mut first = None;
+    for field in headers.get_all(http::header::COOKIE) {
+        let Ok(field) = field.to_str() else {
+            continue;
+        };
+        if scan_cookie_field(field, name, &mut first) {
+            return CookieValueScan::Ambiguous;
+        }
+    }
+    first.map_or(CookieValueScan::Absent, CookieValueScan::Unique)
+}
+
+/// Single non-empty value for `name` in a joined cookie header; `None` when
+/// absent or when two distinct values conflict.
+pub(crate) fn unique_cookie_value_in_str<'a>(joined: &'a str, name: &str) -> Option<&'a str> {
+    match scan_cookie_str(joined, name) {
+        CookieValueScan::Unique(value) => Some(value),
+        CookieValueScan::Absent | CookieValueScan::Ambiguous => None,
+    }
+}
+
+/// Single non-empty value for `name` across every `Cookie` header field;
+/// `None` when absent or when two distinct values conflict.
+pub(crate) fn unique_cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    match scan_cookie_headers(headers, name) {
+        CookieValueScan::Unique(value) => Some(value),
+        CookieValueScan::Absent | CookieValueScan::Ambiguous => None,
+    }
+}
+
+fn resolution_from_scan(scan: CookieValueScan<'_>, name: &str) -> CookieResolution {
+    match scan {
+        CookieValueScan::Absent => CookieResolution::Absent,
+        CookieValueScan::Unique(value) => CookieResolution::Unique(value.to_string()),
+        CookieValueScan::Ambiguous => {
             tracing::warn!(event = "duplicate_cookie_rejected", cookie = %name);
             CookieResolution::Ambiguous
         }
     }
-}
-
-/// Resolve one cookie name from a joined `Cookie` header.
-///
-/// Empty values are ignored and identical duplicates count once. Two or more
-/// distinct non-empty values resolve to [`CookieResolution::Ambiguous`], never
-/// to a value, so a planted duplicate can never shadow the real cookie. The
-/// warning names the cookie only, never a value.
-fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
-    resolution_from_distinct_values(&distinct_cookie_values_in_str(joined, name), name)
 }
 
 /// Resolve one cookie by name from every `Cookie` header field, tri-state.
@@ -460,7 +544,8 @@ fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
 /// - Identical duplicates count once and resolve to [`CookieResolution::Unique`].
 /// - Two or more distinct non-empty values resolve to
 ///   [`CookieResolution::Ambiguous`], never to one of them, so a planted
-///   duplicate can never shadow the real cookie.
+///   duplicate can never shadow the real cookie. Parsing stops at the second
+///   distinct value instead of collecting the whole header.
 ///
 /// A conflict is reported with a warning that names the cookie only, never a
 /// value. Callers that must fail closed on conflicts have to match on
@@ -494,7 +579,7 @@ pub fn resolve_cookie(headers: &HeaderMap, cookie_name: &str) -> CookieResolutio
     let Some(joined) = joined_cookie_header(headers) else {
         return CookieResolution::Absent;
     };
-    resolve_cookie_value(&joined, cookie_name)
+    resolution_from_scan(scan_cookie_str(&joined, cookie_name), cookie_name)
 }
 
 /// Lossy `Option` collapse of [`resolve_cookie`]: `Absent` and `Ambiguous`
@@ -945,6 +1030,34 @@ mod tests {
         assert_eq!(
             distinct_cookie_values_in_str("other=x", "sid"),
             Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn tri_state_ambiguous_on_large_header_with_many_distinct_values() {
+        let mut headers = HeaderMap::new();
+        let many = (0..10_000)
+            .map(|i| format!("sid=value-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_str(&many).expect("large cookie header"),
+        );
+        assert_eq!(resolve_cookie(&headers, "sid"), CookieResolution::Ambiguous);
+    }
+
+    #[test]
+    fn tri_state_unique_for_many_identical_duplicate_values() {
+        let mut headers = HeaderMap::new();
+        let identical = vec!["sid=same"; 10_000].join("; ");
+        headers.append(
+            http::header::COOKIE,
+            HeaderValue::from_str(&identical).expect("large duplicate cookie header"),
+        );
+        assert_eq!(
+            resolve_cookie(&headers, "sid"),
+            CookieResolution::Unique("same".to_string())
         );
     }
 }

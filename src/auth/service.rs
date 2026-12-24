@@ -2930,7 +2930,11 @@ mod tests {
 
         #[async_trait::async_trait]
         impl UserStore for StubUsers {
-            async fn create_user(&self, email: &str, password_hash: &str) -> Result<User, AppError> {
+            async fn create_user(
+                &self,
+                email: &str,
+                password_hash: &str,
+            ) -> Result<User, AppError> {
                 self.inner.users().create_user(email, password_hash).await
             }
             async fn get_user_by_id(&self, id: Uuid) -> Result<Option<User>, AppError> {
@@ -2942,7 +2946,11 @@ mod tests {
                 }
                 Ok(None)
             }
-            async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), AppError> {
+            async fn set_email_verified(
+                &self,
+                user_id: Uuid,
+                verified: bool,
+            ) -> Result<(), AppError> {
                 self.inner
                     .users()
                     .set_email_verified(user_id, verified)
@@ -3030,8 +3038,7 @@ mod tests {
             updated_at: Utc::now(),
         };
         let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
-        let inner: Arc<dyn DatabaseStore> =
-            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let inner: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(pool));
         let store: Arc<dyn DatabaseStore> = Arc::new(FailingBeginStore {
             users: StubUsers {
                 inner: Arc::clone(&inner),
@@ -3047,8 +3054,8 @@ mod tests {
             None,
             std::time::Duration::from_secs(10),
         ));
-        let service = AuthServiceImpl::new(store, config, Arc::clone(&dispatcher))
-            .expect("test service");
+        let service =
+            AuthServiceImpl::new(store, config, Arc::clone(&dispatcher)).expect("test service");
 
         let registered_res = service.request_password_reset(&registered_email).await;
         assert!(

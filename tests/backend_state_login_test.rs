@@ -1367,6 +1367,66 @@ async fn unregistered_resend_skips_outbox_without_rollback() {
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 #[tokio::test]
+async fn registered_resend_fails_closed_without_transactions() {
+    let backend = active_fake_backend();
+    let fake = Arc::new(FakeStore::new_non_transactional(backend));
+    let store: Arc<dyn DatabaseStore> = fake.clone();
+    let sender = Arc::new(metal_auth::email::test_utils::CapturingEmailSender::new());
+    let dispatcher = Arc::new(metal_auth::EmailDispatcher::new_blocking(
+        Some(Arc::clone(&sender) as metal_auth::SharedEmailSender),
+        Duration::from_secs(1),
+    ));
+    let state = metal_auth::AppState::with_configs_dispatcher_and_store(
+        fake_config(backend),
+        Some(dispatcher),
+        store.clone(),
+    )
+    .expect("fake AppState builds");
+    let email = format!("registered_{}@example.com", Uuid::new_v4());
+    let user = store
+        .users()
+        .create_user(&email, "$argon2id$unused")
+        .await
+        .expect("seed user");
+    let (_, existing_hash) = metal_auth::crypto::generate_token();
+    store
+        .tokens()
+        .create_verification_token(
+            user.id,
+            &existing_hash,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("seed verification token");
+
+    let result = state.auth_service.resend_verification(&email).await;
+    assert!(
+        result.is_ok(),
+        "non-transactional registered resend must stay neutral"
+    );
+    assert!(
+        sender.verification_calls().is_empty(),
+        "failed resend must not dispatch mail"
+    );
+    let data = lock(&fake.root).expect("lock fake store");
+    assert_eq!(
+        data.outbox.len(),
+        0,
+        "failed resend must leave no outbox row"
+    );
+    assert_eq!(
+        data.verification_tokens.len(),
+        1,
+        "failed resend must not add a replacement token"
+    );
+    assert_eq!(
+        data.verification_tokens[0].token_hash, existing_hash,
+        "failed resend must keep the pre-existing verification token"
+    );
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[tokio::test]
 async fn verify_email_fails_closed_without_transactions() {
     let backend = active_fake_backend();
     let fake = Arc::new(FakeStore::new_non_transactional(backend));

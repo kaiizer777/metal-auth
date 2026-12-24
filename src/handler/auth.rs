@@ -2134,6 +2134,64 @@ mod tests {
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn verification_resend_validation_runs_before_rate_limiter() {
+        let mut state = create_test_state();
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
+        state.rate_limiter = Some(limiter);
+
+        for invalid in ["invalid-email", "missing@", "@missing.com", "  "] {
+            let resp = resend_verification(
+                State(state.clone()),
+                HeaderMap::new(),
+                PeerAddr(None),
+                Ok(Json(ResendVerificationRequest {
+                    email: invalid.to_string(),
+                })),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid email {invalid:?} must be rejected as validation"
+            );
+        }
+
+        // Invalid attempts must not spend the single budget slot: a valid attempt
+        // is admitted (non-429), and the next identical attempt is limited.
+        let valid = ResendVerificationRequest {
+            email: "valid@example.com".to_string(),
+        };
+        let admitted = resend_verification(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid.clone())),
+        )
+        .await;
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let limited = resend_verification(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid)),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
     /// Returns a real pool on the shared test schema, or skips loudly outside CI.
     #[cfg(feature = "postgres")]
     async fn db_test_pool() -> Option<PgPool> {

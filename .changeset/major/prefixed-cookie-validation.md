@@ -1,0 +1,1 @@
+Startup now rejects `__Host-` session cookie names unless `cookie_secure` is true, `cookie_path` is `/`, and no `cookie_domain` is set, and rejects `__Secure-` names unless `cookie_secure` is true, instead of emitting cookies that browsers silently drop.

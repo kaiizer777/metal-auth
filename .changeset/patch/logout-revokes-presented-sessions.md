@@ -1,0 +1,1 @@
+Logout now revokes every distinct session presented in the request, whether as session cookie values or a bearer token, up to eight distinct values. Requests presenting more than eight distinct session values are rejected with `SessionInvalid` before any revocation.

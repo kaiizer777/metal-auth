@@ -1725,6 +1725,72 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn test_facebook_provision_race_rejects_collision() {
+        let Some(ctx) = setup_oauth_db_context().await else {
+            return;
+        };
+        let email = format!("fb-raced-{}@example.com", Uuid::new_v4().simple());
+        let provider_user_id = format!("fb-raced-{}", Uuid::new_v4().simple());
+        let victim_hash = "argon2id$victim-known-hash";
+        let victim_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, email_verified) \
+             VALUES ($1, $2, TRUE) RETURNING id",
+        )
+        .bind(&email)
+        .bind(victim_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("seed verified local user");
+
+        let svc = oauth_service_over_pool(
+            &ctx.pool,
+            Arc::clone(&ctx.config),
+            UserInfo {
+                provider_id: "facebook".to_string(),
+                provider_user_id: provider_user_id.clone(),
+                email: Some(email.clone()),
+                email_verified: false,
+                name: None,
+                avatar_url: None,
+            },
+        );
+
+        // The account exists before provisioning creates it, so the insert
+        // loses the race and converges through the raced-user collision reject.
+        let res = svc
+            .provision_user_with_link("facebook", &email, &provider_user_id)
+            .await;
+        match res {
+            Err(AppError::OAuthAccountLinkConflict) => {}
+            Err(e) => panic!("raced facebook collision must conflict, got {e:?}"),
+            Ok(_) => panic!("raced facebook collision must reject, got Ok"),
+        }
+
+        let victim: (String, bool, String) =
+            sqlx::query_as("SELECT email, email_verified, password_hash FROM users WHERE id = $1")
+                .bind(victim_id)
+                .fetch_one(&ctx.pool)
+                .await
+                .expect("read victim row");
+        assert_eq!(victim, (email.clone(), true, victim_hash.to_string()));
+
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM users WHERE email = $1), \
+                    (SELECT COUNT(*) FROM oauth_accounts \
+                     WHERE provider_user_id = $2), \
+                    (SELECT COUNT(*) FROM sessions WHERE user_id = $3)",
+        )
+        .bind(&email)
+        .bind(&provider_user_id)
+        .bind(victim_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count rows");
+        assert_eq!(counts, (1, 0, 0));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn test_clear_state_cookie_and_state_mgr_accessors() {
         let svc = test_service_with_mock(alice_user_info(), false);
         let clear_cookie = svc.clear_state_cookie();

@@ -46,6 +46,7 @@ fn unprefixed_session_cookie_name_warns_prefixed_stays_silent() {
     for (name, expect_warning) in [
         ("sid", true),
         ("my_session", true),
+        ("__host-sid", true),
         ("__Host-sid", false),
         ("__Secure-sid", false),
     ] {

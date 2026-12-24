@@ -1797,7 +1797,10 @@ async fn test_store_transaction_commit_and_rollback() {
     assert_transaction_commit_and_rollback(app.state.store().as_ref(), false).await;
 
     let store_arc: std::sync::Arc<dyn DatabaseStore> = app.state.store().clone();
-    let config = app.state.config.clone();
+    // No email sender is passed to `new_with_store`, so disable the required-verification
+    // guard on this local clone only (matching the other senderless fixtures).
+    let mut config = app.state.config.clone();
+    config.auth.require_email_verification = false;
     let custom_state = metal_auth::AppState::new_with_store(store_arc.clone(), config)
         .expect("AppState::new_with_store");
     assert_eq!(custom_state.store().backend(), DatabaseBackend::Postgres);

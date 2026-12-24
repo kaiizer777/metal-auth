@@ -289,6 +289,13 @@ impl UserStore for FakeUsers {
             .find(|u| u.id == user_id)
             .map(|u| u.password_hash.clone()))
     }
+    async fn get_email_verified_locked(&self, user_id: Uuid) -> Result<Option<bool>, AppError> {
+        Ok(lock(&self.0)?
+            .users
+            .iter()
+            .find(|u| u.id == user_id)
+            .map(|u| u.email_verified))
+    }
 }
 
 // ─── SessionStore ────────────────────────────────────────────────────────────

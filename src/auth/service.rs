@@ -35,6 +35,25 @@ pub(crate) fn normalize_email(email: &str) -> String {
         .collect()
 }
 
+/// Unlinks OAuth identities for providers that never assert `email_verified`.
+///
+/// Called only while proving mailbox ownership on a previously unverified
+/// account: any such identity was provisioned from an unverified email claim.
+async fn unlink_untrusted_oauth_accounts(
+    tx: &mut dyn crate::db::StoreTx,
+    user_id: Uuid,
+) -> AppResult<()> {
+    let accounts = tx.oauth().list_accounts_for_user(user_id).await?;
+    for account in accounts {
+        if crate::oauth::service::is_untrusted_email_provider(&account.provider_id) {
+            tx.oauth()
+                .unlink_account(user_id, &account.provider_id)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 use crate::{
     auth::models::{validate_email, validate_password},
     config::AppConfig,
@@ -515,6 +534,8 @@ impl AuthServiceImpl {
     /// If missing, returns `InvalidToken`.
     /// If expired, returns `TokenExpired`.
     /// On success, updates user's `email_verified = true` and `updated_at = NOW()`.
+    /// Mailbox proof on a previously unverified account also unlinks untrusted
+    /// OAuth identities and revokes that user's sessions in the same transaction.
     pub async fn verify_email(&self, token: &str) -> AppResult<()> {
         let token_hash = hash_token(token)?;
         let store = self.store.clone();
@@ -543,21 +564,38 @@ impl AuthServiceImpl {
                     return Err(AppError::TokenExpired);
                 }
 
-                // Existence-check under the user lock; a missing user rolls back,
+                // Lock the user row and read whether this proof transitions an
+                // unverified account to verified. Missing user rolls back,
                 // which restores the just-consumed token.
-                if tx
-                    .users()
-                    .get_password_hash_locked(user_id)
-                    .await?
-                    .is_none()
-                {
-                    let _ = tx.rollback().await;
-                    return Err(AppError::InvalidToken);
-                }
+                let was_verified = match tx.users().get_email_verified_locked(user_id).await {
+                    Ok(Some(verified)) => verified,
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::InvalidToken);
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
 
                 if let Err(e) = tx.users().set_email_verified(user_id, true).await {
                     let _ = tx.rollback().await;
                     return Err(e);
+                }
+
+                if !was_verified {
+                    // Mailbox proof invalidates trust derived from the unverified
+                    // email claim: unlink untrusted OAuth identities and revoke
+                    // sessions minted while the account was still unverified.
+                    if let Err(e) = unlink_untrusted_oauth_accounts(&mut *tx, user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                    if let Err(e) = tx.sessions().delete_user_sessions(user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
                 }
 
                 tx.commit().await?;
@@ -814,7 +852,9 @@ impl AuthServiceImpl {
     /// Atomically consumes token via DELETE RETURNING before computing Argon2id hash
     /// with zero open DB connection, eliminating pool starvation and CPU exhaustion DoS.
     /// Marks the email verified on success: the reset link proves mailbox possession.
-    /// Revokes ALL remaining reset tokens and pending 2FA challenges for the user on success.
+    /// On a previously unverified account, untrusted OAuth identities are unlinked
+    /// in the same locked transaction. Revokes ALL remaining reset tokens, pending
+    /// 2FA challenges, and sessions for the user on success.
     pub async fn reset_password(&self, token: &str, new_password: &str) -> AppResult<()> {
         validate_password(new_password, &self.config)?;
         let token_hash = hash_token(token)?;
@@ -858,19 +898,22 @@ impl AuthServiceImpl {
                     return Err(e);
                 }
 
-                // Serialize concurrent resets for this user: the lock orders two
-                // simultaneously consumed tokens deterministically instead of racing
-                // the final `UPDATE users` (last-writer-wins on identical cost).
-                // The locked read also proves the user still exists.
-                if tx
-                    .users()
-                    .get_password_hash_locked(user_id)
-                    .await?
-                    .is_none()
-                {
-                    let _ = tx.rollback().await;
-                    return Err(AppError::InvalidToken);
-                }
+                // Serialize concurrent resets for this user: the locked read
+                // orders two simultaneously consumed tokens deterministically
+                // instead of racing the final `UPDATE users` (last-writer-wins on
+                // identical cost), proves the user still exists, and records
+                // whether the account was already verified.
+                let was_verified = match tx.users().get_email_verified_locked(user_id).await {
+                    Ok(Some(verified)) => verified,
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::InvalidToken);
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
 
                 if let Err(e) = tx.users().update_password_hash(user_id, &new_hash).await {
                     let _ = tx.rollback().await;
@@ -884,6 +927,17 @@ impl AuthServiceImpl {
                 if let Err(e) = tx.users().set_email_verified(user_id, true).await {
                     let _ = tx.rollback().await;
                     return Err(e);
+                }
+
+                if !was_verified {
+                    // Previously unverified account: an OAuth identity could only
+                    // have been provisioned from an unverified email claim, so unlink
+                    // it once the mailbox is proven. Sessions are revoked below on
+                    // every password reset.
+                    if let Err(e) = unlink_untrusted_oauth_accounts(&mut *tx, user_id).await {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
                 }
 
                 // Invalidate ALL remaining reset tokens for this user

@@ -136,6 +136,12 @@ fn is_facebook(provider_id: &str) -> bool {
     provider_id == FACEBOOK_PROVIDER_ID
 }
 
+/// Providers that publish no `email_verified` assertion, so an identity linked
+/// from their profile rests on an unverified email claim.
+pub(crate) fn is_untrusted_email_provider(provider_id: &str) -> bool {
+    is_facebook(provider_id)
+}
+
 /// Service managing OAuth identity delegation, account linking, and pre-hijacking defense.
 #[derive(Clone)]
 pub struct OAuthService {
@@ -687,6 +693,49 @@ impl OAuthService {
                         return Err(error);
                     }
                 };
+
+                // Mailbox proof on a previously unverified account unlinks
+                // untrusted-provider identities under this same user fence.
+                // Re-check after taking the fence so an in-flight login that
+                // read the link before that commit cannot mint a session or
+                // challenge after the identity was unlinked.
+                if is_facebook(ctx.provider_id) {
+                    match transaction
+                        .users()
+                        .get_email_verified_locked(gate_user_id)
+                        .await
+                    {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let _ = transaction.rollback().await;
+                            return Err(AppError::SessionInvalid);
+                        }
+                        Err(error) => {
+                            let _ = transaction.rollback().await;
+                            return Err(error);
+                        }
+                    }
+                    let still_linked = match transaction
+                        .oauth()
+                        .get_account(ctx.provider_id, &user_info.provider_user_id)
+                        .await
+                    {
+                        Ok(link) => link.is_some(),
+                        Err(error) => {
+                            let _ = transaction.rollback().await;
+                            return Err(error);
+                        }
+                    };
+                    if !still_linked {
+                        tracing::info!(
+                            event = "oauth_callback_failure",
+                            provider = ctx.provider_id,
+                            reason = "login_identity_unlinked",
+                        );
+                        let _ = transaction.rollback().await;
+                        return Err(AppError::OAuthStateInvalid);
+                    }
+                }
 
                 if enabled {
                     let _ = transaction.rollback().await;

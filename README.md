@@ -36,9 +36,13 @@
 
 **Facebook:** login is authenticated by the Facebook identity; the email Facebook returns is
 not treated as verified. A first Facebook login creates a local account whose email starts
-unverified. A Facebook email that matches an existing account does not attach automatically —
-link Facebook from the signed-in account instead. Facebook users who do not grant the email
-permission cannot sign in.
+unverified. That link is trusted only for the Facebook identity, not the email: when the
+mailbox owner proves ownership through email verification or password reset, any Facebook
+identity linked while the account was unverified is unlinked and the account's sessions are
+revoked in the same transaction. Facebook linked after the account is verified is kept. A
+Facebook email that matches an existing account does not attach automatically — link Facebook
+from the signed-in account instead. Facebook users who do not grant the email permission
+cannot sign in.
 
 **Session cookie:** the default session cookie name is `sid` and is unchanged. It carries no
 `__Host-`/`__Secure-` prefix, so the browser prefix protections (notably against subdomain

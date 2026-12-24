@@ -315,6 +315,10 @@ impl AuthServiceImpl {
             let verified_hash = verified_hash.clone();
             async move {
                 let mut tx = store.begin().await?;
+                if !tx.is_transactional() {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::TransactionNotSupported);
+                }
 
                 let current = tx.users().get_password_hash_locked(user_id).await?;
                 if current.as_deref() != Some(verified_hash.as_str()) {

@@ -1514,6 +1514,52 @@ async fn reset_password_fails_closed_without_transactions() {
     );
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[tokio::test]
+async fn stale_hash_login_fails_closed_without_transactions() {
+    let backend = active_fake_backend();
+    let fake = Arc::new(FakeStore::new_non_transactional(backend));
+    let store: Arc<dyn DatabaseStore> = fake.clone();
+    let state = metal_auth::AppState::new_with_store(store.clone(), fake_config(backend))
+        .expect("fake AppState builds");
+    let email = format!("rehash_{}@example.com", Uuid::new_v4());
+    let password = common::dynamic_password();
+    let old_config = metal_auth::AppConfig {
+        argon2_m_cost: 8192,
+        argon2_t_cost: 1,
+        argon2_p_cost: 1,
+        ..Default::default()
+    };
+    let old_hash =
+        metal_auth::crypto::hash_password(&password, &old_config).expect("hash old password");
+    let user = store
+        .users()
+        .create_user(&email, &old_hash)
+        .await
+        .expect("seed user");
+    store
+        .users()
+        .set_email_verified(user.id, true)
+        .await
+        .expect("mark user verified");
+
+    let result = state.auth_service.login_with_proof(&email, &password).await;
+    assert!(
+        matches!(result, Err(AppError::TransactionNotSupported)),
+        "non-transactional rehash must fail closed"
+    );
+    let data = lock(&fake.root).expect("lock fake store");
+    let stored = data
+        .users
+        .iter()
+        .find(|candidate| candidate.id == user.id)
+        .expect("seeded user");
+    assert_eq!(
+        stored.password_hash, old_hash,
+        "failed rehash must preserve the stored hash"
+    );
+}
+
 // ─── Live journeys (CI services only; env-gated like existing suites) ───────
 
 #[cfg(all(

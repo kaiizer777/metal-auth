@@ -2913,4 +2913,159 @@ mod tests {
             "password reset token must be created for matched user"
         );
     }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn request_password_reset_neutralizes_storage_failures() {
+        use crate::db::models::User;
+        use crate::db::store::{
+            DatabaseStore, OAuthStore, OutboxStore, SessionStore, SharedStateStore, StoreTx,
+            TokenStore, TotpStore, UserStore,
+        };
+
+        struct StubUsers {
+            inner: Arc<dyn DatabaseStore>,
+            registered: User,
+        }
+
+        #[async_trait::async_trait]
+        impl UserStore for StubUsers {
+            async fn create_user(&self, email: &str, password_hash: &str) -> Result<User, AppError> {
+                self.inner.users().create_user(email, password_hash).await
+            }
+            async fn get_user_by_id(&self, id: Uuid) -> Result<Option<User>, AppError> {
+                self.inner.users().get_user_by_id(id).await
+            }
+            async fn get_user_by_email(&self, email: &str) -> Result<Option<User>, AppError> {
+                if email == self.registered.email {
+                    return Ok(Some(self.registered.clone()));
+                }
+                Ok(None)
+            }
+            async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), AppError> {
+                self.inner
+                    .users()
+                    .set_email_verified(user_id, verified)
+                    .await
+            }
+            async fn update_password_hash(
+                &self,
+                user_id: Uuid,
+                new_hash: &str,
+            ) -> Result<(), AppError> {
+                self.inner
+                    .users()
+                    .update_password_hash(user_id, new_hash)
+                    .await
+            }
+            async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError> {
+                self.inner.users().delete_user(user_id).await
+            }
+            async fn get_password_hash_locked(
+                &self,
+                user_id: Uuid,
+            ) -> Result<Option<String>, AppError> {
+                self.inner.users().get_password_hash_locked(user_id).await
+            }
+            async fn get_email_verified_locked(
+                &self,
+                user_id: Uuid,
+            ) -> Result<Option<bool>, AppError> {
+                self.inner.users().get_email_verified_locked(user_id).await
+            }
+        }
+
+        struct FailingBeginStore {
+            inner: Arc<dyn DatabaseStore>,
+            users: StubUsers,
+        }
+
+        impl std::fmt::Debug for FailingBeginStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("FailingBeginStore").finish()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl DatabaseStore for FailingBeginStore {
+            fn backend(&self) -> crate::config::DatabaseBackend {
+                self.inner.backend()
+            }
+            fn users(&self) -> &dyn UserStore {
+                &self.users
+            }
+            fn sessions(&self) -> &dyn SessionStore {
+                self.inner.sessions()
+            }
+            fn tokens(&self) -> &dyn TokenStore {
+                self.inner.tokens()
+            }
+            fn outbox(&self) -> &dyn OutboxStore {
+                self.inner.outbox()
+            }
+            fn oauth(&self) -> &dyn OAuthStore {
+                self.inner.oauth()
+            }
+            fn totp(&self) -> &dyn TotpStore {
+                self.inner.totp()
+            }
+            fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+                self.inner.shared_state_store()
+            }
+            async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn ping(&self) -> Result<(), AppError> {
+                self.inner.ping().await
+            }
+        }
+
+        let registered_email = format!("registered_{}@example.com", Uuid::new_v4());
+        let registered = User {
+            id: Uuid::new_v4(),
+            email: registered_email.clone(),
+            password_hash: "hash".to_string(),
+            email_verified: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let inner: Arc<dyn DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let store: Arc<dyn DatabaseStore> = Arc::new(FailingBeginStore {
+            users: StubUsers {
+                inner: Arc::clone(&inner),
+                registered,
+            },
+            inner,
+        });
+        let config = Arc::new(AppConfig {
+            require_email_verification: false,
+            ..Default::default()
+        });
+        let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+            None,
+            std::time::Duration::from_secs(10),
+        ));
+        let service = AuthServiceImpl::new(store, config, Arc::clone(&dispatcher))
+            .expect("test service");
+
+        let registered_res = service.request_password_reset(&registered_email).await;
+        assert!(
+            registered_res.is_ok(),
+            "registered reset must neutralize storage failure: {registered_res:?}"
+        );
+        assert!(
+            dispatcher.inline_delivery_error().is_none(),
+            "dispatcher must not be notified when reset transaction fails"
+        );
+
+        let unregistered_res = service
+            .request_password_reset(&format!("unknown_{}@example.com", Uuid::new_v4()))
+            .await;
+        assert!(
+            unregistered_res.is_ok(),
+            "unregistered reset must neutralize storage failure: {unregistered_res:?}"
+        );
+    }
 }

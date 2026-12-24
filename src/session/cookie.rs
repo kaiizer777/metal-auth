@@ -412,6 +412,20 @@ pub(crate) fn distinct_cookie_values_in_str<'a>(joined: &'a str, name: &str) -> 
     values
 }
 
+/// Distinct non-empty values for `name` across every `Cookie` header field.
+///
+/// Fields that are not valid header text are skipped individually.
+pub(crate) fn distinct_cookie_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    for field in headers.get_all(http::header::COOKIE) {
+        let Ok(field) = field.to_str() else {
+            continue;
+        };
+        collect_distinct_cookie_values(field, name, &mut values);
+    }
+    values
+}
+
 fn resolution_from_distinct_values(values: &[&str], name: &str) -> CookieResolution {
     match values {
         [] => CookieResolution::Absent,
@@ -437,10 +451,8 @@ fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
 ///
 /// Fields are joined in order with `"; "` (RFC 7540 §8.1.2.5 lets a client or
 /// proxy split one cookie jar across several `Cookie` fields), then parsed as
-/// one header. This is the single parsing authority for session and CSRF
-/// cookies. The OAuth state cookie helper (`extract_state_cookie` in
-/// `src/oauth/state.rs`) still parses the header itself with first-match
-/// semantics.
+/// one header. This is the single parsing authority for session, CSRF, and
+/// OAuth state cookies.
 ///
 /// # Fail-closed duplicate contract
 ///

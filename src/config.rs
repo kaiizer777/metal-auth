@@ -1336,12 +1336,17 @@ fn parse_env_bool(
 pub struct SessionConfig {
     /// Session cookie name (default `sid`).
     ///
-    /// An unprefixed name carries no `__Host-`/`__Secure-` prefix, so the
-    /// browser prefix protections — notably against subdomain cookie
-    /// tossing — do not apply; `validate` logs a warning for such names.
-    /// Prefer a `__Host-` name where the deployment satisfies its rules
-    /// (`Secure`, `Path=/`, no `Domain`). Renaming this cookie signs
-    /// existing sessions out.
+    /// Prefix matching is case-insensitive, so a name starting with bytes that
+    /// match `__Host-` or `__Secure-` in any casing must use the exact canonical
+    /// spelling; `validate` rejects non-canonical casing so browsers never see a
+    /// cookie whose prefix rules diverge across engines.
+    ///
+    /// Canonical `__Host-` requires `Secure`, `Path=/`, and no `Domain`;
+    /// canonical `__Secure-` requires `Secure`. An unprefixed name gets no
+    /// browser prefix protection — notably against subdomain cookie tossing —
+    /// and `validate` logs a warning for it. Prefer a `__Host-` name where the
+    /// deployment satisfies its rules. Renaming this cookie signs existing
+    /// sessions out.
     #[serde(default = "default_cookie_name")]
     pub cookie_name: String,
     /// Cookie domain for session and CSRF cookies.
@@ -1426,6 +1431,32 @@ impl Default for SessionConfig {
             absolute_lifetime_secs: default_absolute_lifetime_secs(),
             max_active_sessions_per_user: default_max_active_sessions_per_user(),
         }
+    }
+}
+
+const HOST_COOKIE_PREFIX: &str = "__Host-";
+const SECURE_COOKIE_PREFIX: &str = "__Secure-";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionCookiePrefix {
+    Host,
+    Secure,
+    Unprefixed,
+}
+
+fn session_cookie_prefix(cookie_name: &str) -> SessionCookiePrefix {
+    let matches_ignore_ascii_case = |prefix: &str| {
+        cookie_name
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    if matches_ignore_ascii_case(HOST_COOKIE_PREFIX) {
+        SessionCookiePrefix::Host
+    } else if matches_ignore_ascii_case(SECURE_COOKIE_PREFIX) {
+        SessionCookiePrefix::Secure
+    } else {
+        SessionCookiePrefix::Unprefixed
     }
 }
 
@@ -1514,33 +1545,54 @@ impl SessionConfig {
                 });
             }
         }
-        // Browser prefix rules are case-sensitive: __Host- requires Secure, exact
-        // Path=/ and no Domain; __Secure- requires Secure. Reject invalid combos
-        // fail-closed instead of emitting a cookie browsers silently drop.
-        if self.cookie_name.starts_with("__Host-") {
-            if !self.cookie_secure {
-                return Err(ConfigError::InvalidValue {
-                    field: "cookie_secure",
-                    reason: "__Host- session cookie names require cookie_secure=true",
-                });
+        // RFC 6265bis §5.4/§5.7 matches prefixes case-insensitively; Chrome and
+        // Firefox enforce that, while WebKit/Safari is case-sensitive. Require
+        // canonical prefix casing fail-closed so a configured name cannot mean
+        // different things across browsers. Canonical __Host- requires Secure,
+        // exact Path=/ and no Domain; __Secure- requires Secure.
+        let prefix = session_cookie_prefix(&self.cookie_name);
+        match prefix {
+            SessionCookiePrefix::Host => {
+                if !self.cookie_name.starts_with(HOST_COOKIE_PREFIX) {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        reason: "must use the exact canonical casing __Host- for a host-prefixed session cookie",
+                    });
+                }
+                if !self.cookie_secure {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cookie_secure",
+                        reason: "__Host- session cookie names require cookie_secure=true",
+                    });
+                }
+                if self.cookie_path != "/" {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cookie_path",
+                        reason: "__Host- session cookie names require cookie_path \"/\"",
+                    });
+                }
+                if self.cookie_domain.is_some() {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cookie_domain",
+                        reason: "__Host- session cookie names must not set cookie_domain",
+                    });
+                }
             }
-            if self.cookie_path != "/" {
-                return Err(ConfigError::InvalidValue {
-                    field: "cookie_path",
-                    reason: "__Host- session cookie names require cookie_path \"/\"",
-                });
+            SessionCookiePrefix::Secure => {
+                if !self.cookie_name.starts_with(SECURE_COOKIE_PREFIX) {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        reason: "must use the exact canonical casing __Secure- for a secure-prefixed session cookie",
+                    });
+                }
+                if !self.cookie_secure {
+                    return Err(ConfigError::InvalidValue {
+                        field: "cookie_secure",
+                        reason: "__Secure- session cookie names require cookie_secure=true",
+                    });
+                }
             }
-            if self.cookie_domain.is_some() {
-                return Err(ConfigError::InvalidValue {
-                    field: "cookie_domain",
-                    reason: "__Host- session cookie names must not set cookie_domain",
-                });
-            }
-        } else if self.cookie_name.starts_with("__Secure-") && !self.cookie_secure {
-            return Err(ConfigError::InvalidValue {
-                field: "cookie_secure",
-                reason: "__Secure- session cookie names require cookie_secure=true",
-            });
+            SessionCookiePrefix::Unprefixed => {}
         }
         if self.idle_timeout_secs < 60 {
             return Err(ConfigError::InvalidValue {
@@ -1568,7 +1620,7 @@ impl SessionConfig {
                  only for local http development"
             );
         }
-        if !self.cookie_name.starts_with("__Host-") && !self.cookie_name.starts_with("__Secure-") {
+        if prefix == SessionCookiePrefix::Unprefixed {
             tracing::warn!(
                 event = "unprefixed_session_cookie_name",
                 "session cookie name has no __Host- or __Secure- prefix: browser \
@@ -3643,16 +3695,47 @@ mod tests {
     }
 
     #[test]
-    fn session_cookie_prefix_rules_are_case_sensitive() {
-        let lowercase = SessionConfig {
-            cookie_name: "__host-sid".into(),
-            cookie_secure: false,
-            ..SessionConfig::default()
-        };
-        assert!(
-            lowercase.validate().is_ok(),
-            "lowercase names are unprefixed, not browser-prefixed"
-        );
+    fn session_cookie_prefix_casing_must_be_canonical() {
+        for name in [
+            "__host-sid",
+            "__HOST-sid",
+            "__HoSt-sid",
+            "__secure-sid",
+            "__SECURE-sid",
+            "__SeCuRe-sid",
+        ] {
+            let sc = SessionConfig {
+                cookie_name: name.into(),
+                cookie_secure: true,
+                cookie_path: "/".into(),
+                cookie_domain: None,
+                ..SessionConfig::default()
+            };
+            assert!(
+                matches!(
+                    sc.validate(),
+                    Err(ConfigError::InvalidValue {
+                        field: "cookie_name",
+                        ..
+                    })
+                ),
+                "non-canonical prefix casing must be rejected for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_cookie_prefix_detection_requires_hyphen() {
+        for name in ["__host", "__secure", "sid"] {
+            let sc = SessionConfig {
+                cookie_name: name.into(),
+                ..SessionConfig::default()
+            };
+            assert!(
+                sc.validate().is_ok(),
+                "{name} must be accepted as unprefixed"
+            );
+        }
     }
 
     #[test]

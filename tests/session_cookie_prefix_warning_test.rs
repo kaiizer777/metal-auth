@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use metal_auth::SessionConfig;
+use metal_auth::{ConfigError, SessionConfig};
 use tracing_subscriber::layer::SubscriberExt;
 
 #[derive(Clone, Default)]
@@ -46,7 +46,7 @@ fn unprefixed_session_cookie_name_warns_prefixed_stays_silent() {
     for (name, expect_warning) in [
         ("sid", true),
         ("my_session", true),
-        ("__host-sid", true),
+        ("__host", true),
         ("__Host-sid", false),
         ("__Secure-sid", false),
     ] {
@@ -75,5 +75,30 @@ fn unprefixed_session_cookie_name_warns_prefixed_stays_silent() {
                 "warning must stay silent for {name}: {logs}"
             );
         }
+    }
+
+    for name in ["__host-sid", "__secure-sid", "__HoSt-sid"] {
+        capture.logs.lock().unwrap().clear();
+
+        let cfg = SessionConfig {
+            cookie_name: name.to_string(),
+            ..SessionConfig::default()
+        };
+        assert!(
+            matches!(
+                cfg.validate(),
+                Err(ConfigError::InvalidValue {
+                    field: "cookie_name",
+                    ..
+                })
+            ),
+            "{name} must be rejected for non-canonical prefix casing"
+        );
+
+        let logs = capture.logs.lock().unwrap().join("\n");
+        assert!(
+            !logs.contains("unprefixed_session_cookie_name"),
+            "warning must not fire for rejected name {name}: {logs}"
+        );
     }
 }

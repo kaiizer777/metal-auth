@@ -797,7 +797,7 @@ impl AuthServiceImpl {
             // Tx section only (token/payload precomputed above stay outside):
             // a conflict retry re-runs delete-then-insert, preserving the
             // single-live-token policy.
-            crate::db::with_write_conflict_retry(|| {
+            let reset_result = crate::db::with_write_conflict_retry(|| {
                 let store = store.clone();
                 let normalized_email = normalized_email.clone();
                 let payload_json = payload_json.clone();
@@ -854,9 +854,14 @@ impl AuthServiceImpl {
                     Ok(())
                 }
             })
-            .await?;
+            .await;
 
-            self.dispatcher.on_outbox_committed().await;
+            match reset_result {
+                Ok(()) => self.dispatcher.on_outbox_committed().await,
+                Err(err) => {
+                    tracing::error!(err = %err, "registered password reset request failed");
+                }
+            }
         } else {
             self.run_dummy_reset_work(&normalized_email, payload_user_id, payload_json)
                 .await;

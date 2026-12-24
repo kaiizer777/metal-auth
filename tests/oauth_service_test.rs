@@ -1842,7 +1842,12 @@ async fn link_callback_for_unknown_initiator_rejects_before_commit() {
     let (auth_url, set_cookie) = svc
         // The intent carries no session hash, so the pre-commit session gate
         // rejects before the missing-initiator lookup would run.
-        .initiate_link_flow("google", missing_user_id, Some("/settings".to_string()), None)
+        .initiate_link_flow(
+            "google",
+            missing_user_id,
+            Some("/settings".to_string()),
+            None,
+        )
         .expect("initiate link flow");
     let state_token = extract_state_from_url(&auth_url);
 

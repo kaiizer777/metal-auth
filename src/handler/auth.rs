@@ -75,6 +75,10 @@ pub struct AuthHandlerState {
     pub config: Option<Arc<Config>>,
     /// Non-optional: a missing service must never degrade the login gate to a bypass.
     pub totp_service: Arc<TotpService>,
+    /// Whether the router owning this state also mounts `/totp/verify` and
+    /// `/totp/backup`. When false, a TOTP-enabled login is refused fail-closed
+    /// instead of minting a challenge this router cannot redeem.
+    pub totp_routes_mounted: bool,
 }
 
 impl AuthHandlerState {
@@ -142,9 +146,8 @@ pub(crate) async fn method_not_allowed() -> impl IntoResponse {
 /// session service built from the same store and config, so a password login
 /// completes and delivers its credential (session cookie or bearer token). It
 /// mounts no `/totp/verify` or `/totp/backup` route, so a TOTP-enabled login
-/// answers with a challenge this router cannot redeem: serve 2FA through
-/// [`routes_with_app_state`] (or [`crate::handler::create_router`]), which mount
-/// the TOTP routes alongside.
+/// is refused fail-closed without minting a challenge or session: serve 2FA
+/// through [`crate::handler::create_router`], which merges the TOTP routes.
 #[cfg(feature = "axum")]
 pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Router, AppError> {
     config.validate().map_err(AppError::Config)?;
@@ -168,15 +171,26 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         rate_limiter: Some(rate_limiter),
         config: Some(config),
         totp_service,
+        totp_routes_mounted: false,
     })
 }
 
 /// Build the auth router on top of an existing [`AppState`].
 ///
-/// Fails at startup when the TOTP encryption key is absent or unusable: this router mounts
-/// `/auth/login`, so a keyless config would mint challenges it cannot verify.
+/// Fails at startup when the TOTP encryption key is absent or unusable. This
+/// builder mounts no `/totp/verify` or `/totp/backup` route, so a TOTP-enabled
+/// login is refused fail-closed; use [`crate::handler::create_router`] to serve
+/// TOTP routes alongside `/login`.
 #[cfg(feature = "axum")]
 pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
+    routes_with_app_state_with_totp_routes(state, false)
+}
+
+#[cfg(feature = "axum")]
+pub(crate) fn routes_with_app_state_with_totp_routes(
+    state: AppState,
+    totp_routes_mounted: bool,
+) -> Result<Router, AppError> {
     require_totp_key(Some(&state.config))?;
 
     let handler_state = AuthHandlerState {
@@ -185,6 +199,7 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
         rate_limiter: Some(Arc::clone(&state.rate_limiter)),
         config: Some(Arc::new(state.config.clone())),
         totp_service: Arc::clone(&state.totp_service),
+        totp_routes_mounted,
     };
 
     let csrf_layer = axum::middleware::from_fn_with_state(
@@ -231,8 +246,9 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
 /// Build the auth router from a prebuilt [`AuthHandlerState`].
 ///
 /// Fails at startup when the state carries no config or its TOTP encryption key is absent or
-/// unusable: this router mounts `/login`, so a keyless config would mint challenges it cannot
-/// verify.
+/// unusable. The caller owns route composition: set
+/// [`AuthHandlerState::totp_routes_mounted`] only when the mounted router also serves
+/// `/totp/verify` and `/totp/backup`.
 #[cfg(feature = "axum")]
 pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError> {
     require_totp_key(state.config.as_deref())?;
@@ -401,9 +417,10 @@ pub async fn signup(
 /// Returns 401 for wrong password OR unknown email (identical response — anti-enum).
 /// Returns 401 when `require_email_verification = true` and email unverified.
 /// Returns 429 when login rate limit is exceeded.
-/// Returns 500 when no credential can be delivered: no session service, or a cookie
-/// session without cookie config. A 200 always carries a session cookie, a bearer
-/// token, or a 2FA challenge.
+/// Returns 500 when no credential can be delivered: no session service, a cookie
+/// session without cookie config, or a TOTP-enabled account on a router that
+/// mounts no `/totp/verify` or `/totp/backup` route. A 200 always carries a
+/// session cookie, a bearer token, or a 2FA challenge.
 /// Neutral login operation.
 pub async fn login_op(
     state: &AuthHandlerState,
@@ -513,6 +530,17 @@ pub async fn login_op(
 
     let (session, raw_id) = match outcome {
         PasswordLoginOutcome::SecondFactorRequired => {
+            if !state.totp_routes_mounted {
+                // Refuse fail-closed before minting a challenge row: this router
+                // mounts no /totp/verify or /totp/backup route to redeem it.
+                tracing::error!(
+                    event = "login_refused",
+                    reason = "totp_routes_not_mounted",
+                    user_id = %user_id,
+                    ip = %ip,
+                );
+                return Err(AppError::Internal.into());
+            }
             let challenge_token = state
                 .totp_service
                 .generate_two_factor_token(user_id, &proof.credential_hash)
@@ -1077,6 +1105,7 @@ fn create_test_state_with_pool(pool: PgPool) -> AuthHandlerState {
         )),
         config: None,
         totp_service,
+        totp_routes_mounted: false,
     }
 }
 

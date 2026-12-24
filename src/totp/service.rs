@@ -2773,6 +2773,9 @@ mod tests {
                 Arc::clone(config),
                 Arc::clone(&ctx.auth_config),
             )),
+            // Direct handler tests model a router with TOTP routes mounted;
+            // real-builder refusal tests build the router itself.
+            totp_routes_mounted: true,
         }
     }
 
@@ -2901,8 +2904,8 @@ mod tests {
 
     #[cfg(feature = "axum")]
     #[tokio::test]
-    async fn auth_router_without_totp_routes_refuses_a_two_factor_login() {
-        use crate::handler::auth::routes_with_state;
+    async fn bare_router_without_totp_routes_refuses_a_two_factor_login() {
+        use crate::handler::auth::routes;
         use axum::{
             body::Body,
             http::{Request, header as http_header},
@@ -2916,10 +2919,13 @@ mod tests {
         let (user_id, email) = create_user_with_email(&ctx, true, &password).await;
         enroll_and_confirm(&ctx, user_id).await;
 
-        // Exactly what `routes()` builds: no session service, and no `/totp/*` route.
-        let mut handler = handler_state(&ctx);
-        handler.session_service = None;
-        let app = routes_with_state(handler).expect("keyed test config builds the router");
+        // Build through the real bare builder: it has a session service but
+        // mounts no /totp/* route, so a TOTP-enabled login must fail closed.
+        let handler = handler_state(&ctx);
+        let mut config = (*ctx.config).clone();
+        config.rate_limit.enabled = false;
+        let app = routes(Arc::clone(&handler.service), Arc::new(config))
+            .expect("keyed test config builds the bare router");
 
         let request = Request::builder()
             .method("POST")

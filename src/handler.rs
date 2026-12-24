@@ -493,6 +493,7 @@ mod tests {
             rate_limiter: Some(Arc::clone(&state.rate_limiter)),
             config: Some(Arc::new(state.config.clone())),
             totp_service: Arc::clone(&state.totp_service),
+            totp_routes_mounted: false,
         }
     }
 
@@ -542,6 +543,7 @@ mod tests {
                 ..valid_config()
             })),
             totp_service: Arc::clone(&state.totp_service),
+            totp_routes_mounted: false,
         };
 
         let result = crate::handler::auth::routes_with_state(handler);

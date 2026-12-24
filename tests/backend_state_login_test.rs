@@ -43,6 +43,7 @@ struct FakeData {
     totp_secrets: Vec<TotpSecret>,
     used_codes: Vec<TotpUsedCode>,
     two_factor_tokens: Vec<TwoFactorToken>,
+    fail_outbox_insert: bool,
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
@@ -128,6 +129,12 @@ impl FakeStore {
             .find(|row| row.recipient == email)
             .and_then(|row| row.payload.get("token").and_then(|t| t.as_str()))
             .map(str::to_string)
+    }
+
+    fn fail_outbox_inserts(&self) {
+        lock(&self.root)
+            .expect("fake store lock")
+            .fail_outbox_insert = true;
     }
 }
 
@@ -523,7 +530,11 @@ impl OutboxStore for FakeOutbox {
             failed_at: None,
             error_log: None,
         };
-        lock(&self.0)?.outbox.push(row.clone());
+        let mut data = lock(&self.0)?;
+        if data.fail_outbox_insert {
+            return Err(AppError::Internal);
+        }
+        data.outbox.push(row.clone());
         Ok(row)
     }
     async fn claim_pending_outbox(
@@ -1234,6 +1245,69 @@ async fn fake_mysql_login_path() {
 #[tokio::test]
 async fn fake_mongodb_login_path() {
     run_fake_suite(DatabaseBackend::Mongodb).await;
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+fn active_fake_backend() -> DatabaseBackend {
+    #[cfg(feature = "postgres")]
+    {
+        DatabaseBackend::Postgres
+    }
+    #[cfg(all(not(feature = "postgres"), feature = "mysql"))]
+    {
+        DatabaseBackend::Mysql
+    }
+    #[cfg(all(not(feature = "postgres"), not(feature = "mysql"), feature = "mongodb"))]
+    {
+        DatabaseBackend::Mongodb
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
+#[tokio::test]
+async fn registered_resend_storage_failure_is_neutral() {
+    let backend = active_fake_backend();
+    let fake = Arc::new(FakeStore::new(backend));
+    let store: Arc<dyn DatabaseStore> = fake.clone();
+    let sender = Arc::new(metal_auth::email::test_utils::CapturingEmailSender::new());
+    let dispatcher = Arc::new(metal_auth::EmailDispatcher::new_blocking(
+        Some(Arc::clone(&sender) as metal_auth::SharedEmailSender),
+        Duration::from_secs(1),
+    ));
+    let state = metal_auth::AppState::with_configs_dispatcher_and_store(
+        fake_config(backend),
+        Some(dispatcher),
+        store.clone(),
+    )
+    .expect("fake AppState builds");
+    let email = format!("registered_{}@example.com", Uuid::new_v4());
+    store
+        .users()
+        .create_user(&email, "$argon2id$unused")
+        .await
+        .expect("seed user");
+    fake.fail_outbox_inserts();
+
+    let result = state.auth_service.resend_verification(&email).await;
+    assert!(
+        result.is_ok(),
+        "registered resend storage failure must stay neutral"
+    );
+    assert!(
+        sender.verification_calls().is_empty(),
+        "failed resend must not dispatch mail"
+    );
+    let data = lock(&fake.root).expect("lock fake store");
+    assert_eq!(
+        data.outbox.len(),
+        0,
+        "failed resend must leave no outbox row"
+    );
+    assert_eq!(
+        data.verification_tokens.len(),
+        0,
+        "failed resend must leave no verification token"
+    );
 }
 
 // ─── Live journeys (CI services only; env-gated like existing suites) ───────

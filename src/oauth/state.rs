@@ -897,7 +897,7 @@ mod tests {
         }
 
         let cfg = crate::config::OAuthConfig {
-            state_secret: "01234567890123456789012345678901".to_string(),
+            state_secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             ..Default::default()
         };
         let mgr = test_manager(&cfg, false);

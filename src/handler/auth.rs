@@ -2226,7 +2226,7 @@ mod tests {
         use sqlx::Row;
 
         let email = format!("login_{}@example.com", Uuid::new_v4());
-        let password = "SecurePassword123!".to_string();
+        let password = format!("Secure-{}!Aa1", Uuid::new_v4());
         let hash = crate::crypto::argon2::hash_password(&password, config).unwrap();
         let row = sqlx::query(
             "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",

@@ -355,13 +355,14 @@ mod tests {
             ..Default::default()
         };
 
-        let matching = hash_password_with_params("pw", 19456, 2, 1).unwrap();
+        let password = format!("pw-{}", uuid::Uuid::new_v4());
+        let matching = hash_password_with_params(&password, 19456, 2, 1).unwrap();
         assert!(!needs_rehash(&matching, &config).unwrap());
 
-        let cheaper = hash_password_with_params("pw", 8192, 1, 1).unwrap();
+        let cheaper = hash_password_with_params(&password, 8192, 1, 1).unwrap();
         assert!(needs_rehash(&cheaper, &config).unwrap());
 
-        let costlier = hash_password_with_params("pw", 32768, 2, 1).unwrap();
+        let costlier = hash_password_with_params(&password, 32768, 2, 1).unwrap();
         assert!(needs_rehash(&costlier, &config).unwrap());
 
         assert!(needs_rehash("not-a-phc", &config).is_err());

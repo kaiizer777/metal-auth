@@ -494,7 +494,7 @@ async fn facebook_mailbox_verification_unlinks_identity_and_sessions() {
         .expect("facebook first login")
     {
         OAuthCallbackOutcome::Login(r) => r,
-        other => panic!("expected login, got {other:?}"),
+        _ => panic!("expected login outcome"),
     };
     let user_id = first.user.id;
     let counts: (i64, i64) = sqlx::query_as(
@@ -540,7 +540,7 @@ async fn facebook_mailbox_verification_unlinks_identity_and_sessions() {
     let relogin = run_oauth_callback(&svc, "facebook").await;
     assert!(
         matches!(relogin, Err(AppError::OAuthAccountLinkConflict)),
-        "unlinked Facebook identity must not log back in: {relogin:?}"
+        "unlinked Facebook identity must not log back in"
     );
 }
 
@@ -562,7 +562,7 @@ async fn facebook_password_reset_unlinks_identity() {
         .expect("facebook first login")
     {
         OAuthCallbackOutcome::Login(r) => r,
-        other => panic!("expected login, got {other:?}"),
+        _ => panic!("expected login outcome"),
     };
     let user_id = first.user.id;
 
@@ -608,7 +608,7 @@ async fn facebook_password_reset_unlinks_identity() {
     let relogin = run_oauth_callback(&svc, "facebook").await;
     assert!(
         matches!(relogin, Err(AppError::OAuthAccountLinkConflict)),
-        "unlinked Facebook identity must not log back in: {relogin:?}"
+        "unlinked Facebook identity must not log back in"
     );
 }
 
@@ -706,7 +706,7 @@ async fn concurrent_facebook_login_cannot_mint_session_after_verification_unlink
         .expect("facebook first login")
     {
         OAuthCallbackOutcome::Login(r) => r,
-        other => panic!("expected login, got {other:?}"),
+        _ => panic!("expected login outcome"),
     };
     let user_id = first.user.id;
 
@@ -952,7 +952,7 @@ async fn facebook_first_login_provisions_unverified_and_relogin_by_identity() {
         .expect("first login")
     {
         OAuthCallbackOutcome::Login(r) => r,
-        other => panic!("expected login, got {other:?}"),
+        _ => panic!("expected login outcome"),
     };
     assert!(res.is_created);
     assert!(res.is_linked);
@@ -993,7 +993,7 @@ async fn facebook_first_login_provisions_unverified_and_relogin_by_identity() {
     .await;
     let res2 = match run_oauth_callback(&svc, "facebook").await.expect("relogin") {
         OAuthCallbackOutcome::Login(r) => r,
-        other => panic!("expected login, got {other:?}"),
+        _ => panic!("expected login outcome"),
     };
     assert_eq!(res2.user.id, res.user.id);
     assert!(!res2.is_created);
@@ -1031,7 +1031,7 @@ async fn assert_facebook_collision_rejected(verified_local: bool) {
     let res = run_oauth_callback(&svc, "facebook").await;
     assert!(
         matches!(res, Err(AppError::OAuthAccountLinkConflict)),
-        "collision must be a link conflict, got {res:?}"
+        "collision must be a link conflict"
     );
 
     // Victim row untouched; no link, no session, no new user.
@@ -1082,7 +1082,7 @@ async fn facebook_missing_or_blank_email_rejected() {
     let res = run_oauth_callback(&svc, "facebook").await;
     assert!(
         matches!(res, Err(AppError::OAuthEmailRequired)),
-        "missing: {res:?}"
+        "missing email rejected"
     );
 
     mock.set_user_info(UserInfo {
@@ -1097,7 +1097,7 @@ async fn facebook_missing_or_blank_email_rejected() {
     let res = run_oauth_callback(&svc, "facebook").await;
     assert!(
         matches!(res, Err(AppError::OAuthEmailRequired)),
-        "blank: {res:?}"
+        "blank email rejected"
     );
 
     let counts: (i64, i64) = sqlx::query_as(

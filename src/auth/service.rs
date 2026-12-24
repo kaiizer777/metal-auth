@@ -3060,7 +3060,7 @@ mod tests {
         let registered_res = service.request_password_reset(&registered_email).await;
         assert!(
             registered_res.is_ok(),
-            "registered reset must neutralize storage failure: {registered_res:?}"
+            "registered reset must neutralize storage failure"
         );
         assert!(
             dispatcher.inline_delivery_error().is_none(),
@@ -3072,7 +3072,7 @@ mod tests {
             .await;
         assert!(
             unregistered_res.is_ok(),
-            "unregistered reset must neutralize storage failure: {unregistered_res:?}"
+            "unregistered reset must neutralize storage failure"
         );
     }
 }

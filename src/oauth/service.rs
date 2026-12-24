@@ -944,14 +944,22 @@ impl OAuthService {
     ) -> Result<LinkResult, AppError> {
         // Facebook's email is never trusted, so an email collision alone
         // never attaches its identity — to a verified or unverified account.
+        // If the exact provider identity is already linked (concurrent
+        // same-identity login race), converge on that existing winner.
         if is_facebook(provider_id) {
-            tracing::warn!(
-                event = "oauth_facebook_email_collision_rejected",
-                email = %email,
-                provider = provider_id,
-                "rejected linking Facebook identity by email collision"
-            );
-            return Err(AppError::OAuthAccountLinkConflict);
+            return match self.relink_winner(provider_id, provider_user_id).await {
+                Ok(winner) => Ok(winner),
+                Err(AppError::NotFound) => {
+                    tracing::warn!(
+                        event = "oauth_facebook_email_collision_rejected",
+                        email = %email,
+                        provider = provider_id,
+                        "rejected linking Facebook identity by email collision"
+                    );
+                    Err(AppError::OAuthAccountLinkConflict)
+                }
+                Err(e) => Err(e),
+            };
         }
 
         // PRE-HIJACKING COLLISION GUARD 2 (OWASP ASVS 5.0 L1):
@@ -1788,6 +1796,68 @@ mod tests {
         .await
         .expect("count rows");
         assert_eq!(counts, (1, 0, 0));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn test_facebook_provision_race_converges_on_same_identity_link() {
+        let Some(ctx) = setup_oauth_db_context().await else {
+            return;
+        };
+        let email = format!("fb-same-{}@example.com", Uuid::new_v4().simple());
+        let provider_user_id = format!("fb-same-{}", Uuid::new_v4().simple());
+        let svc = oauth_service_over_pool(
+            &ctx.pool,
+            Arc::clone(&ctx.config),
+            UserInfo {
+                provider_id: "facebook".to_string(),
+                provider_user_id: provider_user_id.clone(),
+                email: Some(email.clone()),
+                email_verified: false,
+                name: None,
+                avatar_url: None,
+            },
+        );
+
+        let winner = svc
+            .provision_user_with_link("facebook", &email, &provider_user_id)
+            .await
+            .expect("initial facebook provisioning");
+        assert!(winner.is_created);
+
+        // Simulates the loser of two same-identity first logins reaching the
+        // raced-user convergence: the winner already linked this identity.
+        let raced = svc
+            .provision_user_with_link("facebook", &email, &provider_user_id)
+            .await;
+        match raced {
+            Ok(link) => {
+                assert_eq!(link.user.id, winner.user.id);
+                assert_eq!(link.account.user_id, winner.user.id);
+                assert!(!link.is_created);
+            }
+            Err(e) => panic!("same-identity race must converge on the winner, got {e:?}"),
+        }
+
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM users WHERE email = $1), \
+                    (SELECT COUNT(*) FROM oauth_accounts \
+                     WHERE provider_id = 'facebook' AND provider_user_id = $2), \
+                    (SELECT COUNT(*) FROM sessions WHERE user_id = $3)",
+        )
+        .bind(&email)
+        .bind(&provider_user_id)
+        .bind(winner.user.id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count rows");
+        assert_eq!(counts, (1, 1, 0));
+        let verified: bool = sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
+            .bind(winner.user.id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("read verification state");
+        assert!(!verified, "Facebook provisioning must not verify the email");
     }
 
     #[tokio::test]

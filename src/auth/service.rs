@@ -803,6 +803,10 @@ impl AuthServiceImpl {
                 let payload_json = payload_json.clone();
                 async move {
                     let mut tx = store.begin().await?;
+                    if !tx.is_transactional() {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::TransactionNotSupported);
+                    }
 
                     // Serialize concurrent issuance for this user: the row lock orders
                     // racing requests so the second DELETE observes the first INSERT,

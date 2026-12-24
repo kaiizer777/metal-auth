@@ -385,15 +385,12 @@ impl std::fmt::Debug for CookieResolution {
     }
 }
 
-/// Resolve one cookie name from a joined `Cookie` header.
+/// Collects the distinct non-empty values for `name` in one cookie string.
 ///
-/// Empty values are ignored and identical duplicates count once. Two or more
-/// distinct non-empty values resolve to [`CookieResolution::Ambiguous`], never
-/// to a value, so a planted duplicate can never shadow the real cookie. The
-/// warning names the cookie only, never a value.
-fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
-    let mut resolved: Option<&str> = None;
-    for pair in joined.split(';') {
+/// Values keep presentation order; identical duplicates collapse, empty
+/// values and pairs without `=` are skipped, and keys and values are trimmed.
+fn collect_distinct_cookie_values<'a>(header: &'a str, name: &str, values: &mut Vec<&'a str>) {
+    for pair in header.split(';') {
         let Some((key, value)) = pair.trim().split_once('=') else {
             continue;
         };
@@ -401,22 +398,39 @@ fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
             continue;
         }
         let value = value.trim();
-        if value.is_empty() {
+        if value.is_empty() || values.contains(&value) {
             continue;
         }
-        match resolved {
-            None => resolved = Some(value),
-            Some(previous) if previous == value => {}
-            Some(_) => {
-                tracing::warn!(event = "duplicate_cookie_rejected", cookie = %name);
-                return CookieResolution::Ambiguous;
-            }
+        values.push(value);
+    }
+}
+
+/// Distinct non-empty values for `name` in a joined cookie header, in order.
+pub(crate) fn distinct_cookie_values_in_str<'a>(joined: &'a str, name: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    collect_distinct_cookie_values(joined, name, &mut values);
+    values
+}
+
+fn resolution_from_distinct_values(values: &[&str], name: &str) -> CookieResolution {
+    match values {
+        [] => CookieResolution::Absent,
+        [only] => CookieResolution::Unique((*only).to_string()),
+        _ => {
+            tracing::warn!(event = "duplicate_cookie_rejected", cookie = %name);
+            CookieResolution::Ambiguous
         }
     }
-    match resolved {
-        Some(value) => CookieResolution::Unique(value.to_string()),
-        None => CookieResolution::Absent,
-    }
+}
+
+/// Resolve one cookie name from a joined `Cookie` header.
+///
+/// Empty values are ignored and identical duplicates count once. Two or more
+/// distinct non-empty values resolve to [`CookieResolution::Ambiguous`], never
+/// to a value, so a planted duplicate can never shadow the real cookie. The
+/// warning names the cookie only, never a value.
+fn resolve_cookie_value(joined: &str, name: &str) -> CookieResolution {
+    resolution_from_distinct_values(&distinct_cookie_values_in_str(joined, name), name)
 }
 
 /// Resolve one cookie by name from every `Cookie` header field, tri-state.
@@ -900,6 +914,25 @@ mod tests {
         assert_eq!(
             resolve_cookie(&headers, "sid"),
             CookieResolution::Unique("good".to_string())
+        );
+    }
+
+    #[test]
+    fn distinct_values_in_str_keeps_order_and_collapses_duplicates() {
+        assert_eq!(
+            distinct_cookie_values_in_str(
+                "sid= b ; sid=; bare; sid=a=b; other=x; sid=b; sid = a=b ",
+                "sid",
+            ),
+            vec!["b", "a=b"]
+        );
+        assert_eq!(
+            distinct_cookie_values_in_str("sid=; other=x", "sid"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            distinct_cookie_values_in_str("other=x", "sid"),
+            Vec::<&str>::new()
         );
     }
 }

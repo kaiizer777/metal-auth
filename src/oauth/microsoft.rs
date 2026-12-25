@@ -528,7 +528,9 @@ impl MicrosoftProvider {
                 .filter(|u| !u.trim().is_empty() && u.contains('@'))
         });
 
-        let email = raw_email.map(|e| e.trim().to_lowercase());
+        let email = raw_email
+            .as_deref()
+            .map(crate::auth::service::normalize_email);
 
         // nOAuth domain-ownership defense.
         let email_verified = if email.is_none() {

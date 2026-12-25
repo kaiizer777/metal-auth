@@ -41,6 +41,11 @@ pub trait UserStore: Send + Sync {
     /// On a non-transactional store (standalone pseudo-transaction) the
     /// fence is inert and this is a plain read.
     async fn get_password_hash_locked(&self, user_id: Uuid) -> Result<Option<String>, AppError>;
+    /// Read the current `email_verified` state holding the same user row/doc
+    /// fence as [`Self::get_password_hash_locked`] until the transaction ends.
+    /// Absent user -> `None`. Used by mailbox proof to decide whether an
+    /// unverified account carried untrusted OAuth links and sessions.
+    async fn get_email_verified_locked(&self, user_id: Uuid) -> Result<Option<bool>, AppError>;
 }
 
 /// Storage operations on user sessions and tokens.

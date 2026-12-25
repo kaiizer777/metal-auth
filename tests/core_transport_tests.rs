@@ -658,6 +658,8 @@ mod core_backend_tests {
                 argon2_m_cost: 19456,
                 argon2_t_cost: 2,
                 argon2_p_cost: 1,
+                // `offline_dispatcher` carries no sender.
+                require_email_verification: false,
                 ..AppConfig::default()
             },
             rate_limit: RateLimitConfig {

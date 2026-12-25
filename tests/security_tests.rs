@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use metal_auth::{
-    AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
+    AppConfig, AppState, Config, EmailDispatcher, ErrorCode, ErrorResponse,
     crypto::{argon2::hash_password, token::generate_token},
     handler::create_router,
 };
@@ -55,7 +55,11 @@ fn create_test_router() -> axum::Router {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // These cases assert validation/error semantics, not mail.
+            require_email_verification: false,
+            ..Default::default()
+        },
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
@@ -102,7 +106,11 @@ fn create_failing_db_router() -> axum::Router {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // These cases assert validation/error semantics, not mail.
+            require_email_verification: false,
+            ..Default::default()
+        },
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
@@ -175,12 +183,17 @@ async fn setup_live_db() -> Option<LiveDbTestContext> {
         // Per-client rate-limit isolation via x-forwarded-for.
         trust_proxy_hops: 1,
     };
-    // Blocking dispatcher, no sender (as the default had): prevents the background
-    // worker's maintenance sweep from deleting rows seeded by a test mid-flight.
+    // Blocking dispatcher: prevents the background worker's maintenance sweep from
+    // deleting rows seeded by a test mid-flight. The no-op sender keeps the secure
+    // default (`require_email_verification = true`) constructible and lets
+    // `test_require_email_verification_block` exercise the refusal.
     let dispatcher = Arc::new(
-        EmailDispatcher::new_blocking(None, cfg.email_dispatch_timeout)
-            .with_base_url(&cfg.base_url)
-            .with_outbox_config(&cfg),
+        EmailDispatcher::new_blocking(
+            Some(Arc::new(metal_auth::NoopEmailSender)),
+            cfg.email_dispatch_timeout,
+        )
+        .with_base_url(&cfg.base_url)
+        .with_outbox_config(&cfg),
     );
     let state = AppState::with_dispatcher(pool.clone(), cfg, dispatcher)
         .expect("failed to create app state with live DB");
@@ -1690,6 +1703,16 @@ async fn test_no_secrets_in_tracing_logs() {
     let resp3 = ctx.router.clone().oneshot(req3).await.unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
 
+    // 3b. Verification resend request (audit event, neutral response)
+    let req_resend = json_request_with_ip(
+        Method::POST,
+        "/auth/verify/resend",
+        "198.51.100.43",
+        json!({"email": test_email}),
+    );
+    let resp_resend = ctx.router.clone().oneshot(req_resend).await.unwrap();
+    assert_eq!(resp_resend.status(), StatusCode::OK);
+
     // 4. Password reset confirmation with raw reset token and new secret password
     let (raw_reset_token, stored_reset_hash) = generate_token();
     let expires_at = Utc::now() + Duration::hours(1);
@@ -1760,6 +1783,11 @@ async fn test_no_secrets_in_tracing_logs() {
         logs.lines().any(|l| l.contains("security_event")
             && (l.contains("password_reset_requested") || l.contains("password_reset_request"))),
         "Tracing logs must record structured password_reset_request event with target security_event: {logs}"
+    );
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("security_event") && l.contains("verification_resend_requested")),
+        "Tracing logs must record structured verification_resend_requested event with target security_event: {logs}"
     );
     assert!(
         logs.contains("signup"),
@@ -2698,6 +2726,11 @@ async fn test_rate_limit_reset_confirm() {
 ///
 /// Asserts that dummy Argon2 verification is invoked on unknown email, preventing timing-based enumeration.
 /// Uses interleaved multi-sample median comparison to eliminate single-sample scheduler-pause flakiness.
+///
+/// The stored hash is seeded from an older parameter generation and converged with one
+/// successful login first, so this measures the post-rehash steady state. Residual it does
+/// NOT cover: the migration window itself (a stale hash before its first successful login),
+/// where the stored row verifies cheaper than the current-parameter dummy.
 #[tokio::test]
 async fn test_login_timing_parity_unknown_vs_wrong() {
     let _guard = DB_LOCK.lock().await;
@@ -2708,7 +2741,13 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
     let email = format!("timing_{}@example.com", Uuid::new_v4());
     let password = dynamic_test_password();
     let config = ctx.state.auth_service.config.clone();
-    let password_hash = hash_password(&password, &config).unwrap();
+    let stale_config = AppConfig {
+        argon2_m_cost: 8192,
+        argon2_t_cost: 1,
+        argon2_p_cost: 1,
+        ..config.as_ref().clone()
+    };
+    let password_hash = hash_password(&password, &stale_config).unwrap();
 
     sqlx::query("INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true)")
         .bind(&email)
@@ -2716,6 +2755,27 @@ async fn test_login_timing_parity_unknown_vs_wrong() {
         .execute(&ctx.pool)
         .await
         .unwrap();
+
+    // Converge the stored hash: rehash-on-login must bring it to the current parameters.
+    let req = json_request(
+        Method::POST,
+        "/auth/login",
+        json!({"email": email, "password": password}),
+    );
+    let resp = ctx.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stored: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(
+        stored.starts_with(&format!(
+            "$argon2id$v=19$m={},t={},p={}$",
+            config.argon2_m_cost, config.argon2_t_cost, config.argon2_p_cost
+        )),
+        "a successful login must rehash a stale stored hash: {stored}"
+    );
 
     let wrong_password = dynamic_test_password();
     let unknown_email = format!("unknown_timing_{}@example.com", Uuid::new_v4());
@@ -3233,5 +3293,40 @@ async fn test_invalidate_all_user_sessions_waits_on_user_row() {
     assert_eq!(
         live, 0,
         "ISSUE48: live session survived committed revoke-all"
+    );
+}
+
+/// An injected dispatcher without a base URL must still produce absolute
+/// verification links: the state wiring is the single place that supplies it.
+#[tokio::test]
+async fn injected_dispatcher_emits_absolute_verification_url() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(ctx) = setup_live_db().await else {
+        return;
+    };
+
+    let sender = Arc::new(metal_auth::email::test_utils::CapturingEmailSender::new());
+    let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+        Some(Arc::clone(&sender) as metal_auth::SharedEmailSender),
+        std::time::Duration::from_secs(10),
+    ));
+    let state = AppState::with_dispatcher(ctx.pool.clone(), ctx.state.config.clone(), dispatcher)
+        .expect("state with injected dispatcher");
+
+    let email = format!("absolute_url_{}@example.com", Uuid::new_v4());
+    state
+        .auth_service
+        .signup(&email, &dynamic_test_password())
+        .await
+        .expect("signup");
+
+    let calls = sender.verification_calls();
+    assert_eq!(calls.len(), 1, "one verification email dispatched");
+    assert!(
+        calls[0]
+            .url
+            .starts_with("https://example.com/auth/verify/email?token="),
+        "verification URL must be absolute, got: {}",
+        calls[0].url
     );
 }

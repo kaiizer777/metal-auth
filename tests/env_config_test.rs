@@ -201,6 +201,11 @@ async fn forwarded_header_is_ignored_until_a_proxy_hop_is_trusted() {
     use tower::ServiceExt;
 
     let cfg = Config {
+        // No sender in this fixture: these cases assert routing, not mail.
+        auth: metal_auth::AppConfig {
+            require_email_verification: false,
+            ..Default::default()
+        },
         // One login attempt per window, so a second attempt is rejected only by the
         // shared bucket if the forwarded header was ignored.
         rate_limit: RateLimitConfig {

@@ -626,7 +626,7 @@ fn postgres_and_mysql_trees_are_in_parity() {
             .map(|t| t.columns.len())
             .sum::<usize>();
         assert_eq!(schema.tables.len(), 11, "{tree} tables");
-        assert_eq!(schema.indexes.len(), 21, "{tree} indexes");
+        assert_eq!(schema.indexes.len(), 23, "{tree} indexes");
         assert_eq!(schema.foreign_keys.len(), 7, "{tree} foreign keys");
         assert_eq!(columns, 62, "{tree} columns");
         // Pins the action parse: a swallowed action would also read as `NO ACTION`.
@@ -738,6 +738,22 @@ fn session_token_hash_is_varchar_64_on_both_engines() {
     for (tree, schema) in [("postgres", pg), ("mysql", my)] {
         let actual = column_type(schema, "sessions", "token_hash");
         assert_eq!(actual, "varchar(64)", "{tree} sessions.token_hash");
+    }
+}
+
+/// Both token tables are reaped on `expires_at` alone every worker tick; without
+/// an index on that column each tick is a sequential scan on both SQL backends.
+#[test]
+fn token_tables_index_their_expiry_column() {
+    let (pg, my) = &*TREES;
+    for table in ["verification_tokens", "password_reset_tokens"] {
+        for (tree, schema) in [("postgres", pg), ("mysql", my)] {
+            let indexed = schema
+                .indexes
+                .values()
+                .any(|index| index.table == table && index.columns == ["expires_at"]);
+            assert!(indexed, "{tree} `{table}` is missing an expires_at index");
+        }
     }
 }
 

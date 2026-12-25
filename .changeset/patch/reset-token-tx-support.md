@@ -1,1 +1,1 @@
-Require transaction support before rotating password reset tokens and skip dummy reset outbox writes on non-transactional stores.
+Require transaction support before rotating password reset tokens and skip dummy reset outbox writes on non-transactional stores, so reset requests on non-transactional stores return success without issuing a token or sending an email.

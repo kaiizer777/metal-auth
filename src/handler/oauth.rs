@@ -1036,14 +1036,13 @@ mod tests {
 
     #[test]
     fn test_header_value_rejects_unencodable_cookie_bytes() {
-        // Probe result: `HeaderValue::from_str` rejects C0 controls and DEL
-        // but accepts obs-text (>= 0x80), which `is_valid_cookie_path` also
-        // permits. A boot-validated config therefore rarely trips the `Err`
-        // arm; the reachable surface is validate-bypass construction and any
-        // future input, and the defect is the silent drop itself.
+        // `HeaderValue::from_str` accepts only visible ASCII plus HTAB, so it
+        // rejects C0 controls, DEL, and non-ASCII (>= 0x80). `is_valid_cookie_path`
+        // still permits non-ASCII, so a boot-validated config reaches the
+        // drop-and-log `Err` arm in `append_set_cookie`.
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\n").is_err());
         assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{7f}").is_err());
-        assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{80}").is_ok());
+        assert!(header::HeaderValue::from_str("oauth_state=abc; Path=/\u{80}").is_err());
     }
 
     #[test]

@@ -361,13 +361,17 @@ impl AuthServiceImpl {
                 .delete_user_password_reset_tokens(dummy_user_id)
                 .await?;
 
-            tx.outbox()
-                .insert_outbox(
-                    normalized_email,
-                    crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
-                    payload_json,
-                )
-                .await?;
+            // Without rollback support the outbox row would persist and could
+            // send unsolicited reset mail to an unregistered address.
+            if tx.is_transactional() {
+                tx.outbox()
+                    .insert_outbox(
+                        normalized_email,
+                        crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                        payload_json,
+                    )
+                    .await?;
+            }
 
             tx.rollback().await?;
             self.dummy_reset_completed_count
@@ -803,6 +807,10 @@ impl AuthServiceImpl {
                 let payload_json = payload_json.clone();
                 async move {
                     let mut tx = store.begin().await?;
+                    if !tx.is_transactional() {
+                        let _ = tx.rollback().await;
+                        return Err(AppError::TransactionNotSupported);
+                    }
 
                     // Serialize concurrent issuance for this user: the row lock orders
                     // racing requests so the second DELETE observes the first INSERT,
@@ -3074,5 +3082,369 @@ mod tests {
             unregistered_res.is_ok(),
             "unregistered reset must neutralize storage failure"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn request_password_reset_rejects_non_transactional_store() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::db::models::{EmailOutbox, PasswordResetToken, User, VerificationToken};
+        use crate::db::store::{
+            DatabaseStore, OAuthStore, OutboxStore, SessionStore, SharedStateStore, StoreTx,
+            TokenStore, TotpStore, UserStore,
+        };
+
+        #[derive(Default)]
+        struct TxFlags {
+            rolled_back: AtomicBool,
+            lock_called: AtomicBool,
+            delete_called: AtomicBool,
+            create_called: AtomicBool,
+            outbox_called: AtomicBool,
+        }
+
+        struct RecordingUsers {
+            inner: Arc<dyn DatabaseStore>,
+            registered: User,
+            flags: Arc<TxFlags>,
+        }
+
+        #[async_trait::async_trait]
+        impl UserStore for RecordingUsers {
+            async fn create_user(
+                &self,
+                email: &str,
+                password_hash: &str,
+            ) -> Result<User, AppError> {
+                self.inner.users().create_user(email, password_hash).await
+            }
+            async fn get_user_by_id(&self, id: Uuid) -> Result<Option<User>, AppError> {
+                self.inner.users().get_user_by_id(id).await
+            }
+            async fn get_user_by_email(&self, email: &str) -> Result<Option<User>, AppError> {
+                if email == self.registered.email {
+                    return Ok(Some(self.registered.clone()));
+                }
+                Ok(None)
+            }
+            async fn set_email_verified(
+                &self,
+                user_id: Uuid,
+                verified: bool,
+            ) -> Result<(), AppError> {
+                self.inner
+                    .users()
+                    .set_email_verified(user_id, verified)
+                    .await
+            }
+            async fn update_password_hash(
+                &self,
+                user_id: Uuid,
+                new_hash: &str,
+            ) -> Result<(), AppError> {
+                self.inner
+                    .users()
+                    .update_password_hash(user_id, new_hash)
+                    .await
+            }
+            async fn delete_user(&self, user_id: Uuid) -> Result<bool, AppError> {
+                self.inner.users().delete_user(user_id).await
+            }
+            async fn get_password_hash_locked(
+                &self,
+                _user_id: Uuid,
+            ) -> Result<Option<String>, AppError> {
+                self.flags.lock_called.store(true, Ordering::SeqCst);
+                Ok(None)
+            }
+            async fn get_email_verified_locked(
+                &self,
+                user_id: Uuid,
+            ) -> Result<Option<bool>, AppError> {
+                self.inner.users().get_email_verified_locked(user_id).await
+            }
+        }
+
+        struct RecordingTokens {
+            flags: Arc<TxFlags>,
+        }
+
+        #[async_trait::async_trait]
+        impl TokenStore for RecordingTokens {
+            async fn create_verification_token(
+                &self,
+                _user_id: Uuid,
+                _token_hash: &[u8],
+                _expires_at: chrono::DateTime<Utc>,
+            ) -> Result<VerificationToken, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn consume_verification_token(
+                &self,
+                _token_hash: &[u8],
+            ) -> Result<Option<VerificationToken>, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn create_password_reset_token(
+                &self,
+                _user_id: Uuid,
+                _token_hash: &[u8],
+                _expires_at: chrono::DateTime<Utc>,
+            ) -> Result<PasswordResetToken, AppError> {
+                self.flags.create_called.store(true, Ordering::SeqCst);
+                Err(AppError::Internal)
+            }
+            async fn consume_password_reset_token(
+                &self,
+                _token_hash: &[u8],
+            ) -> Result<Option<PasswordResetToken>, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn delete_user_password_reset_tokens(
+                &self,
+                _user_id: Uuid,
+            ) -> Result<u64, AppError> {
+                self.flags.delete_called.store(true, Ordering::SeqCst);
+                Ok(0)
+            }
+            async fn delete_verification_tokens_for_user(
+                &self,
+                _user_id: Uuid,
+            ) -> Result<u64, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn delete_expired_verification_tokens(&self) -> Result<u64, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn delete_expired_password_reset_tokens(&self) -> Result<u64, AppError> {
+                Err(AppError::Internal)
+            }
+        }
+
+        struct RecordingOutbox {
+            flags: Arc<TxFlags>,
+        }
+
+        #[async_trait::async_trait]
+        impl OutboxStore for RecordingOutbox {
+            async fn insert_outbox(
+                &self,
+                _recipient: &str,
+                _email_type: &str,
+                _payload: serde_json::Value,
+            ) -> Result<EmailOutbox, AppError> {
+                self.flags.outbox_called.store(true, Ordering::SeqCst);
+                Err(AppError::Internal)
+            }
+            async fn claim_pending_outbox(
+                &self,
+                _batch_size: u32,
+                _lock_duration: std::time::Duration,
+            ) -> Result<Vec<EmailOutbox>, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn mark_outbox_sent(
+                &self,
+                _id: Uuid,
+                _lease_deadline: chrono::DateTime<Utc>,
+            ) -> Result<(), AppError> {
+                Err(AppError::Internal)
+            }
+            async fn record_outbox_retry(
+                &self,
+                _id: Uuid,
+                _lease_deadline: chrono::DateTime<Utc>,
+                _retry_count: i32,
+                _next_retry_at: chrono::DateTime<Utc>,
+                _error_log: &str,
+            ) -> Result<(), AppError> {
+                Err(AppError::Internal)
+            }
+            async fn mark_outbox_failed(
+                &self,
+                _id: Uuid,
+                _lease_deadline: chrono::DateTime<Utc>,
+                _error_log: &str,
+            ) -> Result<(), AppError> {
+                Err(AppError::Internal)
+            }
+            async fn cleanup_sent_outbox(
+                &self,
+                _retention_duration: std::time::Duration,
+            ) -> Result<u64, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn cleanup_failed_outbox(
+                &self,
+                _retention_duration: std::time::Duration,
+            ) -> Result<u64, AppError> {
+                Err(AppError::Internal)
+            }
+            async fn recover_stale_processing(
+                &self,
+                _stale_duration: std::time::Duration,
+            ) -> Result<u64, AppError> {
+                Err(AppError::Internal)
+            }
+        }
+
+        struct NonTx {
+            users: RecordingUsers,
+            tokens: RecordingTokens,
+            outbox: RecordingOutbox,
+            flags: Arc<TxFlags>,
+        }
+
+        #[async_trait::async_trait]
+        impl StoreTx for NonTx {
+            fn users(&mut self) -> &mut dyn UserStore {
+                &mut self.users
+            }
+            fn sessions(&mut self) -> &mut dyn SessionStore {
+                unreachable!("sessions must not be accessed for non-transactional tx")
+            }
+            fn tokens(&mut self) -> &mut dyn TokenStore {
+                &mut self.tokens
+            }
+            fn outbox(&mut self) -> &mut dyn OutboxStore {
+                &mut self.outbox
+            }
+            fn oauth(&mut self) -> &mut dyn OAuthStore {
+                unreachable!("oauth must not be accessed for non-transactional tx")
+            }
+            fn totp(&mut self) -> &mut dyn TotpStore {
+                unreachable!("totp must not be accessed for non-transactional tx")
+            }
+            fn is_transactional(&self) -> bool {
+                false
+            }
+            async fn lock_totp_user(&mut self, _user_id: Uuid) -> Result<(), AppError> {
+                Err(AppError::Internal)
+            }
+            async fn now(&mut self) -> Result<chrono::DateTime<Utc>, AppError> {
+                Ok(Utc::now())
+            }
+            async fn commit(self: Box<Self>) -> Result<(), AppError> {
+                panic!("non-transactional reset tx must never commit");
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), AppError> {
+                self.flags.rolled_back.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct NonTxStore {
+            inner: Arc<dyn DatabaseStore>,
+            users: RecordingUsers,
+            registered: User,
+            flags: Arc<TxFlags>,
+        }
+
+        impl std::fmt::Debug for NonTxStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("NonTxStore").finish()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl DatabaseStore for NonTxStore {
+            fn backend(&self) -> crate::config::DatabaseBackend {
+                self.inner.backend()
+            }
+            fn users(&self) -> &dyn UserStore {
+                &self.users
+            }
+            fn sessions(&self) -> &dyn SessionStore {
+                self.inner.sessions()
+            }
+            fn tokens(&self) -> &dyn TokenStore {
+                self.inner.tokens()
+            }
+            fn outbox(&self) -> &dyn OutboxStore {
+                self.inner.outbox()
+            }
+            fn oauth(&self) -> &dyn OAuthStore {
+                self.inner.oauth()
+            }
+            fn totp(&self) -> &dyn TotpStore {
+                self.inner.totp()
+            }
+            fn shared_state_store(&self) -> Arc<dyn SharedStateStore> {
+                self.inner.shared_state_store()
+            }
+            async fn begin(&self) -> Result<Box<dyn StoreTx>, AppError> {
+                Ok(Box::new(NonTx {
+                    users: RecordingUsers {
+                        inner: Arc::clone(&self.inner),
+                        registered: self.registered.clone(),
+                        flags: Arc::clone(&self.flags),
+                    },
+                    tokens: RecordingTokens {
+                        flags: Arc::clone(&self.flags),
+                    },
+                    outbox: RecordingOutbox {
+                        flags: Arc::clone(&self.flags),
+                    },
+                    flags: Arc::clone(&self.flags),
+                }))
+            }
+            async fn ping(&self) -> Result<(), AppError> {
+                self.inner.ping().await
+            }
+        }
+
+        let registered_email = format!("nontx_{}@example.com", Uuid::new_v4());
+        let registered = User {
+            id: Uuid::new_v4(),
+            email: registered_email.clone(),
+            password_hash: "hash".to_string(),
+            email_verified: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let flags = Arc::new(TxFlags::default());
+        let pool = PgPool::connect_lazy("postgres://localhost/test").expect("lazy pool");
+        let inner: Arc<dyn DatabaseStore> = Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let store: Arc<dyn DatabaseStore> = Arc::new(NonTxStore {
+            users: RecordingUsers {
+                inner: Arc::clone(&inner),
+                registered: registered.clone(),
+                flags: Arc::clone(&flags),
+            },
+            inner,
+            registered,
+            flags: Arc::clone(&flags),
+        });
+        let config = Arc::new(AppConfig {
+            require_email_verification: false,
+            ..Default::default()
+        });
+        let dispatcher = Arc::new(EmailDispatcher::new_blocking(
+            None,
+            std::time::Duration::from_secs(10),
+        ));
+        let service =
+            AuthServiceImpl::new(store, config, Arc::clone(&dispatcher)).expect("test service");
+
+        let res = service.request_password_reset(&registered_email).await;
+        assert!(res.is_ok(), "non-transactional reset must neutralize error");
+        assert!(flags.rolled_back.load(Ordering::SeqCst));
+        assert!(!flags.lock_called.load(Ordering::SeqCst));
+        assert!(!flags.delete_called.load(Ordering::SeqCst));
+        assert!(!flags.create_called.load(Ordering::SeqCst));
+        assert!(!flags.outbox_called.load(Ordering::SeqCst));
+        assert!(dispatcher.inline_delivery_error().is_none());
+
+        flags.rolled_back.store(false, Ordering::SeqCst);
+        flags.outbox_called.store(false, Ordering::SeqCst);
+        let unregistered_email = format!("nontx_missing_{}@example.com", Uuid::new_v4());
+        let res = service.request_password_reset(&unregistered_email).await;
+        assert!(
+            res.is_ok(),
+            "non-transactional unregistered reset must succeed"
+        );
+        assert!(flags.rolled_back.load(Ordering::SeqCst));
+        assert!(!flags.outbox_called.load(Ordering::SeqCst));
     }
 }

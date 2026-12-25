@@ -141,6 +141,14 @@ impl EmailDispatcher {
         }
 
         if !self.worker_started.swap(true, Ordering::SeqCst) {
+            // Exactly once per worker: nothing is retried and nothing is sent,
+            // so an operator must not mistake a running worker for working mail.
+            if self.sender.is_none() {
+                warn!(
+                    "no email sender configured: outbound email is unavailable; \
+                     the outbox worker is maintenance-only"
+                );
+            }
             let sender = self.sender.clone();
             let timeout = self.timeout;
             let config = self.outbox_config.clone();
@@ -709,5 +717,132 @@ mod tests {
 
         dispatcher.ensure_worker_started();
         assert!(dispatcher.worker_started.load(Ordering::SeqCst));
+    }
+
+    // ─── Worker-mode warning ────────────────────────────────────────────────
+
+    /// Permissive global sink so a callsite first hit on a subscriber-less thread is not
+    /// cached as `never` for the whole process (mirrors `src/crypto/argon2.rs`).
+    #[cfg(feature = "postgres")]
+    struct DiscardSubscriber;
+
+    #[cfg(feature = "postgres")]
+    impl tracing::Subscriber for DiscardSubscriber {
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if metadata.level() <= &tracing::Level::DEBUG {
+                tracing::subscriber::Interest::always()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() <= &tracing::Level::DEBUG
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::DEBUG)
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(0xDEAD)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[cfg(feature = "postgres")]
+    fn install_global_log_sink() {
+        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            let _ = tracing::subscriber::set_global_default(DiscardSubscriber);
+            tracing::callsite::rebuild_interest_cache();
+        });
+    }
+
+    /// Runs `body` under a fmt subscriber writing into a buffer; returns the captured text.
+    #[cfg(feature = "postgres")]
+    fn capture_logs(body: impl FnOnce()) -> String {
+        use std::io;
+
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("log buffer poisoned")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        install_global_log_sink();
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer({
+                let buffer = Arc::clone(&buffer);
+                move || Capture(Arc::clone(&buffer))
+            })
+            .finish();
+        tracing::dispatcher::with_default(&tracing::dispatcher::Dispatch::new(subscriber), || {
+            tracing::callsite::rebuild_interest_cache();
+            body();
+        });
+        String::from_utf8(buffer.lock().expect("log buffer poisoned").clone())
+            .expect("logs are UTF-8")
+    }
+
+    /// A mailer-less worker still runs maintenance, so its degraded mode must be stated
+    /// once at startup instead of leaving an operator to discover it.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn no_sender_worker_warns_maintenance_only_once() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/dummy").unwrap();
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let dispatcher = EmailDispatcher::new(None, Duration::from_secs(1)).with_store(store);
+
+        let logs = capture_logs(|| {
+            dispatcher.ensure_worker_started();
+            dispatcher.ensure_worker_started();
+        });
+
+        assert_eq!(
+            logs.matches("maintenance-only").count(),
+            1,
+            "the no-sender warning must fire once per worker: {logs}"
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn sender_bearing_worker_does_not_warn_maintenance_only() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/dummy").unwrap();
+        let store: Arc<dyn crate::db::DatabaseStore> =
+            Arc::new(crate::db::postgres::PostgresStore::new(pool));
+        let sender: SharedEmailSender = Arc::new(crate::email::NoopEmailSender);
+        let dispatcher =
+            EmailDispatcher::new(Some(sender), Duration::from_secs(1)).with_store(store);
+
+        let logs = capture_logs(|| dispatcher.ensure_worker_started());
+
+        assert!(
+            !logs.contains("maintenance-only"),
+            "a sender-bearing worker must not report a degraded mode: {logs}"
+        );
     }
 }

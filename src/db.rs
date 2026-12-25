@@ -72,60 +72,100 @@ pub const DEFAULT_MAX_RETRIES: u32 = 2;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Total attempts for a transaction body fenced by a Mongo `$inc version`
-/// bump: 1 initial + 2 retries, mirroring `DEFAULT_MAX_RETRIES`.
+/// Total attempts for a transaction body retried on transient write conflicts
+/// or SQL deadlocks: 1 initial + 2 retries, mirroring `DEFAULT_MAX_RETRIES`.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 const WRITE_CONFLICT_MAX_ATTEMPTS: usize = 3;
-/// First write-conflict backoff, doubling per retry (50ms, then 100ms,
-/// no jitter), mirroring `DEFAULT_INITIAL_BACKOFF`.
+/// First write-conflict/deadlock backoff, doubling per retry (50ms, then
+/// 100ms, no jitter), mirroring `DEFAULT_INITIAL_BACKOFF`.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 const WRITE_CONFLICT_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Whether `err` is a MongoDB transient write conflict: the driver error
-/// carries the `TransientTransactionError` label (server-applied, exposed
-/// via `contains_label`) and server code 112 (`WriteConflict`). Message
-/// text is never inspected. Non-Mongo errors never classify, so Postgres
-/// and MySQL transaction bodies always run exactly once.
+/// Whether `err` is a transient conflict worth retrying: a MongoDB
+/// `TransientTransactionError` (label + server code 112) or a SQL deadlock /
+/// serialization failure classified by structured database error code only
+/// (PostgreSQL SQLSTATE `40P01`/`40001`, MySQL codes `1213`/`1205`). Message
+/// text is never inspected.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) fn is_transient_write_conflict(err: &AppError) -> bool {
     #[cfg(feature = "mongodb")]
-    {
-        use mongodb::error::{ErrorKind, WriteFailure};
-        let AppError::Database(db_err) = err else {
-            return false;
-        };
-        let Some(mongo_err) = db_err
-            .source
-            .as_deref()
-            .and_then(|source| source.downcast_ref::<mongodb::error::Error>())
-        else {
-            return false;
-        };
-        if !mongo_err.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) {
-            return false;
-        }
-        match &*mongo_err.kind {
-            ErrorKind::Command(command) => command.code == 112,
-            ErrorKind::Write(WriteFailure::WriteConcernError(write_error)) => {
-                write_error.code == 112
-            }
-            _ => false,
-        }
+    if is_mongo_transient_write_conflict(err) {
+        return true;
     }
-    #[cfg(not(feature = "mongodb"))]
-    {
-        let _ = err;
-        false
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    if is_sql_deadlock(err) {
+        return true;
+    }
+    let _ = err;
+    false
+}
+
+#[cfg(feature = "mongodb")]
+fn is_mongo_transient_write_conflict(err: &AppError) -> bool {
+    use mongodb::error::{ErrorKind, WriteFailure};
+    let AppError::Database(db_err) = err else {
+        return false;
+    };
+    let Some(mongo_err) = db_err
+        .source
+        .as_deref()
+        .and_then(|source| source.downcast_ref::<mongodb::error::Error>())
+    else {
+        return false;
+    };
+    if !mongo_err.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) {
+        return false;
+    }
+    match &*mongo_err.kind {
+        ErrorKind::Command(command) => command.code == 112,
+        ErrorKind::Write(WriteFailure::WriteConcernError(write_error)) => write_error.code == 112,
+        _ => false,
     }
 }
 
+/// Classifies SQL deadlock/serialization failures by structured error code
+/// only; message text is never inspected.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn is_sql_deadlock(err: &AppError) -> bool {
+    let (AppError::Database(db_err) | AppError::DatabaseUnavailable(db_err)) = err else {
+        return false;
+    };
+    let Some(sqlx_err) = db_err
+        .source
+        .as_deref()
+        .and_then(|source| source.downcast_ref::<sqlx::Error>())
+    else {
+        return false;
+    };
+    let sqlx::Error::Database(db_err) = sqlx_err else {
+        return false;
+    };
+    // PostgreSQL deadlock (`40P01`) and serialization failure (`40001`);
+    // MySQL deadlock (`1213`) reports SQLSTATE `40001` too.
+    if matches!(db_err.code().as_deref(), Some("40P01" | "40001")) {
+        return true;
+    }
+    // MySQL lock-wait timeout (`1205`) has SQLSTATE `HY000`, so its numeric
+    // code is required; `1213` is checked here as well for drivers without
+    // SQLSTATE.
+    #[cfg(feature = "mysql")]
+    if db_err
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .is_some_and(|mysql_err| matches!(mysql_err.number(), 1213 | 1205))
+    {
+        return true;
+    }
+    false
+}
+
 /// Runs a whole transaction body (begin + work + commit) with bounded
-/// retry on transient write conflict: [`WRITE_CONFLICT_MAX_ATTEMPTS`]
-/// total attempts, 50ms then 100ms backoff. Each attempt must begin a
-/// fresh transaction — a conflict-aborted transaction cannot be reused,
-/// and the closure re-reads fenced state on every attempt. Non-conflict
-/// errors return immediately; exhaustion returns the last error
-/// unchanged (fail-closed, the shape the commit already returned).
+/// retry on transient write conflicts and SQL deadlocks:
+/// [`WRITE_CONFLICT_MAX_ATTEMPTS`] total attempts, 50ms then 100ms backoff.
+/// Each attempt must begin a fresh transaction — a conflict-aborted
+/// transaction cannot be reused, and the closure re-reads fenced state on
+/// every attempt. Non-conflict errors return immediately; exhaustion returns
+/// the last error unchanged (fail-closed, the shape the commit already
+/// returned).
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub(crate) async fn with_write_conflict_retry<F, Fut, T>(mut attempt: F) -> Result<T, AppError>
 where
@@ -611,5 +651,167 @@ mod tests {
         .await;
         assert_eq!(result.expect("ok value"), 7);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Debug)]
+    struct MockSqlDbError {
+        code: Option<String>,
+        message: String,
+    }
+
+    impl std::fmt::Display for MockSqlDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for MockSqlDbError {}
+
+    impl sqlx::error::DatabaseError for MockSqlDbError {
+        fn message(&self) -> &str {
+            &self.message
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.code.as_deref().map(std::borrow::Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+    }
+
+    fn sql_error(code: Option<&str>, message: &str) -> AppError {
+        AppError::Database(crate::db::DbError::from(sqlx::Error::Database(Box::new(
+            MockSqlDbError {
+                code: code.map(str::to_owned),
+                message: message.to_owned(),
+            },
+        ))))
+    }
+
+    #[test]
+    fn sql_deadlock_and_serialization_codes_classify_by_code_only() {
+        assert!(is_transient_write_conflict(&sql_error(
+            Some("40P01"),
+            "deadlock detected"
+        )));
+        assert!(is_transient_write_conflict(&sql_error(
+            Some("40001"),
+            "could not serialize access"
+        )));
+        assert!(!is_transient_write_conflict(&sql_error(
+            Some("23505"),
+            "deadlock 40P01 serialization 40001"
+        )));
+        assert!(!is_transient_write_conflict(&sql_error(
+            None,
+            "ERROR: deadlock detected (SQLSTATE 40P01)"
+        )));
+    }
+
+    #[tokio::test]
+    async fn write_conflict_retry_retries_sql_deadlock_until_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let result: Result<u32, AppError> = with_write_conflict_retry(|| {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Err(sql_error(Some("40001"), "serialization failure"))
+                } else {
+                    Ok(9)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.expect("third attempt succeeds"), 9);
+        assert_eq!(calls.load(Ordering::SeqCst), WRITE_CONFLICT_MAX_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn write_conflict_retry_bounds_deadlock_attempts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), AppError> = with_write_conflict_retry(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(sql_error(Some("40P01"), "deadlock detected")) }
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::Database(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), WRITE_CONFLICT_MAX_ATTEMPTS);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_deadlock_classifies_as_transient_write_conflict() {
+        dotenvy::dotenv().ok();
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "DATABASE_URL must be set in CI: DB-backed tests must never skip silently"
+            );
+            eprintln!("SKIP: postgres deadlock classification needs DATABASE_URL");
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&url)
+            .await
+            .expect("connect postgres test pool");
+        let seed = uuid::Uuid::new_v4().into_bytes();
+        let key_a = i64::from_be_bytes(seed[..8].try_into().expect("8 bytes"));
+        let key_b = i64::from_be_bytes(seed[8..16].try_into().expect("8 bytes"));
+        let mut tx_a = pool.begin().await.expect("tx a");
+        let mut tx_b = pool.begin().await.expect("tx b");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key_a)
+            .execute(&mut *tx_a)
+            .await
+            .expect("tx a locks key_a");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key_b)
+            .execute(&mut *tx_b)
+            .await
+            .expect("tx b locks key_b");
+
+        let (first, second) = tokio::join!(
+            async {
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(key_b)
+                    .execute(&mut *tx_a)
+                    .await
+            },
+            async {
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(key_a)
+                    .execute(&mut *tx_b)
+                    .await
+            }
+        );
+        let err = first
+            .err()
+            .or_else(|| second.err())
+            .expect("opposite advisory lock order must deadlock one transaction");
+        let app_err = AppError::from(err);
+        assert!(
+            is_transient_write_conflict(&app_err),
+            "real PostgreSQL deadlock error must classify: {app_err:?}"
+        );
+        let _ = tx_a.rollback().await;
+        let _ = tx_b.rollback().await;
     }
 }

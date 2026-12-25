@@ -528,7 +528,9 @@ impl MicrosoftProvider {
                 .filter(|u| !u.trim().is_empty() && u.contains('@'))
         });
 
-        let email = raw_email.map(|e| e.trim().to_lowercase());
+        let email = raw_email
+            .as_deref()
+            .map(crate::auth::service::normalize_email);
 
         // nOAuth domain-ownership defense.
         let email_verified = if email.is_none() {
@@ -1809,5 +1811,61 @@ mod tests {
             .await
             .and_then(|d| d.tenant_guid.as_deref());
         assert_eq!(second, Some(TEST_TENANT_GUID));
+    }
+
+    #[test]
+    fn extract_user_info_normalizes_email_to_nfc() {
+        let cfg = test_ms_config();
+        let p = MicrosoftProvider::with_endpoints(
+            &cfg,
+            reqwest::Client::new(),
+            "https://login.microsoftonline.com/t/oauth2/v2.0/authorize",
+            "https://login.microsoftonline.com/t/oauth2/v2.0/token",
+            "https://login.microsoftonline.com/t/discovery/v2.0/keys",
+        )
+        .unwrap();
+
+        let nfd_email = "  JE\u{0301}SSICA@Example.COM  ";
+        let expected = crate::auth::service::normalize_email(nfd_email);
+        assert_eq!(expected, "j\u{00e9}ssica@example.com");
+
+        let from_email = MicrosoftClaims {
+            sub: "sub-nfc-1".into(),
+            tid: Some(CONSUMER_TENANT_GUID.into()),
+            iss: None,
+            email: Some(nfd_email.into()),
+            preferred_username: None,
+            name: None,
+            xms_edov: None,
+            email_verified: None,
+        };
+        let info = p.extract_user_info(from_email).unwrap();
+        assert_eq!(info.email.as_deref(), Some(expected.as_str()));
+
+        let from_preferred = MicrosoftClaims {
+            sub: "sub-nfc-2".into(),
+            tid: Some(CONSUMER_TENANT_GUID.into()),
+            iss: None,
+            email: Some("   ".into()),
+            preferred_username: Some(nfd_email.into()),
+            name: None,
+            xms_edov: None,
+            email_verified: None,
+        };
+        let info = p.extract_user_info(from_preferred).unwrap();
+        assert_eq!(info.email.as_deref(), Some(expected.as_str()));
+
+        let missing = MicrosoftClaims {
+            sub: "sub-nfc-3".into(),
+            tid: Some(CONSUMER_TENANT_GUID.into()),
+            iss: None,
+            email: None,
+            preferred_username: None,
+            name: None,
+            xms_edov: None,
+            email_verified: None,
+        };
+        let info = p.extract_user_info(missing).unwrap();
+        assert_eq!(info.email, None);
     }
 }

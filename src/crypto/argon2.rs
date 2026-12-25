@@ -77,6 +77,25 @@ pub fn verify_password(password: &str, phc_hash: &str) -> Result<bool, AppError>
     }
 }
 
+/// Whether `phc_hash` was produced with parameters other than `config`'s.
+///
+/// A stored hash always verifies at the cost encoded in its own PHC string while
+/// the login-miss dummy runs at the configured cost, so a mismatch is a timing
+/// asymmetry until the hash is rehashed on the next successful login.
+pub fn needs_rehash(phc_hash: &str, config: &AppConfig) -> Result<bool, AppError> {
+    let parsed = PasswordHash::new(phc_hash).map_err(|err| {
+        tracing::error!(error = %err, "failed to parse PHC password hash");
+        AppError::Internal
+    })?;
+    let params = Params::try_from(&parsed).map_err(|err| {
+        tracing::error!(error = %err, "failed to read Argon2 parameters from PHC hash");
+        AppError::Internal
+    })?;
+    Ok(params.m_cost() != config.argon2_m_cost
+        || params.t_cost() != config.argon2_t_cost
+        || params.p_cost() != config.argon2_p_cost)
+}
+
 /// Pre-compute a dummy PHC hash for constant-time anti-enumeration on login miss.
 ///
 /// # Security Invariants
@@ -86,6 +105,12 @@ pub fn verify_password(password: &str, phc_hash: &str) -> Result<bool, AppError>
 /// - **Entropy**: Uses a 32-byte CSPRNG random secret (`OsRng`) and a fresh random 16-byte salt
 ///   per call, preventing precomputation or rainbow table shortcuts.
 /// - **Lifecycle**: Must be regenerated whenever `AppConfig` Argon2 parameters are updated.
+///
+/// Guarantee and residual: this matches a stored hash at the *current* parameters.
+/// A hash from an older generation verifies at its own cost until it is rehashed on
+/// the next successful login ([`needs_rehash`]); during that migration window the
+/// unknown-account dummy and the stored row can differ in cost. Exact parity across
+/// coexisting generations would require paying every generation's cost per login.
 pub fn generate_dummy_hash(config: &AppConfig) -> Result<String, AppError> {
     let mut dummy_bytes = [0u8; 32];
     OsRng.fill_bytes(&mut dummy_bytes);
@@ -319,6 +344,28 @@ mod tests {
         assert!(verify_password("cross-params-pw", &hash).unwrap());
         // codeql[rust/hard-coded-cryptographic-value]
         assert!(!verify_password("wrong-pw", &hash).unwrap());
+    }
+
+    #[test]
+    fn needs_rehash_compares_phc_params_with_config() {
+        let config = AppConfig {
+            argon2_m_cost: 19456,
+            argon2_t_cost: 2,
+            argon2_p_cost: 1,
+            ..Default::default()
+        };
+
+        let password = format!("pw-{}", uuid::Uuid::new_v4());
+        let matching = hash_password_with_params(&password, 19456, 2, 1).unwrap();
+        assert!(!needs_rehash(&matching, &config).unwrap());
+
+        let cheaper = hash_password_with_params(&password, 8192, 1, 1).unwrap();
+        assert!(needs_rehash(&cheaper, &config).unwrap());
+
+        let costlier = hash_password_with_params(&password, 32768, 2, 1).unwrap();
+        assert!(needs_rehash(&costlier, &config).unwrap());
+
+        assert!(needs_rehash("not-a-phc", &config).is_err());
     }
 
     #[test]

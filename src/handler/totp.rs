@@ -1124,6 +1124,11 @@ mod tests {
 
         let cfg = Config {
             database_url: url,
+            auth: crate::config::AppConfig {
+                // No sender in this fixture: TOTP tests never exercise mail.
+                require_email_verification: false,
+                ..Default::default()
+            },
             totp: TotpConfig {
                 encryption_key: Some(
                     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),

@@ -33,7 +33,6 @@
 | **🔐 Argon2id Crypto** | Memory-hard password hashing and constant-time verification out of the box. |
 | **🎟️ Session Lifecycle** | Secure session token generation, validation, rotation, and revocation. |
 | **🚦 Rate Limiting** | Sliding-window rate limiting backed by the shared database store, enforced on bare and hardened routers. |
-
 ---
 
 ## Installation

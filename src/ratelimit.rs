@@ -466,6 +466,21 @@ impl RateLimiter {
         self.check_dual_keys(&ip_key, &acct_key).await
     }
 
+    /// Check rate limit for verification-email resends.
+    ///
+    /// The account budget (`verify_resend_account:{account}`) is isolated from reset
+    /// and login attempts, while the IP budget (`ip:{ip}`) is intentionally shared
+    /// across authentication endpoints to mitigate distributed flooding.
+    pub async fn check_verification_resend(
+        &self,
+        ip: &str,
+        account: &str,
+    ) -> Result<(), RateLimitRejection> {
+        let ip_key = format!("ip:{ip}");
+        let acct_key = Self::format_account_key("verify_resend_account", account);
+        self.check_dual_keys(&ip_key, &acct_key).await
+    }
+
     /// Evaluate dual-key rate limit: checks IP first, then account.
     pub async fn check_dual(&self, ip: &str, account: &str) -> Result<(), RateLimitRejection> {
         let ip_key = format!("ip:{ip}");
@@ -1033,6 +1048,41 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_verification_resend_independent_budget() {
+        let config = RateLimitConfig {
+            enabled: true,
+            max_attempts: 1,
+            window_secs: 60,
+            login_cooldown_secs: 300,
+        };
+        let limiter = limiter_with(config);
+
+        let email = "victim@example.com";
+        // Exhaust the resend budget: the second call is rejected.
+        assert!(
+            limiter
+                .check_verification_resend("198.51.100.1", email)
+                .await
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_verification_resend("198.51.100.1", email)
+                .await
+                .is_err()
+        );
+
+        // Reset and login budgets stay independent of the exhausted resend budget.
+        assert!(
+            limiter
+                .check_password_reset("203.0.113.9", email)
+                .await
+                .is_ok()
+        );
+        assert!(limiter.check_account(email).await.is_ok());
     }
 
     #[tokio::test]

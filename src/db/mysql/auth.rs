@@ -312,6 +312,20 @@ where
         .map_err(AppError::from)
 }
 
+pub async fn get_email_verified_locked<'e, E>(
+    executor: E,
+    user_id: Uuid,
+) -> Result<Option<bool>, AppError>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar("SELECT email_verified FROM users WHERE id = ? FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(AppError::from)
+}
+
 pub async fn delete_expired_verification_tokens<'e, E>(executor: E) -> Result<u64, AppError>
 where
     E: Executor<'e, Database = MySql>,

@@ -23,6 +23,11 @@ use metal_auth::{
 fn dummy_app_state() -> AppState {
     let cfg = Config {
         database_url: "postgres://postgres:postgres@127.0.0.1:1/postgres".to_string(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture.
+            require_email_verification: false,
+            ..Default::default()
+        },
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
@@ -61,11 +66,15 @@ async fn setup_live_db() -> Option<(PgPool, AppState)> {
             absolute_lifetime_secs: 86400,
             cookie_path: "/".to_string(),
             cookie_same_site: "Lax".to_string(),
-            cookie_secure: false,
             cookie_domain: None,
             ..Default::default()
         },
         rate_limit: RateLimitConfig::default(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture.
+            require_email_verification: false,
+            ..Default::default()
+        },
         totp: metal_auth::TotpConfig {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
@@ -264,6 +273,35 @@ async fn test_csrf_valid_match_passes_post() {
         .header("x-csrf-token", BOUND_CSRF_TOKEN)
         .body(Body::empty())
         .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// HTTP/2 clients and proxies may split one cookie jar across several
+/// `Cookie` fields; the CSRF pair must be read from their concatenation.
+#[tokio::test]
+async fn test_csrf_reads_cookies_from_second_header_field() {
+    let state = dummy_app_state();
+    let cookie_name = state.config.session.cookie_name.clone();
+    let app = bound_test_csrf_app(state);
+
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/mutate")
+        .header("x-csrf-token", BOUND_CSRF_TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    req.headers_mut().append(
+        header::COOKIE,
+        "theme=dark".parse().expect("valid cookie field"),
+    );
+    req.headers_mut().append(
+        header::COOKIE,
+        format!("{cookie_name}=session_value; csrf_token={BOUND_CSRF_TOKEN}")
+            .parse()
+            .expect("valid cookie field"),
+    );
 
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

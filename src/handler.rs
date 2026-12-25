@@ -399,7 +399,11 @@ mod tests {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()
             },
-            auth: Default::default(),
+            auth: crate::config::AppConfig {
+                // These fixtures build state without an email sender.
+                require_email_verification: false,
+                ..Default::default()
+            },
             trust_proxy_hops: 0,
         }
     }
@@ -489,6 +493,7 @@ mod tests {
             rate_limiter: Some(Arc::clone(&state.rate_limiter)),
             config: Some(Arc::new(state.config.clone())),
             totp_service: Arc::clone(&state.totp_service),
+            totp_routes_mounted: false,
         }
     }
 
@@ -538,6 +543,7 @@ mod tests {
                 ..valid_config()
             })),
             totp_service: Arc::clone(&state.totp_service),
+            totp_routes_mounted: false,
         };
 
         let result = crate::handler::auth::routes_with_state(handler);

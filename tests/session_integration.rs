@@ -71,6 +71,32 @@ async fn create_and_verify_user(app: &TestApp) -> (String, String) {
     (email, password)
 }
 
+async fn bearer_login_token(app: &TestApp, email: &str, password: &str) -> String {
+    let mut login_headers = HeaderMap::new();
+    login_headers.insert("x-auth-type", "bearer".parse().unwrap());
+    let login_req = json_request_with_headers(
+        Method::POST,
+        "/auth/login",
+        json!({ "email": email, "password": password }),
+        login_headers,
+    );
+    let login_resp = app.dispatch(login_req).await;
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    login_resp.json["token"]
+        .as_str()
+        .expect("bearer token")
+        .to_string()
+}
+
+fn bearer_headers(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    headers
+}
+
 // ─── 1. Unit & Handler Tests (1–10) ──────────────────────────────────────────
 
 #[tokio::test]
@@ -266,6 +292,48 @@ async fn test_get_session_response_session_id_is_64_chars() {
 }
 
 #[tokio::test]
+async fn test_get_session_resolves_cookie_from_second_header_field() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_and_verify_user(&app).await;
+    let login_resp = app
+        .post_json(
+            "/auth/login",
+            json!({ "email": email, "password": password }),
+        )
+        .await;
+    let sid =
+        extract_cookie_val(&login_resp.headers, &app.state.config.session.cookie_name).unwrap();
+    let csrf = extract_cookie_val(&login_resp.headers, "csrf_token").unwrap();
+
+    // HTTP/2 may split the jar: the session cookie lives in the second field.
+    let mut headers = HeaderMap::new();
+    headers.append(header::COOKIE, "theme=dark".parse().unwrap());
+    headers.append(
+        header::COOKIE,
+        format!(
+            "{}={}; csrf_token={}",
+            app.state.config.session.cookie_name, sid, csrf
+        )
+        .parse()
+        .unwrap(),
+    );
+    headers.insert("x-csrf-token", csrf.parse().unwrap());
+
+    let req = empty_request_with_headers(Method::GET, "/auth/session", headers);
+    let resp = app.dispatch(req).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.json["session_id"].is_string(),
+        "session from the second Cookie field must resolve"
+    );
+}
+
+#[tokio::test]
 async fn test_get_session_response_does_not_contain_csrf_token() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {
@@ -382,6 +450,101 @@ async fn test_delete_all_sessions_clears_cookie() {
         extract_cookie_header_string(&resp.headers, &app.state.config.session.cookie_name)
             .expect("clear cookie header");
     assert!(clear_header.contains("Max-Age=0"));
+}
+
+#[tokio::test]
+async fn test_delete_session_bearer_does_not_clear_cookie() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_and_verify_user(&app).await;
+    let token = bearer_login_token(&app, &email, &password).await;
+
+    let req = empty_request_with_headers(Method::DELETE, "/auth/session", bearer_headers(&token));
+    let resp = app.dispatch(req).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        extract_cookie_header_string(&resp.headers, &app.state.config.session.cookie_name)
+            .is_none(),
+        "bearer-sourced revocation must not clear the session cookie"
+    );
+
+    let after = empty_request_with_headers(Method::GET, "/auth/session", bearer_headers(&token));
+    let after_resp = app.dispatch(after).await;
+    assert_eq!(after_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_revoke_session_bearer_does_not_clear_cookie() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_and_verify_user(&app).await;
+    let token = bearer_login_token(&app, &email, &password).await;
+
+    let req =
+        empty_request_with_headers(Method::POST, "/auth/session/revoke", bearer_headers(&token));
+    let resp = app.dispatch(req).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        extract_cookie_header_string(&resp.headers, &app.state.config.session.cookie_name)
+            .is_none(),
+        "bearer-sourced revocation must not clear the session cookie"
+    );
+
+    let after = empty_request_with_headers(Method::GET, "/auth/session", bearer_headers(&token));
+    let after_resp = app.dispatch(after).await;
+    assert_eq!(after_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_delete_all_sessions_bearer_does_not_clear_cookie() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let (email, password) = create_and_verify_user(&app).await;
+
+    let token = bearer_login_token(&app, &email, &password).await;
+    let req = empty_request_with_headers(
+        Method::POST,
+        "/auth/session/revoke-all",
+        bearer_headers(&token),
+    );
+    let resp = app.dispatch(req).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        extract_cookie_header_string(&resp.headers, &app.state.config.session.cookie_name)
+            .is_none(),
+        "bearer-sourced revoke-all must not clear the session cookie"
+    );
+
+    let after = empty_request_with_headers(Method::GET, "/auth/session", bearer_headers(&token));
+    let after_resp = app.dispatch(after).await;
+    assert_eq!(after_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let token = bearer_login_token(&app, &email, &password).await;
+    let req = empty_request_with_headers(Method::DELETE, "/auth/sessions", bearer_headers(&token));
+    let resp = app.dispatch(req).await;
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        extract_cookie_header_string(&resp.headers, &app.state.config.session.cookie_name)
+            .is_none(),
+        "bearer-sourced revoke-all must not clear the session cookie"
+    );
+
+    let after = empty_request_with_headers(Method::GET, "/auth/session", bearer_headers(&token));
+    let after_resp = app.dispatch(after).await;
+    assert_eq!(after_resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

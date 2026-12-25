@@ -80,7 +80,7 @@ pub fn create_router(state: AppState) -> Result<Router, AppError> {
     let cors = cors_layer(&state.config)?;
 
     let oauth_router = oauth::routes(state.clone());
-    let auth_router = auth::routes_with_app_state(state.clone())?
+    let auth_router = auth::routes_with_app_state_with_totp_routes(state.clone(), true)?
         .merge(session::routes(state.clone()))
         .merge(totp::routes(state.clone())?)
         .merge(oauth_router.clone());

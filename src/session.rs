@@ -7,8 +7,8 @@ pub mod service;
 
 pub use bearer::{has_bearer_token, read_bearer_token};
 pub use cookie::{
-    SessionCookieSource, clear_session_cookie, read_session_cookie, set_csrf_cookie,
-    set_session_cookie,
+    CookieResolution, SessionCookieSource, clear_session_cookie, read_session_cookie,
+    resolve_cookie, set_csrf_cookie, set_session_cookie,
 };
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mongodb"))]
 pub use service::SessionService;
@@ -36,6 +36,20 @@ pub fn hash_session_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tri_state_cookie_api_is_exported_from_session_and_crate_root() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("cookie", http::HeaderValue::from_static("sid=one"));
+
+        let expected = CookieResolution::Unique("one".to_string());
+        assert_eq!(resolve_cookie(&headers, "sid"), expected);
+        assert_eq!(crate::resolve_cookie(&headers, "sid"), expected);
+        assert_eq!(
+            crate::session::resolve_cookie(&headers, "absent"),
+            CookieResolution::Absent
+        );
+    }
 
     #[test]
     fn session_id_length_and_charset() {

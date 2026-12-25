@@ -188,6 +188,17 @@ impl VerifyEmailRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ResendVerificationRequest {
+    pub email: String,
+}
+
+impl ResendVerificationRequest {
+    pub fn validate(&self) -> AppResult<()> {
+        validate_email(&self.email)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PasswordResetRequest {
     pub email: String,
 }

@@ -1,0 +1,1 @@
+Reject construction when email verification is required but no email sender is configured, instead of silently stranding verification and reset mail. The outbox worker also states once at startup that it is maintenance-only without a sender.

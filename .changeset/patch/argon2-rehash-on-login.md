@@ -1,0 +1,1 @@
+Rehash stored password hashes on successful login when they were created with older Argon2 parameters, so verification cost converges to the configured parameters. A concurrent password change wins over the rehash and the login fails instead of issuing a session for a superseded password.

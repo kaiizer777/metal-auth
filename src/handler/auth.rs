@@ -1,4 +1,4 @@
-//! Auth endpoint handlers and framework-neutral operations for all 6 auth endpoints.
+//! Auth endpoint handlers and framework-neutral operations for the auth endpoints.
 //!
 //! All error responses use envelope `{"code":"...","message":"..."}`.
 //! All success responses use `{"message":"..."}` or domain fields.
@@ -24,7 +24,7 @@ use axum::{
 use crate::{
     auth::models::{
         LoginRequest, LoginResponse, MessageResponse, PasswordResetConfirmRequest,
-        PasswordResetRequest, SignupRequest, VerifyEmailRequest,
+        PasswordResetRequest, ResendVerificationRequest, SignupRequest, VerifyEmailRequest,
     },
     auth::service::{AuthServiceImpl, normalize_email},
     config::{Config, RateLimitConfig},
@@ -36,8 +36,8 @@ use crate::{
         SessionService,
         bearer::read_bearer_token,
         cookie::{
-            clear_csrf_cookie, clear_session_cookie, read_session_cookie, set_csrf_cookie,
-            set_session_cookie,
+            CookieResolution, clear_csrf_cookie, clear_session_cookie,
+            distinct_cookie_values_bounded, resolve_cookie, set_csrf_cookie, set_session_cookie,
         },
     },
     totp::service::TotpService,
@@ -56,6 +56,13 @@ use crate::{config::AppConfig, email::EmailDispatcher};
 #[cfg(all(test, feature = "postgres"))]
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
+/// Maximum distinct session credentials one logout request may present.
+///
+/// Browsers present only a small number of same-name cookies across paths and
+/// domains plus at most one bearer token. Requests beyond the cap are rejected
+/// with `SessionInvalid` before any store call.
+const MAX_LOGOUT_SESSION_VALUES: usize = 8;
+
 // ─── Shared app state for handlers ───────────────────────────────────────────
 
 #[derive(Clone)]
@@ -68,6 +75,10 @@ pub struct AuthHandlerState {
     pub config: Option<Arc<Config>>,
     /// Non-optional: a missing service must never degrade the login gate to a bypass.
     pub totp_service: Arc<TotpService>,
+    /// Whether the router owning this state also mounts `/totp/verify` and
+    /// `/totp/backup`. When false, a TOTP-enabled login is refused fail-closed
+    /// instead of minting a challenge this router cannot redeem.
+    pub totp_routes_mounted: bool,
 }
 
 impl AuthHandlerState {
@@ -131,11 +142,12 @@ pub(crate) async fn method_not_allowed() -> impl IntoResponse {
 /// this bare router enforces the same limits as the hardened mount; an
 /// invalid (zero-window) enabled config is rejected at build.
 ///
-/// Fails at startup when `config` has no usable TOTP key. This router has no session
-/// service and mounts no `/totp/verify` or `/totp/backup` route, so it cannot redeem a
-/// challenge: a TOTP-enabled login is refused here instead of answered with a token that
-/// nothing on this router can consume. Serve 2FA through [`routes_with_app_state`] (or
-/// [`crate::handler::create_router`]), which mount the TOTP routes alongside.
+/// Fails at startup when `config` has no usable TOTP key. The router carries a
+/// session service built from the same store and config, so a password login
+/// completes and delivers its credential (session cookie or bearer token). It
+/// mounts no `/totp/verify` or `/totp/backup` route, so a TOTP-enabled login
+/// is refused fail-closed without minting a challenge or session: serve 2FA
+/// through [`crate::handler::create_router`], which merges the TOTP routes.
 #[cfg(feature = "axum")]
 pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Router, AppError> {
     config.validate().map_err(AppError::Config)?;
@@ -149,21 +161,36 @@ pub fn routes(service: Arc<AuthServiceImpl>, config: Arc<Config>) -> Result<Rout
         Arc::clone(&service.config),
     ));
     let rate_limiter = build_rate_limiter(&config, &service)?;
+    let session_service = Arc::new(SessionService::new(
+        Arc::clone(service.store()),
+        Arc::clone(&config),
+    ));
     routes_with_state(AuthHandlerState {
         service,
-        session_service: None,
+        session_service: Some(session_service),
         rate_limiter: Some(rate_limiter),
         config: Some(config),
         totp_service,
+        totp_routes_mounted: false,
     })
 }
 
 /// Build the auth router on top of an existing [`AppState`].
 ///
-/// Fails at startup when the TOTP encryption key is absent or unusable: this router mounts
-/// `/auth/login`, so a keyless config would mint challenges it cannot verify.
+/// Fails at startup when the TOTP encryption key is absent or unusable. This
+/// builder mounts no `/totp/verify` or `/totp/backup` route, so a TOTP-enabled
+/// login is refused fail-closed; use [`crate::handler::create_router`] to serve
+/// TOTP routes alongside `/login`.
 #[cfg(feature = "axum")]
 pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
+    routes_with_app_state_with_totp_routes(state, false)
+}
+
+#[cfg(feature = "axum")]
+pub(crate) fn routes_with_app_state_with_totp_routes(
+    state: AppState,
+    totp_routes_mounted: bool,
+) -> Result<Router, AppError> {
     require_totp_key(Some(&state.config))?;
 
     let handler_state = AuthHandlerState {
@@ -172,6 +199,7 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
         rate_limiter: Some(Arc::clone(&state.rate_limiter)),
         config: Some(Arc::new(state.config.clone())),
         totp_service: Arc::clone(&state.totp_service),
+        totp_routes_mounted,
     };
 
     let csrf_layer = axum::middleware::from_fn_with_state(
@@ -199,6 +227,10 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
             axum::routing::post(verify_email).fallback(method_not_allowed),
         )
         .route(
+            "/verify/resend",
+            axum::routing::post(resend_verification).fallback(method_not_allowed),
+        )
+        .route(
             "/password/reset-request",
             axum::routing::post(request_password_reset).fallback(method_not_allowed),
         )
@@ -214,8 +246,9 @@ pub fn routes_with_app_state(state: AppState) -> Result<Router, AppError> {
 /// Build the auth router from a prebuilt [`AuthHandlerState`].
 ///
 /// Fails at startup when the state carries no config or its TOTP encryption key is absent or
-/// unusable: this router mounts `/login`, so a keyless config would mint challenges it cannot
-/// verify.
+/// unusable. The caller owns route composition: set
+/// [`AuthHandlerState::totp_routes_mounted`] only when the mounted router also serves
+/// `/totp/verify` and `/totp/backup`.
 #[cfg(feature = "axum")]
 pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError> {
     require_totp_key(state.config.as_deref())?;
@@ -250,6 +283,10 @@ pub fn routes_with_state(mut state: AuthHandlerState) -> Result<Router, AppError
         .route(
             "/verify",
             axum::routing::post(verify_email).fallback(method_not_allowed),
+        )
+        .route(
+            "/verify/resend",
+            axum::routing::post(resend_verification).fallback(method_not_allowed),
         )
         .route(
             "/password/reset-request",
@@ -378,10 +415,12 @@ pub async fn signup(
 /// Returns 200 with `user_id` (and token if bearer) on success.
 /// Sets HttpOnly session cookie and SameSite=Strict CSRF cookie for cookie sessions.
 /// Returns 401 for wrong password OR unknown email (identical response — anti-enum).
-/// Returns 403 when `require_email_verification = true` and email unverified.
+/// Returns 401 when `require_email_verification = true` and email unverified.
 /// Returns 429 when login rate limit is exceeded.
-/// Returns 500 when the account has 2FA enabled but this router carries no session
-/// service, and therefore no route that could redeem the challenge.
+/// Returns 500 when no credential can be delivered: no session service, a cookie
+/// session without cookie config, or a TOTP-enabled account on a router that
+/// mounts no `/totp/verify` or `/totp/backup` route. A 200 always carries a
+/// session cookie, a bearer token, or a 2FA challenge.
 /// Neutral login operation.
 pub async fn login_op(
     state: &AuthHandlerState,
@@ -452,24 +491,14 @@ pub async fn login_op(
     // Second factor gate: password verified, no session until the code is accepted.
     // Fail closed: an unavailable service or lookup error aborts login, never bypasses it.
     let Some(session_service) = &state.session_service else {
-        // Without a session service this router also has no way to redeem a challenge,
-        // so it must not hand one out at all.
-        return match state.totp_service.is_totp_enabled(user_id).await {
-            Ok(false) => Ok(HttpReply::json(
-                StatusCode::OK,
-                &LoginResponse::new(user_id),
-            )?),
-            Ok(true) => {
-                tracing::error!(
-                    event = "two_factor_unavailable",
-                    reason = "router_without_session_service",
-                    user_id = %user_id,
-                    "login refused: this router cannot redeem a totp challenge"
-                );
-                Err(AppError::Internal.into())
-            }
-            Err(e) => Err(e.into()),
-        };
+        // No session service means no route to a credential: never report success,
+        // and never hand out a challenge nothing here could redeem.
+        tracing::error!(
+            event = "login_refused",
+            reason = "router_without_session_service",
+            user_id = %user_id,
+        );
+        return Err(AppError::Internal.into());
     };
 
     let is_bearer = ctx
@@ -479,6 +508,17 @@ pub async fn login_op(
         .is_some_and(|s| s.eq_ignore_ascii_case("bearer"));
 
     let session_type = if is_bearer { "bearer" } else { "cookie" };
+
+    // A cookie-mode credential is only delivered as a Set-Cookie, which needs the cookie
+    // config: refuse before minting a session that could never reach the client.
+    if !is_bearer && state.config.is_none() {
+        tracing::error!(
+            event = "login_refused",
+            reason = "cookie_mode_without_config",
+            user_id = %user_id,
+        );
+        return Err(AppError::Internal.into());
+    }
 
     let outcome = issue_session_after_gate(
         session_service,
@@ -490,6 +530,17 @@ pub async fn login_op(
 
     let (session, raw_id) = match outcome {
         PasswordLoginOutcome::SecondFactorRequired => {
+            if !state.totp_routes_mounted {
+                // Refuse fail-closed before minting a challenge row: this router
+                // mounts no /totp/verify or /totp/backup route to redeem it.
+                tracing::error!(
+                    event = "login_refused",
+                    reason = "totp_routes_not_mounted",
+                    user_id = %user_id,
+                    ip = %ip,
+                );
+                return Err(AppError::Internal.into());
+            }
             let challenge_token = state
                 .totp_service
                 .generate_two_factor_token(user_id, &proof.credential_hash)
@@ -545,14 +596,21 @@ pub async fn login_op(
     let mut reply = HttpReply::json(StatusCode::OK, &LoginResponse::new(user_id))?;
     // Cookie attachment fails closed: an encoding failure is a server-side bug (tokens are
     // hex) and becomes a 500, never an empty Set-Cookie.
-    if let Some(cfg) = &state.config {
-        reply = reply.with_header(
-            header::SET_COOKIE,
-            set_session_cookie(cfg.as_ref(), raw_id.as_str())?,
+    let Some(cfg) = &state.config else {
+        // Unreachable after the pre-check above; kept as a fail-closed backstop.
+        tracing::error!(
+            event = "login_refused",
+            reason = "cookie_mode_without_config",
+            user_id = %user_id,
         );
-        if let Some(csrf) = session.csrf_token.as_deref() {
-            reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(cfg.as_ref(), csrf)?);
-        }
+        return Err(AppError::Internal.into());
+    };
+    reply = reply.with_header(
+        header::SET_COOKIE,
+        set_session_cookie(cfg.as_ref(), raw_id.as_str())?,
+    );
+    if let Some(csrf) = session.csrf_token.as_deref() {
+        reply = reply.with_header(header::SET_COOKIE, set_csrf_cookie(cfg.as_ref(), csrf)?);
     }
     Ok(reply)
 }
@@ -652,15 +710,29 @@ async fn issue_session_after_gate(
 
 /// POST /auth/logout
 ///
-/// Revokes the session server-side through the auth service. Both cookies
-/// are cleared only when CSRF middleware propagated the validated session
-/// matching the presented session cookie; dead-session, bearer-only, and
-/// bare-mount logouts revoke idempotently and stay 204 with no `Set-Cookie`.
+/// Revokes every distinct session presented with the request, whether it
+/// arrived as a session cookie, a bearer token, or both forms at once.
+/// Sessions that were not presented are unaffected. Presenting several
+/// sessions signs all of them out, so anyone able to present a session can
+/// also cause it to be signed out here: expect to sign in again afterwards
+/// (worst case when both cookie and bearer credentials are presented).
+///
+/// Both cookies are cleared when CSRF middleware propagated the validated
+/// session matching the presented session cookie, or when a bearer token
+/// makes an ambiguous cookie's logout identifiable; otherwise the logout
+/// revokes idempotently and stays 204 with no `Set-Cookie`. Two distinct
+/// session cookie values without a bearer token are rejected with
+/// `SessionInvalid` and nothing is revoked: without an authenticating
+/// bearer the presented values are unauthenticated claims. A request
+/// presenting more than eight distinct session values (cookie values plus
+/// bearer) is rejected with `SessionInvalid` before any revocation. A request
+/// with no session at all stays a 204 no-op with no `Set-Cookie`.
 ///
 /// Residual: on the bare mount (`routes`/`routes_with_state`) this route has
 /// no CSRF middleware, so a cross-site POST can force a logout (revocation
 /// only — it cannot clear cookies). The hardened mount wraps it in
-/// `csrf_middleware`; prefer that mount.
+/// `csrf_middleware`; prefer that mount. There, an ambiguous session cookie
+/// is rejected before this handler runs.
 /// Neutral logout operation.
 pub async fn logout_op(
     state: &AuthHandlerState,
@@ -686,25 +758,71 @@ pub async fn logout_op(
         .as_ref()
         .map_or("sid", |c| c.session.cookie_name.as_str());
 
-    let cookie_raw_id = read_session_cookie(&ctx.headers, cookie_name);
+    let cookie_resolution = resolve_cookie(&ctx.headers, cookie_name);
+    let bearer_raw_id = read_bearer_token(&ctx.headers);
+    let cookie_ambiguous = matches!(cookie_resolution, CookieResolution::Ambiguous);
+
+    let cookie_raw_id = match cookie_resolution {
+        CookieResolution::Absent => None,
+        CookieResolution::Unique(raw) => Some(raw),
+        CookieResolution::Ambiguous => {
+            tracing::warn!(event = "logout_session_cookie_ambiguous");
+            // Without a bearer the presented values are unauthenticated
+            // claims and nothing is revoked. With a bearer, every distinct
+            // presented value is revoked below.
+            if bearer_raw_id.is_none() {
+                return Err(OpError::from(AppError::SessionInvalid));
+            }
+            None
+        }
+    };
     // Revocation below is unconditional on a presented credential; clearing
-    // additionally requires the middleware-propagated session to match it.
+    // additionally requires the middleware-propagated session to match it, or
+    // an identifiable bearer when the cookie cannot be resolved.
     let clears_cookies = bound_session.is_some_and(|session| {
         cookie_raw_id
             .as_deref()
             .is_some_and(|raw| session.token_hash == SessionService::hash_raw_id(raw))
-    });
-    let raw_id_opt = cookie_raw_id.or_else(|| read_bearer_token(&ctx.headers));
+    }) || (cookie_ambiguous && bearer_raw_id.is_some());
 
-    let Some(ref raw_id) = raw_id_opt else {
+    // Every distinct presented session within the cap is revoked: each
+    // distinct cookie value, plus the bearer token when it is not already
+    // among them. Over-cap requests fail closed before any store work.
+    let Some(cookie_values) =
+        distinct_cookie_values_bounded(&ctx.headers, cookie_name, MAX_LOGOUT_SESSION_VALUES)
+    else {
+        return Err(OpError::from(AppError::SessionInvalid));
+    };
+    let mut presented_ids: Vec<String> = cookie_values.into_iter().map(str::to_owned).collect();
+    if let Some(bearer) = bearer_raw_id
+        && !presented_ids.contains(&bearer)
+    {
+        if presented_ids.len() >= MAX_LOGOUT_SESSION_VALUES {
+            return Err(OpError::from(AppError::SessionInvalid));
+        }
+        presented_ids.push(bearer);
+    }
+
+    if presented_ids.is_empty() {
         // Unauthenticated logout: return 204 without revoking credentials or clearing
         // cookies. Emitting Set-Cookie here would enable cross-site cookie deletion attacks.
         return Ok(HttpReply::empty(StatusCode::NO_CONTENT));
-    };
+    }
 
     // The service owns the single revocation primitive; the handler must not
-    // revoke a second time through the optional session service.
-    state.service.logout(raw_id).await?;
+    // revoke a second time through the optional session service. Attempt
+    // every presented session, then surface the first store error.
+    let mut first_error: Option<AppError> = None;
+    for raw_id in &presented_ids {
+        if let Err(error) = state.service.logout(raw_id).await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(OpError::from(error));
+    }
 
     let mut reply = HttpReply::empty(StatusCode::NO_CONTENT);
     if !clears_cookies {
@@ -771,6 +889,72 @@ pub async fn verify_email(
         }
     };
     op_response(verify_email_op(&state, &ctx, req).await)
+}
+
+/// Neutral resend operation: applies the resend budgets, then reissues the verification link.
+///
+/// Anti-enumeration: the response is identical whether or not the address is registered.
+pub async fn resend_verification_op(
+    state: &AuthHandlerState,
+    ctx: &RequestContext,
+    req: ResendVerificationRequest,
+) -> Result<HttpReply, OpError> {
+    req.validate()?;
+
+    let ip = client_ip(&ctx.headers, ctx.peer, state.trust_proxy_hops());
+    let normalized_email = normalize_email(&req.email);
+
+    let limiter = state.limiter()?;
+    if let Err(rejection) = limiter
+        .check_verification_resend(&ip, &normalized_email)
+        .await
+    {
+        tracing::warn!(
+            event = "rate_limit_exceeded",
+            ip = %ip,
+            key_prefix = "verification_resend",
+        );
+        return Err(rate_limit_error(rejection).into());
+    }
+
+    let user_agent = ctx
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+
+    tracing::info!(
+        target: "security_event",
+        event = "verification_resend_requested",
+        ip = %ip,
+        user_agent = %user_agent,
+    );
+
+    state.service.resend_verification(&req.email).await?;
+    Ok(HttpReply::json(
+        StatusCode::OK,
+        &MessageResponse::new(
+            "if an account with that email exists, a verification link has been sent",
+        ),
+    )?)
+}
+
+/// POST /auth/verify/resend
+///
+/// Reissues the email verification link for the given address.
+#[cfg(feature = "axum")]
+pub async fn resend_verification(
+    State(state): State<AuthHandlerState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    body: Result<Json<ResendVerificationRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_rejection_response(e),
+    };
+    let ctx = RequestContext::new(headers, peer.0);
+    op_response(resend_verification_op(&state, &ctx, req).await)
 }
 
 /// POST /auth/password/reset-request
@@ -887,6 +1071,8 @@ fn create_test_state_with_pool(pool: PgPool) -> AuthHandlerState {
         argon2_p_cost: 1,
         password_min_len: 8,
         password_max_len: 128,
+        // No sender in this fixture: handler tests assert HTTP shapes, not mail.
+        require_email_verification: false,
         ..Default::default()
     });
     // Blocking mode is worker-free. A detached dispatcher would spawn the production
@@ -919,6 +1105,7 @@ fn create_test_state_with_pool(pool: PgPool) -> AuthHandlerState {
         )),
         config: None,
         totp_service,
+        totp_routes_mounted: false,
     }
 }
 
@@ -1734,16 +1921,61 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn resend_verification_route_is_mounted_on_both_routers() {
+        use tower::ServiceExt;
+
+        let mut config = Config::default();
+        config.auth.require_email_verification = false;
+        config.totp.encryption_key = Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES));
+        let config = Arc::new(config);
+
+        let state = create_test_state();
+        let bare = routes(state.service.clone(), Arc::clone(&config)).expect("bare routes");
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        let app_state = AppState::with_configs_and_dispatcher(
+            pool,
+            config.as_ref().clone(),
+            Some(Arc::new(EmailDispatcher::new_blocking(
+                None,
+                std::time::Duration::from_secs(10),
+            ))),
+        )
+        .expect("valid test AppState");
+        let hardened = routes_with_app_state(app_state).expect("hardened routes");
+
+        for (mount, router) in [("bare", bare), ("hardened", hardened)] {
+            let req = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/verify/resend")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{mount} mount must serve POST /verify/resend"
+            );
+            assert_eq!(
+                resp.headers().get(header::ALLOW).unwrap(),
+                "POST",
+                "{mount} mount"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn logout_unsupported_methods_return_405() {
         use tower::ServiceExt;
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").unwrap();
-        let config = Config {
+        let mut config = Config {
             totp: crate::config::TotpConfig {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()
             },
             ..Config::default()
         };
+        config.auth.require_email_verification = false;
         let app_state = AppState::with_configs_and_dispatcher(
             pool,
             config,
@@ -1902,6 +2134,64 @@ mod tests {
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn verification_resend_validation_runs_before_rate_limiter() {
+        let mut state = create_test_state();
+        let limiter = Arc::new(
+            RateLimiter::with_config(
+                crate::config::RateLimitConfig {
+                    enabled: true,
+                    max_attempts: 1,
+                    window_secs: 60,
+                    login_cooldown_secs: 300,
+                },
+                Arc::new(crate::db::InMemorySharedStateStore::new()),
+            )
+            .expect("valid rate limit config"),
+        );
+        state.rate_limiter = Some(limiter);
+
+        for invalid in ["invalid-email", "missing@", "@missing.com", "  "] {
+            let resp = resend_verification(
+                State(state.clone()),
+                HeaderMap::new(),
+                PeerAddr(None),
+                Ok(Json(ResendVerificationRequest {
+                    email: invalid.to_string(),
+                })),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid email {invalid:?} must be rejected as validation"
+            );
+        }
+
+        // Invalid attempts must not spend the single budget slot: a valid attempt
+        // is admitted (non-429), and the next identical attempt is limited.
+        let valid = ResendVerificationRequest {
+            email: "valid@example.com".to_string(),
+        };
+        let admitted = resend_verification(
+            State(state.clone()),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid.clone())),
+        )
+        .await;
+        assert_ne!(admitted.status(), StatusCode::TOO_MANY_REQUESTS);
+        let limited = resend_verification(
+            State(state),
+            HeaderMap::new(),
+            PeerAddr(None),
+            Ok(Json(valid)),
+        )
+        .await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
     /// Returns a real pool on the shared test schema, or skips loudly outside CI.
     #[cfg(feature = "postgres")]
     async fn db_test_pool() -> Option<PgPool> {
@@ -1930,10 +2220,171 @@ mod tests {
         )
     }
 
+    /// Inserts a verified user whose hash matches `config`'s Argon2 parameters.
+    #[cfg(feature = "postgres")]
+    async fn seed_verified_user(pool: &PgPool, config: &AppConfig) -> (Uuid, String, String) {
+        use sqlx::Row;
+
+        let email = format!("login_{}@example.com", Uuid::new_v4());
+        let password = format!("Secure-{}!Aa1", Uuid::new_v4());
+        let hash = crate::crypto::argon2::hash_password(&password, config).unwrap();
+        let row = sqlx::query(
+            "INSERT INTO users (email, password_hash, email_verified) VALUES ($1, $2, true) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&hash)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (row.get("id"), email, password)
+    }
+
+    #[cfg(feature = "postgres")]
+    fn login_context() -> RequestContext {
+        RequestContext::new(HeaderMap::new(), None)
+    }
+
+    /// The bare mount used to answer a correct password with 200 and no credential.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_login_mount_delivers_a_session_cookie() {
+        use tower::ServiceExt;
+
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool.clone());
+        let (_user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+
+        let config = Config {
+            totp: crate::config::TotpConfig {
+                encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
+                ..crate::config::TotpConfig::default()
+            },
+            rate_limit: crate::config::RateLimitConfig {
+                enabled: false,
+                ..crate::config::RateLimitConfig::default()
+            },
+            ..Config::default()
+        };
+        let cookie_name = config.session.cookie_name.clone();
+        let app = routes(state.service.clone(), Arc::new(config)).expect("bare routes");
+
+        let resp = app
+            .oneshot(post_json(
+                "/login",
+                &unique_peer_ip(),
+                serde_json::json!({ "email": email, "password": password }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            set_cookies
+                .iter()
+                .any(|cookie| cookie.starts_with(&format!("{cookie_name}="))),
+            "a 200 login must deliver its session cookie: {set_cookies:?}"
+        );
+    }
+
+    /// Direct callers of `login_op` get the same guarantee: a login that cannot
+    /// route a credential is an error, never a 200.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_op_never_succeeds_without_a_session_service() {
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        let (_user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+        state.session_service = None;
+
+        let result = login_op(&state, &login_context(), LoginRequest { email, password }).await;
+
+        assert!(
+            result.is_err(),
+            "a login that cannot issue a credential must not report success"
+        );
+    }
+
+    /// Cookie mode without cookie config used to return 200 with no Set-Cookie
+    /// (and a live session row nobody could use).
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_op_cookie_mode_requires_config_and_mints_nothing() {
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        let (user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+        state.session_service = Some(Arc::new(SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        )));
+        state.config = None;
+
+        let result = login_op(&state, &login_context(), LoginRequest { email, password }).await;
+
+        assert!(result.is_err(), "cookie mode without config must fail");
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions, 0,
+            "no session may be minted without a deliverable"
+        );
+    }
+
+    /// Bearer mode delivers the token in the body, so it needs no cookie config.
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn login_op_bearer_mode_returns_the_token_without_config() {
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        let (_user_id, email, password) = seed_verified_user(&pool, &state.service.config).await;
+        state.session_service = Some(Arc::new(SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        )));
+        state.config = None;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-auth-type", "bearer".parse().unwrap());
+        let ctx = RequestContext::new(headers, None);
+
+        let reply = login_op(&state, &ctx, LoginRequest { email, password })
+            .await
+            .expect("bearer login delivers its token");
+
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(
+            body["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty()),
+            "bearer login must return the token in the body: {body}"
+        );
+    }
+
     /// A rate-limit config with one trusted proxy hop so each test can isolate its IP key.
     #[cfg(feature = "postgres")]
     fn limited_config(max_attempts: u32) -> Config {
         Config {
+            auth: crate::config::AppConfig {
+                // Fixtures built from this config carry no email sender.
+                require_email_verification: false,
+                ..Default::default()
+            },
             totp: crate::config::TotpConfig {
                 encryption_key: Some("00".repeat(crate::config::TOTP_ENCRYPTION_KEY_BYTES)),
                 ..crate::config::TotpConfig::default()
@@ -2182,6 +2633,18 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "postgres")]
+    async fn bare_verification_resend_is_rate_limited() {
+        assert_bare_route_is_rate_limited(
+            "/verify/resend",
+            serde_json::json!({
+                "email": format!("bare_resend_{}@example.com", uuid::Uuid::new_v4()),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
     async fn bare_password_reset_request_is_rate_limited() {
         assert_bare_route_is_rate_limited(
             "/password/reset-request",
@@ -2308,6 +2771,413 @@ mod tests {
             remaining, 0,
             "bare-router logout must delete the session row"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_rejects_ambiguous_session_cookie() {
+        let state = create_test_state();
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(header::COOKIE, "sid=two".parse().unwrap());
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("an ambiguous session cookie must not be treated as absent");
+        assert!(matches!(error.error, AppError::SessionInvalid));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_with_ambiguous_cookie_and_bearer_attempts_revocation() {
+        // Unreachable store: reaching revocation must surface a store error,
+        // never the cookie rejection that would skip it.
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(header::COOKIE, "sid=two".parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-token"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("an unreachable store must surface as an error");
+        assert!(
+            !matches!(error.error, AppError::SessionInvalid),
+            "the bearer must reach revocation even when the cookie is ambiguous"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_rejects_over_cap_presented_session_values_before_store_work() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let cookies = (0..MAX_LOGOUT_SESSION_VALUES)
+            .map(|i| format!("sid=session-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookies.parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer extra-bearer"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("over-cap logout must be rejected");
+        assert!(
+            matches!(error.error, AppError::SessionInvalid),
+            "over-cap request must fail before touching the unreachable store"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_rejects_over_cap_cookie_values_with_matching_bearer_before_store_work() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let cookies = (0..=MAX_LOGOUT_SESSION_VALUES)
+            .map(|i| format!("sid=session-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookies.parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer session-0"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("over-cap cookie values must be rejected even with a matching bearer");
+        assert!(
+            matches!(error.error, AppError::SessionInvalid),
+            "collector cap must fail before touching the unreachable store"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn logout_op_accepts_cap_presented_session_values() {
+        let state =
+            create_test_state_with_url(Some("postgres://postgres:postgres@127.0.0.1:1/postgres"));
+        let cookies = (0..MAX_LOGOUT_SESSION_VALUES - 1)
+            .map(|i| format!("sid=session-{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookies.parse().unwrap());
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-token"),
+        );
+        let ctx = RequestContext::new(headers, None);
+
+        let error = logout_op(&state, &ctx, None)
+            .await
+            .expect_err("unreachable store must surface as an error");
+        assert!(
+            !matches!(error.error, AppError::SessionInvalid),
+            "a request at the cap must reach revocation"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_rejects_ambiguous_session_cookie_without_revoking() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let state = create_test_state_with_pool(pool.clone());
+        let email = format!("ambiguous_logout_{}@example.com", uuid::Uuid::new_v4());
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let token_hash = SessionService::hash_raw_id(&raw_id);
+
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={raw_id}; sid=conflicting"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "an ambiguous session cookie must never claim a successful logout"
+        );
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(
+            remaining, 1,
+            "no value can be safely chosen for revocation, so the session must survive"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_with_ambiguous_cookie_revokes_all_presented_sessions() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        state.config = Some(Arc::new(Config::default()));
+        let email = format!(
+            "ambiguous_bearer_logout_{}@example.com",
+            uuid::Uuid::new_v4()
+        );
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        // Three real sessions with distinct raw ids, so no presented
+        // session can coincidentally stand in for another.
+        let (_cookie_session, cookie_raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("cookie session");
+        let (_cookie_session_2, cookie_raw_id_2) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("second cookie session");
+        let (_bearer_session, bearer_raw_id) = sessions
+            .create_session(user_id, "bearer", None, None)
+            .await
+            .expect("bearer session");
+        let cookie_token_hash = SessionService::hash_raw_id(&cookie_raw_id);
+        let cookie_token_hash_2 = SessionService::hash_raw_id(&cookie_raw_id_2);
+        let bearer_token_hash = SessionService::hash_raw_id(&bearer_raw_id);
+
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(
+                header::COOKIE,
+                format!("sid={cookie_raw_id}; sid={cookie_raw_id_2}"),
+            )
+            .header(header::AUTHORIZATION, format!("Bearer {bearer_raw_id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "an identifiable bearer must not be suppressed by an ambiguous cookie"
+        );
+        assert!(
+            resp.headers().contains_key(header::SET_COOKIE),
+            "a logout that revokes an identified session must clear cookies"
+        );
+
+        let bearer_remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(&bearer_token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("count bearer sessions");
+        assert_eq!(
+            bearer_remaining, 0,
+            "the bearer session is identifiable and must be revoked"
+        );
+        for token_hash in [&cookie_token_hash, &cookie_token_hash_2] {
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                    .bind(token_hash.as_str())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count cookie sessions");
+            assert_eq!(
+                remaining, 0,
+                "every presented cookie session must be revoked"
+            );
+        }
+
+        // Same presentation split across separate Cookie header fields.
+        let (_cookie_session_3, cookie_raw_id_3) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("third cookie session");
+        let (_cookie_session_4, cookie_raw_id_4) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("fourth cookie session");
+        let (_bearer_session_2, bearer_raw_id_2) = sessions
+            .create_session(user_id, "bearer", None, None)
+            .await
+            .expect("second bearer session");
+        let presented_hashes = [
+            SessionService::hash_raw_id(&cookie_raw_id_3),
+            SessionService::hash_raw_id(&cookie_raw_id_4),
+            SessionService::hash_raw_id(&bearer_raw_id_2),
+        ];
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={cookie_raw_id_3}"))
+            .header(header::COOKIE, format!("sid={cookie_raw_id_4}"))
+            .header(header::AUTHORIZATION, format!("Bearer {bearer_raw_id_2}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(resp.headers().contains_key(header::SET_COOKIE));
+
+        for token_hash in &presented_hashes {
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                    .bind(token_hash.as_str())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count presented sessions");
+            assert_eq!(remaining, 0, "every presented session must be revoked");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn bare_router_logout_with_unique_cookie_and_bearer_revokes_presented() {
+        use tower::ServiceExt;
+        let _guard = crate::db::DB_TEST_LOCK.lock().await;
+        let Some(pool) = db_test_pool().await else {
+            return;
+        };
+        let mut state = create_test_state_with_pool(pool.clone());
+        state.config = Some(Arc::new(Config::default()));
+        let email = format!("unique_bearer_logout_{}@example.com", uuid::Uuid::new_v4());
+        state
+            .service
+            .signup(
+                &email,
+                &format!("ValidPass_{}!", uuid::Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("signup");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let sessions = SessionService::new(
+            Arc::clone(state.service.store()),
+            Arc::new(Config::default()),
+        );
+        let app = routes(state.service, test_config_with_totp_key()).expect("bare routes");
+
+        // Distinct cookie and bearer sessions are both revoked.
+        let (_cookie_session, cookie_raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("cookie session");
+        let (_bearer_session, bearer_raw_id) = sessions
+            .create_session(user_id, "bearer", None, None)
+            .await
+            .expect("bearer session");
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={cookie_raw_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {bearer_raw_id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        for raw_id in [&cookie_raw_id, &bearer_raw_id] {
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                    .bind(SessionService::hash_raw_id(raw_id))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count sessions");
+            assert_eq!(remaining, 0, "every presented session must be revoked");
+        }
+
+        // The same session presented in both forms is revoked.
+        let (_session, raw_id) = sessions
+            .create_session(user_id, "cookie", None, None)
+            .await
+            .expect("session");
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, format!("sid={raw_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {raw_id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+                .bind(SessionService::hash_raw_id(&raw_id))
+                .fetch_one(&pool)
+                .await
+                .expect("count sessions");
+        assert_eq!(remaining, 0, "the presented session must be revoked");
+
+        // Dead presented values still answer 204.
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/logout")
+            .header(header::COOKIE, "sid=dead-cookie-value")
+            .header(header::AUTHORIZATION, "Bearer dead-bearer-value")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
     /// A state built for handler tests must not run the production outbox worker: that worker

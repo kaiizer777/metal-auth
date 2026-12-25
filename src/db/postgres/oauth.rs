@@ -56,7 +56,7 @@ pub async fn link_account<'e, E>(
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let normalized_email = email.trim().to_lowercase();
+    let normalized_email = crate::auth::service::normalize_email(email);
     sqlx::query_as::<Postgres, OAuthAccount>(
         r#"
         INSERT INTO oauth_accounts (user_id, provider_id, provider_user_id, email)

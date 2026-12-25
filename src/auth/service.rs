@@ -361,13 +361,17 @@ impl AuthServiceImpl {
                 .delete_user_password_reset_tokens(dummy_user_id)
                 .await?;
 
-            tx.outbox()
-                .insert_outbox(
-                    normalized_email,
-                    crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
-                    payload_json,
-                )
-                .await?;
+            // Without rollback support the outbox row would persist and could
+            // send unsolicited reset mail to an unregistered address.
+            if tx.is_transactional() {
+                tx.outbox()
+                    .insert_outbox(
+                        normalized_email,
+                        crate::db::models::EMAIL_TYPE_PASSWORD_RESET,
+                        payload_json,
+                    )
+                    .await?;
+            }
 
             tx.rollback().await?;
             self.dummy_reset_completed_count
@@ -3152,7 +3156,7 @@ mod tests {
                 _user_id: Uuid,
             ) -> Result<Option<String>, AppError> {
                 self.flags.lock_called.store(true, Ordering::SeqCst);
-                Err(AppError::Internal)
+                Ok(None)
             }
             async fn get_email_verified_locked(
                 &self,
@@ -3202,7 +3206,7 @@ mod tests {
                 _user_id: Uuid,
             ) -> Result<u64, AppError> {
                 self.flags.delete_called.store(true, Ordering::SeqCst);
-                Err(AppError::Internal)
+                Ok(0)
             }
             async fn delete_verification_tokens_for_user(
                 &self,
@@ -3431,5 +3435,16 @@ mod tests {
         assert!(!flags.create_called.load(Ordering::SeqCst));
         assert!(!flags.outbox_called.load(Ordering::SeqCst));
         assert!(dispatcher.inline_delivery_error().is_none());
+
+        flags.rolled_back.store(false, Ordering::SeqCst);
+        flags.outbox_called.store(false, Ordering::SeqCst);
+        let unregistered_email = format!("nontx_missing_{}@example.com", Uuid::new_v4());
+        let res = service.request_password_reset(&unregistered_email).await;
+        assert!(
+            res.is_ok(),
+            "non-transactional unregistered reset must succeed"
+        );
+        assert!(flags.rolled_back.load(Ordering::SeqCst));
+        assert!(!flags.outbox_called.load(Ordering::SeqCst));
     }
 }

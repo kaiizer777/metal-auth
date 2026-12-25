@@ -184,6 +184,77 @@ async fn test_journey_password_reset_full_lifecycle() {
 }
 
 #[tokio::test]
+async fn test_journey_password_reset_unblocks_an_unverified_account() {
+    let _guard = DB_LOCK.lock().await;
+    let Some(app) = setup_test_app().await else {
+        return;
+    };
+
+    let email = dynamic_email();
+    let old_password = dynamic_password();
+    let new_password = format!("New_{}", dynamic_password());
+
+    // 1. Register but never verify: login is refused.
+    let signup_res = app
+        .post_json_with_ip(
+            ENDPOINT_SIGNUP,
+            json!({ "email": email, "password": old_password }),
+            &dynamic_ip(),
+        )
+        .await;
+    assert_eq!(signup_res.status(), StatusCode::OK);
+    let user_id = app.email_sender.verification_calls()[0].user_id;
+
+    let refused = app
+        .post_json_with_ip(
+            ENDPOINT_LOGIN,
+            json!({ "email": email, "password": old_password }),
+            &dynamic_ip(),
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Reset the password: the reset link proves mailbox possession.
+    let reset_req = app
+        .post_json_with_ip(
+            ENDPOINT_FORGOT_PASSWORD,
+            json!({ "email": email }),
+            &dynamic_ip(),
+        )
+        .await;
+    assert_eq!(reset_req.status(), StatusCode::OK);
+    let reset_token = app
+        .email_sender
+        .reset_token_for(&email)
+        .expect("reset link dispatched");
+
+    let reset_res = app
+        .post_json_with_ip(
+            ENDPOINT_RESET_PASSWORD,
+            json!({ "token": reset_token, "new_password": new_password }),
+            &dynamic_ip(),
+        )
+        .await;
+    assert_eq!(reset_res.status(), StatusCode::OK);
+
+    // 3. The account is verified in the DB and login now succeeds.
+    assert!(
+        is_email_verified(app.pool(), user_id)
+            .await
+            .expect("fetch verification status"),
+        "reset must mark the email verified"
+    );
+    let login_res = app
+        .post_json_with_ip(
+            ENDPOINT_LOGIN,
+            json!({ "email": email, "password": new_password }),
+            &dynamic_ip(),
+        )
+        .await;
+    assert_eq!(login_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn test_journey_password_reset_invalid_or_expired_token() {
     let _guard = DB_LOCK.lock().await;
     let Some(app) = setup_test_app().await else {

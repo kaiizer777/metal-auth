@@ -57,7 +57,7 @@ pub async fn link_account<'e, E>(
 where
     E: Executor<'e, Database = MySql>,
 {
-    let normalized = email.trim().to_lowercase();
+    let normalized = crate::auth::service::normalize_email(email);
     let id = Uuid::new_v4();
     let now = Utc::now();
 

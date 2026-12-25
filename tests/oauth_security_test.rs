@@ -1583,7 +1583,7 @@ async fn initiate_and_callback(app: &TestApp, provider: &str, code: &str) -> Tes
 }
 
 #[tokio::test]
-async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejected_unverified() {
+async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_provisioned_unverified() {
     let _guard = DB_LOCK.lock().await;
     let server = MockServer::start().await;
 
@@ -1832,23 +1832,69 @@ async fn test_microsoft_discord_x_callbacks_provision_and_login_facebook_rejecte
         assert_eq!(linked, 1, "provider={provider}");
     }
 
+    // Facebook: identity trusted, email never verified. First login
+    // provisions an unverified local user with the unusable password hash.
     let resp = initiate_and_callback(&app, "facebook", "auth_code").await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(resp.error_code(), Some(ErrorCode::OAuthEmailUnverified));
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "facebook first login: {}",
+        resp.body_str
+    );
+    let fb_uid: Uuid = resp.json()["user_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .expect("uuid user_id");
+    let (fb_verified, pw_hash): (bool, String) =
+        sqlx::query_as("SELECT email_verified, password_hash FROM users WHERE id = $1")
+            .bind(fb_uid)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    assert!(
+        !fb_verified,
+        "facebook-provisioned user must start unverified"
+    );
+    assert_eq!(pw_hash, "$unusable$oauth$");
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1 AND provider_id = 'facebook' AND email = $2",
+    )
+    .bind(fb_uid)
+    .bind(&fb_email)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(linked, 1);
+
+    // Second login resolves by identity to the same user, singular rows.
+    let resp2 = initiate_and_callback(&app, "facebook", "auth_code").await;
+    assert_eq!(
+        resp2.status(),
+        StatusCode::OK,
+        "facebook relogin: {}",
+        resp2.body_str
+    );
+    let fb_uid2: Uuid = resp2.json()["user_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .expect("uuid user_id");
+    assert_eq!(fb_uid2, fb_uid);
 
     let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
         .bind(&fb_email)
         .fetch_one(app.pool())
         .await
         .unwrap();
-    assert_eq!(user_count, 0);
+    assert_eq!(user_count, 1);
     let linked_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE email = $1")
             .bind(&fb_email)
             .fetch_one(app.pool())
             .await
             .unwrap();
-    assert_eq!(linked_count, 0);
+    assert_eq!(linked_count, 1);
 }
 
 #[tokio::test]

@@ -296,8 +296,9 @@ impl OAuthProvider for FacebookProvider {
         }
 
         let email = profile.email.filter(|e| !e.trim().is_empty());
-        // Graph /me publishes no email-verification assertion, so a present
-        // email is never treated as verified.
+        // Graph /me publishes no email-verification assertion, so the flag
+        // stays false: the service trusts the Facebook identity proven by
+        // token exchange, never this email.
         let email_verified = false;
         let name = profile.name.filter(|n| !n.trim().is_empty());
         let avatar_url = profile

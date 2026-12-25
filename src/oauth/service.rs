@@ -128,6 +128,20 @@ struct LinkResult {
     is_created: bool,
 }
 
+/// Facebook publishes no email-verification assertion: its identity is
+/// trusted, its email never is.
+const FACEBOOK_PROVIDER_ID: &str = "facebook";
+
+fn is_facebook(provider_id: &str) -> bool {
+    provider_id == FACEBOOK_PROVIDER_ID
+}
+
+/// Providers that publish no `email_verified` assertion, so an identity linked
+/// from their profile rests on an unverified email claim.
+pub(crate) fn is_untrusted_email_provider(provider_id: &str) -> bool {
+    is_facebook(provider_id)
+}
+
 /// Service managing OAuth identity delegation, account linking, and pre-hijacking defense.
 #[derive(Clone)]
 pub struct OAuthService {
@@ -454,7 +468,10 @@ impl OAuthService {
 
     /// PRE-HIJACKING GUARD 1 (OWASP ASVS 5.0 L1): the provider must have
     /// verified the email before any database read, and the normalized address
-    /// must be non-empty.
+    /// must be non-empty. Facebook is the exception: it publishes no
+    /// `email_verified` assertion, so only that assertion is waived for
+    /// Facebook; a missing or blank email is still rejected, and no email-based
+    /// trust step may follow.
     fn verified_email_gate(
         &self,
         ctx: &CallbackContext<'_>,
@@ -471,7 +488,7 @@ impl OAuthService {
             return Err(AppError::OAuthEmailRequired);
         }
 
-        if !user_info.email_verified {
+        if !user_info.email_verified && !is_facebook(ctx.provider_id) {
             self.log_callback_failure(ctx.provider_id, "email_unverified");
             return Err(AppError::OAuthEmailUnverified);
         }
@@ -676,6 +693,51 @@ impl OAuthService {
                         return Err(error);
                     }
                 };
+
+                // Mailbox proof on a previously unverified account unlinks
+                // untrusted-provider identities under this same user fence.
+                // Re-check after taking the fence so an in-flight login that
+                // read the link before that commit cannot mint a session or
+                // challenge after the identity was unlinked or re-owned by
+                // another account.
+                if is_facebook(ctx.provider_id) {
+                    match transaction
+                        .users()
+                        .get_email_verified_locked(gate_user_id)
+                        .await
+                    {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let _ = transaction.rollback().await;
+                            return Err(AppError::SessionInvalid);
+                        }
+                        Err(error) => {
+                            let _ = transaction.rollback().await;
+                            return Err(error);
+                        }
+                    }
+                    let still_linked = match transaction
+                        .oauth()
+                        .get_account(ctx.provider_id, &user_info.provider_user_id)
+                        .await
+                    {
+                        Ok(Some(account)) => account.user_id == gate_user_id,
+                        Ok(None) => false,
+                        Err(error) => {
+                            let _ = transaction.rollback().await;
+                            return Err(error);
+                        }
+                    };
+                    if !still_linked {
+                        tracing::info!(
+                            event = "oauth_callback_failure",
+                            provider = ctx.provider_id,
+                            reason = "login_identity_unlinked",
+                        );
+                        let _ = transaction.rollback().await;
+                        return Err(AppError::OAuthStateInvalid);
+                    }
+                }
 
                 if enabled {
                     let _ = transaction.rollback().await;
@@ -910,13 +972,15 @@ impl OAuthService {
         }
 
         // Case B: a local account with the normalized email already exists.
+        // Facebook never attaches here; `attach_link` rejects the collision.
         if let Some(user) = self.store.users().get_user_by_email(&email).await? {
             return self
                 .attach_link(user, provider_id, &email, provider_user_id)
                 .await;
         }
 
-        // Case C: provision a verified user and its first link atomically.
+        // Case C: provision a new user and its first link atomically. The
+        // user is marked verified unless the provider is Facebook.
         self.provision_user_with_link(provider_id, &email, provider_user_id)
             .await
     }
@@ -929,6 +993,26 @@ impl OAuthService {
         email: &str,
         provider_user_id: &str,
     ) -> Result<LinkResult, AppError> {
+        // Facebook's email is never trusted, so an email collision alone
+        // never attaches its identity — to a verified or unverified account.
+        // If the exact provider identity is already linked (concurrent
+        // same-identity login race), converge on that existing winner.
+        if is_facebook(provider_id) {
+            return match self.relink_winner(provider_id, provider_user_id).await {
+                Ok(winner) => Ok(winner),
+                Err(AppError::NotFound) => {
+                    tracing::warn!(
+                        event = "oauth_facebook_email_collision_rejected",
+                        email = %email,
+                        provider = provider_id,
+                        "rejected linking Facebook identity by email collision"
+                    );
+                    Err(AppError::OAuthAccountLinkConflict)
+                }
+                Err(e) => Err(e),
+            };
+        }
+
         // PRE-HIJACKING COLLISION GUARD 2 (OWASP ASVS 5.0 L1):
         // Never link a federated identity onto an unverified local account.
         if !user.email_verified {
@@ -1012,7 +1096,8 @@ impl OAuthService {
         })
     }
 
-    /// Provisions a verified OAuth user and its first identity in one transaction.
+    /// Provisions a new OAuth user and its first identity in one transaction,
+    /// marking the local user verified unless the provider's email is untrusted.
     async fn provision_user_with_link(
         &self,
         provider_id: &str,
@@ -1039,11 +1124,13 @@ impl OAuthService {
             }
         };
 
-        if let Err(e) = tx.users().set_email_verified(user.id, true).await {
-            let _ = tx.rollback().await;
-            return Err(e);
+        if !is_facebook(provider_id) {
+            if let Err(e) = tx.users().set_email_verified(user.id, true).await {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+            user.email_verified = true;
         }
-        user.email_verified = true;
 
         let account = match tx
             .oauth()
@@ -1104,7 +1191,7 @@ impl OAuthService {
             return Err(AppError::OAuthEmailRequired);
         }
 
-        if !user_info.email_verified {
+        if !user_info.email_verified && !is_facebook(provider_id) {
             return Err(AppError::OAuthEmailUnverified);
         }
 
@@ -1694,6 +1781,134 @@ mod tests {
             .link_identity_to_user(Uuid::new_v4(), "google", &info)
             .await;
         assert!(matches!(res, Err(AppError::OAuthEmailUnverified)));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn test_facebook_provision_race_rejects_collision() {
+        let Some(ctx) = setup_oauth_db_context().await else {
+            return;
+        };
+        let email = format!("fb-raced-{}@example.com", Uuid::new_v4().simple());
+        let provider_user_id = format!("fb-raced-{}", Uuid::new_v4().simple());
+        let victim_hash = "argon2id$victim-known-hash";
+        let victim_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, email_verified) \
+             VALUES ($1, $2, TRUE) RETURNING id",
+        )
+        .bind(&email)
+        .bind(victim_hash)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("seed verified local user");
+
+        let svc = oauth_service_over_pool(
+            &ctx.pool,
+            Arc::clone(&ctx.config),
+            UserInfo {
+                provider_id: "facebook".to_string(),
+                provider_user_id: provider_user_id.clone(),
+                email: Some(email.clone()),
+                email_verified: false,
+                name: None,
+                avatar_url: None,
+            },
+        );
+
+        // The account exists before provisioning creates it, so the insert
+        // loses the race and converges through the raced-user collision reject.
+        let res = svc
+            .provision_user_with_link("facebook", &email, &provider_user_id)
+            .await;
+        match res {
+            Err(AppError::OAuthAccountLinkConflict) => {}
+            Err(e) => panic!("raced facebook collision must conflict, got {e:?}"),
+            Ok(_) => panic!("raced facebook collision must reject, got Ok"),
+        }
+
+        let victim: (String, bool, String) =
+            sqlx::query_as("SELECT email, email_verified, password_hash FROM users WHERE id = $1")
+                .bind(victim_id)
+                .fetch_one(&ctx.pool)
+                .await
+                .expect("read victim row");
+        assert_eq!(victim, (email.clone(), true, victim_hash.to_string()));
+
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM users WHERE email = $1), \
+                    (SELECT COUNT(*) FROM oauth_accounts \
+                     WHERE provider_user_id = $2), \
+                    (SELECT COUNT(*) FROM sessions WHERE user_id = $3)",
+        )
+        .bind(&email)
+        .bind(&provider_user_id)
+        .bind(victim_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count rows");
+        assert_eq!(counts, (1, 0, 0));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres")]
+    async fn test_facebook_provision_race_converges_on_same_identity_link() {
+        let Some(ctx) = setup_oauth_db_context().await else {
+            return;
+        };
+        let email = format!("fb-same-{}@example.com", Uuid::new_v4().simple());
+        let provider_user_id = format!("fb-same-{}", Uuid::new_v4().simple());
+        let svc = oauth_service_over_pool(
+            &ctx.pool,
+            Arc::clone(&ctx.config),
+            UserInfo {
+                provider_id: "facebook".to_string(),
+                provider_user_id: provider_user_id.clone(),
+                email: Some(email.clone()),
+                email_verified: false,
+                name: None,
+                avatar_url: None,
+            },
+        );
+
+        let winner = svc
+            .provision_user_with_link("facebook", &email, &provider_user_id)
+            .await
+            .expect("initial facebook provisioning");
+        assert!(winner.is_created);
+
+        // Simulates the loser of two same-identity first logins reaching the
+        // raced-user convergence: the winner already linked this identity.
+        let raced = svc
+            .provision_user_with_link("facebook", &email, &provider_user_id)
+            .await;
+        match raced {
+            Ok(link) => {
+                assert_eq!(link.user.id, winner.user.id);
+                assert_eq!(link.account.user_id, winner.user.id);
+                assert!(!link.is_created);
+            }
+            Err(e) => panic!("same-identity race must converge on the winner, got {e:?}"),
+        }
+
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM users WHERE email = $1), \
+                    (SELECT COUNT(*) FROM oauth_accounts \
+                     WHERE provider_id = 'facebook' AND provider_user_id = $2), \
+                    (SELECT COUNT(*) FROM sessions WHERE user_id = $3)",
+        )
+        .bind(&email)
+        .bind(&provider_user_id)
+        .bind(winner.user.id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count rows");
+        assert_eq!(counts, (1, 1, 0));
+        let verified: bool = sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
+            .bind(winner.user.id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("read verification state");
+        assert!(!verified, "Facebook provisioning must not verify the email");
     }
 
     #[tokio::test]

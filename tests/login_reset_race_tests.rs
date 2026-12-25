@@ -69,7 +69,11 @@ async fn setup_live_db() -> Option<(axum::Router, sqlx::PgPool, AppState)> {
             encryption_key: Some("00".repeat(32)),
             ..metal_auth::TotpConfig::default()
         },
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture; the race under test is credential/session.
+            require_email_verification: false,
+            ..Default::default()
+        },
         trust_proxy_hops: 0,
     };
     let state = AppState::new(pool.clone(), cfg).expect("failed to create app state");

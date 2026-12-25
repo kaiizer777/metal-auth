@@ -31,7 +31,7 @@ use uuid::Uuid;
 // Serializes the two helpers that prune the whole shared-state table.
 static SHARED_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
+async fn assert_users_lifecycle(store: &dyn DatabaseStore, expect_transaction_not_supported: bool) {
     let email = format!("store_user_{}@example.com", Uuid::new_v4());
     let password_hash = "$argon2id$v=19$m=19456,t=2,p=1$fake_hash_value";
 
@@ -90,26 +90,78 @@ async fn assert_users_lifecycle(store: &dyn DatabaseStore) {
         .expect("user exists");
     assert_eq!(updated.password_hash, new_hash);
 
-    // 5. Delete user
-    let deleted = store
-        .users()
-        .delete_user(user.id)
+    // 5. Delete user. Standalone Mongo without the explicit opt-in rejects
+    // the cascade; the guard must leave the user intact. A child row is seeded
+    // first so a regression that deletes children before hitting the guard is
+    // visible in both arms.
+    let session_token_hash = hex::encode(sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
+    store
+        .sessions()
+        .create_session(
+            user.id,
+            &session_token_hash,
+            "cookie",
+            None,
+            Utc::now() + chrono::Duration::hours(1),
+        )
         .await
-        .expect("delete user");
-    assert!(deleted);
-    let after_delete = store
-        .users()
-        .get_user_by_id(user.id)
-        .await
-        .expect("fetch deleted user");
-    assert!(after_delete.is_none());
+        .expect("create session for cascade guard");
+    match store.users().delete_user(user.id).await {
+        Ok(deleted) => {
+            assert!(
+                !expect_transaction_not_supported,
+                "backend ran the cascade but the caller expected a TransactionNotSupported rejection"
+            );
+            assert!(deleted);
+            let after_delete = store
+                .users()
+                .get_user_by_id(user.id)
+                .await
+                .expect("fetch deleted user");
+            assert!(after_delete.is_none());
+            assert!(
+                store
+                    .sessions()
+                    .get_session_by_token_hash(&session_token_hash)
+                    .await
+                    .expect("fetch session after cascade")
+                    .is_none(),
+                "the cascade must remove the seeded child row"
+            );
 
-    let deleted_again = store
-        .users()
-        .delete_user(user.id)
-        .await
-        .expect("delete non-existent user");
-    assert!(!deleted_again);
+            let deleted_again = store
+                .users()
+                .delete_user(user.id)
+                .await
+                .expect("delete non-existent user");
+            assert!(!deleted_again);
+        }
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                expect_transaction_not_supported,
+                "backend rejected the cascade with TransactionNotSupported but the caller expected it to run"
+            );
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user.id)
+                    .await
+                    .expect("fetch user after rejected delete")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            assert!(
+                store
+                    .sessions()
+                    .get_session_by_token_hash(&session_token_hash)
+                    .await
+                    .expect("fetch session after rejected delete")
+                    .is_some(),
+                "the guard must leave child rows intact"
+            );
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 }
 
 async fn assert_sessions_lifecycle(store: &dyn DatabaseStore) {
@@ -378,10 +430,17 @@ async fn assert_outbox_lifecycle(store: &dyn DatabaseStore) {
         .expect("mark outbox sent");
 }
 
-async fn assert_transaction_commit_and_rollback(store: &dyn DatabaseStore) {
+async fn assert_transaction_commit_and_rollback(
+    store: &dyn DatabaseStore,
+    expect_transaction_not_supported: bool,
+) {
     let tx_res = store.begin().await;
     match tx_res {
         Ok(mut tx) => {
+            assert!(
+                !expect_transaction_not_supported,
+                "backend ran transactions but the caller expected a TransactionNotSupported rejection"
+            );
             // 1. Rollback test
             let email_aborted = format!("tx_abort_{}@example.com", Uuid::new_v4());
             tx.users()
@@ -461,13 +520,19 @@ async fn assert_transaction_commit_and_rollback(store: &dyn DatabaseStore) {
             let _ = store.users().delete_user(u.id).await;
         }
         Err(metal_auth::AppError::TransactionNotSupported) => {
-            // Standalone without replica set correctly fails closed
+            assert!(
+                expect_transaction_not_supported,
+                "backend rejected begin() with TransactionNotSupported but the caller expected transactions to run"
+            );
         }
         Err(e) => panic!("unexpected error beginning tx: {:?}", e),
     }
 }
 
-async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
+async fn assert_oauth_round_trip(
+    store: &dyn DatabaseStore,
+    expect_transaction_not_supported: bool,
+) {
     let email = format!("store_oauth_{}@example.com", Uuid::new_v4());
     let raw_oauth_email = format!("  MixedCase_{}@Example.COM  ", Uuid::new_v4());
     let expected_oauth_email = raw_oauth_email.trim().to_lowercase();
@@ -560,14 +625,35 @@ async fn assert_oauth_round_trip(store: &dyn DatabaseStore) {
         .expect("get after unlink");
     assert!(after_unlink.is_none());
 
-    // Cascade delete: 0 linked accounts
-    assert!(
-        store
-            .users()
-            .delete_user(zero_link_user.id)
-            .await
-            .expect("delete user with 0 linked accounts")
-    );
+    // Cascade delete: 0 linked accounts. Standalone Mongo without the explicit
+    // opt-in rejects the cascade; the guard must leave the user intact.
+    match store.users().delete_user(zero_link_user.id).await {
+        Ok(deleted) => {
+            assert!(
+                !expect_transaction_not_supported,
+                "backend ran the cascade but the caller expected a TransactionNotSupported rejection"
+            );
+            assert!(deleted);
+        }
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                expect_transaction_not_supported,
+                "backend rejected the cascade with TransactionNotSupported but the caller expected it to run"
+            );
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(zero_link_user.id)
+                    .await
+                    .expect("fetch user after rejected cascade")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            let _ = store.users().delete_user(other_user.id).await;
+            return;
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 
     // Cascade delete: N linked accounts
     let p_uid_1 = format!("uid1_{}", Uuid::new_v4());
@@ -1538,7 +1624,10 @@ async fn assert_shared_state_cross_instance(
     }
 }
 
-async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
+async fn assert_get_user_by_email_case_insensitive(
+    store: &dyn DatabaseStore,
+    expect_transaction_not_supported: bool,
+) {
     let email = format!("store_ci_{}@example.com", Uuid::new_v4());
     let user = store
         .users()
@@ -1571,6 +1660,10 @@ async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
     let tx_res = store.begin().await;
     match tx_res {
         Ok(mut tx) => {
+            assert!(
+                !expect_transaction_not_supported,
+                "backend ran transactions but the caller expected a TransactionNotSupported rejection"
+            );
             for variant in [&upper, &mixed, &format!("  {email}  ")] {
                 let in_tx = tx
                     .users()
@@ -1582,7 +1675,12 @@ async fn assert_get_user_by_email_case_insensitive(store: &dyn DatabaseStore) {
             }
             tx.rollback().await.expect("rollback tx");
         }
-        Err(metal_auth::AppError::TransactionNotSupported) => {}
+        Err(metal_auth::AppError::TransactionNotSupported) => {
+            assert!(
+                expect_transaction_not_supported,
+                "backend rejected begin() with TransactionNotSupported but the caller expected transactions to run"
+            );
+        }
         Err(e) => panic!("unexpected error beginning tx: {:?}", e),
     }
 
@@ -1661,7 +1759,7 @@ async fn test_store_backend_and_ping() {
 #[tokio::test]
 async fn test_store_users_lifecycle() {
     let app = setup_test_app().await.expect("test app initialization");
-    assert_users_lifecycle(app.state.store().as_ref()).await;
+    assert_users_lifecycle(app.state.store().as_ref(), false).await;
 }
 
 #[cfg(all(feature = "postgres", feature = "axum"))]
@@ -1696,10 +1794,13 @@ async fn test_store_outbox_lifecycle() {
 #[tokio::test]
 async fn test_store_transaction_commit_and_rollback() {
     let app = setup_test_app().await.expect("test app initialization");
-    assert_transaction_commit_and_rollback(app.state.store().as_ref()).await;
+    assert_transaction_commit_and_rollback(app.state.store().as_ref(), false).await;
 
     let store_arc: std::sync::Arc<dyn DatabaseStore> = app.state.store().clone();
-    let config = app.state.config.clone();
+    // No email sender is passed to `new_with_store`, so disable the required-verification
+    // guard on this local clone only (matching the other senderless fixtures).
+    let mut config = app.state.config.clone();
+    config.auth.require_email_verification = false;
     let custom_state = metal_auth::AppState::new_with_store(store_arc.clone(), config)
         .expect("AppState::new_with_store");
     assert_eq!(custom_state.store().backend(), DatabaseBackend::Postgres);
@@ -1731,7 +1832,11 @@ fn mysql_test_config() -> metal_auth::Config {
         rate_limit: metal_auth::RateLimitConfig::default(),
         oauth: metal_auth::OAuthConfig::default(),
         totp: metal_auth::TotpConfig::default(),
-        auth: Default::default(),
+        auth: metal_auth::AppConfig {
+            // No sender in this fixture.
+            require_email_verification: false,
+            ..Default::default()
+        },
         trust_proxy_hops: 0,
     }
 }
@@ -1752,7 +1857,7 @@ async fn new_with_store_accepts_mysql_store() {
 #[tokio::test]
 async fn test_store_oauth_round_trip() {
     let app = setup_test_app().await.expect("test app initialization");
-    assert_oauth_round_trip(app.state.store().as_ref()).await;
+    assert_oauth_round_trip(app.state.store().as_ref(), false).await;
 }
 
 #[cfg(all(feature = "postgres", feature = "axum"))]
@@ -1766,7 +1871,7 @@ async fn test_store_totp_upsert_enabled_row_rejected() {
 #[tokio::test]
 async fn test_store_get_user_by_email_case_insensitive() {
     let app = setup_test_app().await.expect("test app initialization");
-    assert_get_user_by_email_case_insensitive(app.state.store().as_ref()).await;
+    assert_get_user_by_email_case_insensitive(app.state.store().as_ref(), false).await;
 }
 
 #[cfg(all(feature = "postgres", feature = "axum"))]
@@ -1899,7 +2004,7 @@ mod mysql_contract_tests {
             eprintln!("skipping test_mysql_users_lifecycle: MYSQL_DATABASE_URL not set");
             return;
         };
-        assert_users_lifecycle(&store).await;
+        assert_users_lifecycle(&store, false).await;
     }
 
     #[tokio::test]
@@ -1948,7 +2053,7 @@ mod mysql_contract_tests {
             );
             return;
         };
-        assert_transaction_commit_and_rollback(&store).await;
+        assert_transaction_commit_and_rollback(&store, false).await;
     }
 
     #[tokio::test]
@@ -1957,7 +2062,7 @@ mod mysql_contract_tests {
             eprintln!("skipping test_mysql_oauth_round_trip: MYSQL_DATABASE_URL not set");
             return;
         };
-        assert_oauth_round_trip(&store).await;
+        assert_oauth_round_trip(&store, false).await;
     }
 
     #[tokio::test]
@@ -1979,7 +2084,7 @@ mod mysql_contract_tests {
             );
             return;
         };
-        assert_get_user_by_email_case_insensitive(&store).await;
+        assert_get_user_by_email_case_insensitive(&store, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2127,7 +2232,11 @@ mod mongo_contract_tests {
             eprintln!("skipping test_mongo_users_lifecycle: MONGODB_URI not set");
             return;
         };
-        assert_users_lifecycle(&fixture.store).await;
+        assert_users_lifecycle(
+            &fixture.store,
+            !fixture.store.is_replica_set() && !fixture.store.allow_non_transactional_standalone(),
+        )
+        .await;
         fixture.teardown().await;
     }
 
@@ -2177,7 +2286,11 @@ mod mongo_contract_tests {
             eprintln!("skipping test_mongo_transaction_commit_and_rollback: MONGODB_URI not set");
             return;
         };
-        assert_transaction_commit_and_rollback(&fixture.store).await;
+        assert_transaction_commit_and_rollback(
+            &fixture.store,
+            !fixture.store.is_replica_set() && !fixture.store.allow_non_transactional_standalone(),
+        )
+        .await;
         fixture.teardown().await;
     }
 
@@ -2187,7 +2300,11 @@ mod mongo_contract_tests {
             eprintln!("skipping test_mongo_oauth_round_trip: MONGODB_URI not set");
             return;
         };
-        assert_oauth_round_trip(&fixture.store).await;
+        assert_oauth_round_trip(
+            &fixture.store,
+            !fixture.store.is_replica_set() && !fixture.store.allow_non_transactional_standalone(),
+        )
+        .await;
         fixture.teardown().await;
     }
 
@@ -2209,7 +2326,11 @@ mod mongo_contract_tests {
             );
             return;
         };
-        assert_get_user_by_email_case_insensitive(&fixture.store).await;
+        assert_get_user_by_email_case_insensitive(
+            &fixture.store,
+            !fixture.store.is_replica_set() && !fixture.store.allow_non_transactional_standalone(),
+        )
+        .await;
         fixture.teardown().await;
     }
 

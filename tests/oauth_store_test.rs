@@ -136,29 +136,51 @@ async fn assert_oauth_store_crud_and_cascade(store: &dyn DatabaseStore) {
         .await
         .expect("re-link before user deletion");
 
-    let deleted = store
-        .users()
-        .delete_user(user_one.id)
-        .await
-        .expect("delete user");
-    assert!(deleted);
+    // Standalone Mongo without the explicit opt-in rejects the cascade; the
+    // guard must leave the user and its linked account intact.
+    match store.users().delete_user(user_one.id).await {
+        Ok(deleted) => {
+            assert!(deleted);
 
-    assert!(
-        store
-            .oauth()
-            .get_account(provider_id, &provider_user_id)
-            .await
-            .expect("get after cascade delete")
-            .is_none()
-    );
-    assert!(
-        store
-            .oauth()
-            .list_accounts_for_user(user_one.id)
-            .await
-            .expect("list after cascade delete")
-            .is_empty()
-    );
+            assert!(
+                store
+                    .oauth()
+                    .get_account(provider_id, &provider_user_id)
+                    .await
+                    .expect("get after cascade delete")
+                    .is_none()
+            );
+            assert!(
+                store
+                    .oauth()
+                    .list_accounts_for_user(user_one.id)
+                    .await
+                    .expect("list after cascade delete")
+                    .is_empty()
+            );
+        }
+        Err(AppError::TransactionNotSupported) => {
+            assert!(
+                store
+                    .users()
+                    .get_user_by_id(user_one.id)
+                    .await
+                    .expect("fetch user after rejected delete")
+                    .is_some(),
+                "the guard must leave the user intact"
+            );
+            assert!(
+                store
+                    .oauth()
+                    .get_account(provider_id, &provider_user_id)
+                    .await
+                    .expect("get account after rejected delete")
+                    .is_some(),
+                "the guard must not partially cascade the linked account"
+            );
+        }
+        Err(e) => panic!("unexpected delete error: {e:?}"),
+    }
 
     let _ = store.users().delete_user(user_two.id).await;
 }
@@ -170,6 +192,45 @@ async fn test_postgres() {
         return;
     };
     assert_oauth_store_crud_and_cascade(app.state.store.as_ref()).await;
+}
+
+#[cfg(all(feature = "postgres", feature = "axum"))]
+#[tokio::test]
+async fn test_postgres_link_account_normalizes_nfc_email() {
+    let Some(app) = common::setup_test_app().await else {
+        return;
+    };
+    let store = app.state.store.as_ref();
+    let user_email = common::dynamic_email();
+    let user = store
+        .users()
+        .create_user(&user_email, "$argon2id$v=19$m=16,t=2,p=1$placeholder$hash")
+        .await
+        .expect("create user");
+
+    let provider_id = "github";
+    let provider_user_id = format!("nfc-{}", Uuid::new_v4());
+    // NFD "E" + combining acute accent, mixed case, surrounding whitespace.
+    let suffix = Uuid::new_v4();
+    let nfd_email = format!("  UsE\u{0301}r-{suffix}@Example.COM  ");
+    let expected = format!("us\u{00e9}r-{suffix}@example.com");
+
+    let linked = store
+        .oauth()
+        .link_account(user.id, provider_id, &provider_user_id, &nfd_email)
+        .await
+        .expect("link account with NFD email");
+    assert_eq!(linked.email, expected);
+
+    let fetched = store
+        .oauth()
+        .get_account(provider_id, &provider_user_id)
+        .await
+        .expect("get linked account")
+        .expect("linked account present");
+    assert_eq!(fetched.email, expected);
+
+    let _ = store.users().delete_user(user.id).await;
 }
 
 #[cfg(all(feature = "mysql", feature = "axum"))]

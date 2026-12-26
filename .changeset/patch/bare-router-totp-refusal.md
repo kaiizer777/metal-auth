@@ -1,1 +1,0 @@
-Auth routers that do not mount the TOTP verification routes now refuse a TOTP-enabled password login with a server error instead of minting a challenge token that router cannot redeem. `create_router` continues to issue and redeem challenges because it mounts the TOTP routes.

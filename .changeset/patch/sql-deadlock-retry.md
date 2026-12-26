@@ -1,1 +1,0 @@
-Transactions now retry transient PostgreSQL and MySQL deadlocks and serialization failures by structured database error code, so a racing verification resend and token redemption no longer surfaces a database error to the caller.

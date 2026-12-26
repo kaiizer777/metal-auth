@@ -145,6 +145,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two-factor concurrency tests fail with a clear message instead of hanging, and prove lock ordering
   from `pg_locks` rather than elapsed time.
 
+## [v0.3.0] - 2026-12-26
+
+### Breaking Changes
+
+- Startup now rejects an `OAUTH_STATE_COOKIE_NAME` that collides with the session, CSRF or TOTP challenge cookie name, so a configuration that previously booted with a colliding name fails to start.
+  Session cookies are now resolved across all `Cookie` header fields and fail closed when values conflict: resolution stops at the second distinct value, OAuth callbacks report a session error and keep the OAuth state cookie for a retry, the public session cookie reader no longer returns a value for conflicting duplicates, and logout treats conflicting session cookies as follows: on a CSRF-protected route, 403 unless the request already carries an authenticated session and its matching CSRF pair; when it does, logout returns 401 without a bearer token, or 204 and clears the cookies. On a route without CSRF protection, logout returns 401 without a bearer token, or 204 and clears the cookies. A conflicting cookie is never treated as a successful logout by itself.
+  `CookieResolution` and `resolve_cookie` are now public, so embedders can tell an absent session cookie apart from conflicting duplicates; `read_session_cookie` remains as a lossy wrapper that returns `None` for both and must not be used where a conflict has to fail closed.
+
+- The OAuth account-link endpoint now rejects malformed, non-JSON, or oversized request bodies with the standard JSON error response (`VALIDATION_ERROR`, with status 413 and `"Request body too large"` for oversized bodies), and reports an unsupported provider as 404 even when the body is also invalid. `link_account_op` now accepts `Result<LinkRequest, JsonBodyError>` for the request body.
+
+- Startup now rejects `__Host-` session cookie names unless `cookie_secure` is true, `cookie_path` is `/`, and no `cookie_domain` is set, and rejects `__Secure-` names unless `cookie_secure` is true, instead of emitting cookies that browsers silently drop. Session cookie prefix recognition is case-insensitive per RFC 6265bis, so names matching `__Host-` or `__Secure-` in non-canonical casing are rejected at startup rather than behaving differently across browsers.
+
+### Added
+
+- Add a verification email resend endpoint (`POST /auth/verify/resend`) that reissues a single live verification link without revealing whether the address is registered.
+
+### Fixed
+
+- Rehash stored password hashes on successful login when they were created with older Argon2 parameters, so verification cost converges to the configured parameters. A concurrent password change wins over the rehash and the login fails instead of issuing a session for a superseded password.
+
+- Auth routers that do not mount the TOTP verification routes now refuse a TOTP-enabled password login with a server error instead of minting a challenge token that router cannot redeem. `create_router` continues to issue and redeem challenges because it mounts the TOTP routes.
+
+- Facebook logins trust the Facebook identity but never its email: a first login creates an unverified local account, email collisions never auto-link, and concurrent first logins for the same identity converge on one linked account. When the mailbox is proven through email verification or password reset on a previously unverified account, Facebook identities linked while it was unverified are unlinked and the account's sessions are revoked, while Facebook linked after verification is kept.
+
+- Propagate the configured base URL to injected email dispatchers, so verification and password reset links stay absolute when a caller supplies its own dispatcher.
+
+- Login never returns success without a credential: the bare auth router now carries a session service so password logins complete, and a login that cannot deliver a cookie, bearer token, or 2FA challenge fails instead of answering 200.
+
+- Logout now revokes every distinct session presented in the request, whether as session cookie values or a bearer token, up to eight distinct values. Requests presenting more than eight distinct session values, or two distinct session cookie values without a bearer token, are rejected with `SessionInvalid` before any revocation.
+
+- Apply NFC email normalization in MySQL, Mongo, and Microsoft OAuth flows.
+
+- Redeeming a password reset link now marks the account's email verified, since the link was delivered to the mailbox. This unblocks accounts whose verification link was lost or expired.
+
+- Neutralize transaction storage failures during password reset requests so responses do not leak account existence or internal errors; initial account lookup failures still propagate.
+
+- Apply NFC email normalization in Postgres OAuth link_account.
+
+- Require transaction support before rotating password reset tokens and skip dummy reset outbox writes on non-transactional stores, so reset requests on non-transactional stores return success without issuing a token or sending an email.
+
+- Transactions now retry transient PostgreSQL and MySQL deadlocks and serialization failures by structured database error code, so a racing verification resend and token redemption no longer surfaces a database error to the caller.
+
+- Index `verification_tokens.expires_at` and `password_reset_tokens.expires_at` so the periodic token reapers seek instead of scanning the tables on both SQL backends.
+
+- Reject construction when email verification is required but no email sender is configured, instead of silently stranding verification and reset mail. The outbox worker also states once at startup that it is maintenance-only without a sender.
+
 ## [v0.2.0] - 2026-12-19
 
 ### Breaking Changes

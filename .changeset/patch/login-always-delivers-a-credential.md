@@ -1,1 +1,0 @@
-Login never returns success without a credential: the bare auth router now carries a session service so password logins complete, and a login that cannot deliver a cookie, bearer token, or 2FA challenge fails instead of answering 200.

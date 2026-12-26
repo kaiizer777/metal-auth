@@ -150,7 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Breaking Changes
 
 - Startup now rejects an `OAUTH_STATE_COOKIE_NAME` that collides with the session, CSRF or TOTP challenge cookie name, so a configuration that previously booted with a colliding name fails to start.
-  Session cookies are now resolved across all `Cookie` header fields and fail closed when values conflict: resolution stops at the second distinct value, OAuth callbacks report a session error and keep the OAuth state cookie for a retry, the public session cookie reader no longer returns a value for conflicting duplicates, and logout treats conflicting session cookies as follows: on a CSRF-protected route, 403 unless the request already carries an authenticated session and its matching CSRF pair; when it does, logout returns 401 without a bearer token, or 204 and clears the cookies. On a route without CSRF protection, logout returns 401 without a bearer token, or 204 and clears the cookies. A conflicting cookie is never treated as a successful logout by itself.
+  Session cookies are now resolved across all `Cookie` header fields and fail closed when values conflict: resolution stops at the second distinct value, cookie-session OAuth callbacks report a session error and keep the OAuth state cookie for a retry (bearer-session callbacks do not resolve session cookies), the public session cookie reader no longer returns a value for conflicting duplicates, and logout treats conflicting session cookies as follows: on a CSRF-protected route, 403 unless the request already carries an authenticated session and its matching CSRF pair; when it does, logout returns 401 without a bearer token, or 204 and clears the cookies. On a route without CSRF protection, logout returns 401 without a bearer token, or 204 and clears the cookies. A conflicting cookie is never treated as a successful logout by itself.
   `CookieResolution` and `resolve_cookie` are now public, so embedders can tell an absent session cookie apart from conflicting duplicates; `read_session_cookie` remains as a lossy wrapper that returns `None` for both and must not be used where a conflict has to fail closed.
 
 - The OAuth account-link endpoint now rejects malformed, non-JSON, or oversized request bodies with the standard JSON error response (`VALIDATION_ERROR`, with status 413 and `"Request body too large"` for oversized bodies), and reports an unsupported provider as 404 even when the body is also invalid. `link_account_op` now accepts `Result<LinkRequest, JsonBodyError>` for the request body.
@@ -159,7 +159,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add a verification email resend endpoint (`POST /auth/verify/resend`) that reissues a single live verification link without revealing whether the address is registered.
+- Add a verification email resend endpoint (`POST /auth/verify/resend`) that reissues a single live verification link without revealing whether the address is registered. Resend requires a transactional store; on a non-transactional store it returns success without issuing a verification link (the service rejects the non-transactional operation and suppresses that error).
 
 ### Fixed
 

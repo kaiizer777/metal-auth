@@ -212,9 +212,9 @@ dependencies = [
 
 [[package]]
 name = "base32"
-version = "0.4.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23ce669cd6c8588f79e15cf450314f9638f967fc5770ff1c7c1deb0925ea7cfa"
+checksum = "54ba7e3f7e6b28ab7c850f6f890ecc78e3eb61e8a637a3b9665b9ede37b293e6"
 
 [[package]]
 name = "base64"
